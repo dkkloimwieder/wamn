@@ -53,3 +53,42 @@ async fn seeded_auth_schemas_refuse_undeclared_parameters() -> anyhow::Result<()
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn gcs_checks_the_seeded_credential_schema_and_signing_key() -> anyhow::Result<()> {
+    use crate::connections::administration::validate_credential;
+
+    let postgres = start_postgres().await?;
+    let url = identity::system(&postgres).await;
+    let mut system = wamn_postgres::connect(url.as_str()).await?;
+    let schema: Value = sqlx::query_scalar(
+        "SELECT credential_schema FROM registry.auth_type a
+         JOIN registry.integration_type_auth i ON i.auth_type = a.code
+         WHERE i.integration_type = 'gcs' AND a.code = 'google_service_account'",
+    )
+    .fetch_one(&mut system)
+    .await?;
+    let key = rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)?
+        .serialize_pem();
+    let mut account =
+        json!({"client_email":"service@example.org","private_key_id":"id","private_key":key});
+    let validate = |auth: &str, credential: Option<&str>| {
+        validate_credential(credential, None, ("gcs", auth), &json!({}), Some(&schema))
+    };
+    let auth = "google_service_account";
+    let valid = account.to_string();
+    validate(auth, Some(&valid))?;
+    let refused = |result: Result<(), _>| {
+        let error: wamn_connection::administration::ConnectionError = result.unwrap_err();
+        assert_eq!((error.code, error.field), ("invalid_input", "credential"));
+    };
+    refused(validate(auth, None));
+    refused(validate("none", Some(&valid)));
+    account["extra"] = true.into();
+    refused(validate(auth, Some(&account.to_string())));
+    account.as_object_mut().unwrap().remove("extra");
+    account["private_key"] = "invalid".into();
+    refused(validate(auth, Some(&account.to_string())));
+    Ok(())
+}

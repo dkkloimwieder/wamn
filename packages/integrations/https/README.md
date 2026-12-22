@@ -19,6 +19,10 @@ A null body omits the body and content type. Other values go as JSON with
 A successful result looks like `{"status":200,"headers":{"content-type":"application/json"},"body":[{"id":1}]}`.
 Header names are lowercase. Empty bodies return null and non-JSON bodies return strings.
 For a status outside 200–299, `http_error` carries the status in `detail.observed`.
+The text of the answer is in `detail.body`, for example `{"code":"http_error","detail":{"observed":"404","body":"{\"message\":\"no such item\"}"}}`.
+`body` is always text, also when the server sends JSON.
+The package leaves `body` out if the answer is empty, is not UTF-8 or is larger than 64 KiB.
+The caller sees this text, so it can contain data that the server repeats from the request.
 
 ## When the answer is lost
 
@@ -207,7 +211,7 @@ The platform does not read `requestId`. It sees only the header `Idempotency-Key
 Without that header, a POST with a lost answer returns `outcome-unknown`, also for a SELECT.
 Use a new `request_id` for the repeat, and keep the `requestId` in the body.
 
-A missing table returns `http_error` with status 404. The result does not contain the reason that Google gives.
+A missing table returns `http_error` with status 404. The answer of Google, with its reason, is in `detail.body`.
 
 ## Read connection events
 

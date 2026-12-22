@@ -561,6 +561,7 @@ operation_error_literals! {
         Minimum => "minimum",
         Maximum => "maximum",
         Observed => "observed",
+        Body => "body",
         Constraint => "constraint",
         Operation => "operation",
     }

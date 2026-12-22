@@ -60,7 +60,7 @@ object_store.workspace = true
 hyper = { workspace = true, features = ["client"] }
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-rcgen.workspace = true
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
 tokio-rustls.workspace = true
 wamn-role.workspace = true
 wamn-test-infrastructure.workspace = true

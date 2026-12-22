@@ -590,6 +590,9 @@ pub(crate) fn validate_credential(
     if integration != "http"
         && let Some(value) = credential
     {
+        if auth == "google_service_account" {
+            wamn_storage::client::validate_gcs_credential(value).map_err(|_| invalid())?;
+        }
         let parsed: Value = serde_json::from_str(value).map_err(|_| invalid())?;
         if !validates(&parsed, schema.ok_or_else(invalid)?) {
             return Err(invalid());

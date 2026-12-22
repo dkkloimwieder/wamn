@@ -11,7 +11,9 @@ use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::{ClientOptions, RetryConfig};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::HeaderValue;
+use secrecy::ExposeSecret as _;
 use url::Host;
+use wamn_connection_type::google::{GcsLogin, ServiceAccountCredential};
 use wamn_connection_type::{
     BlobstoreDefinition, BlobstoreProvider, S3AddressingStyle, S3Definition,
 };
@@ -58,7 +60,21 @@ pub fn s3(
 /// # Errors
 /// Returns an error if the credential providers or client cannot be created.
 pub fn gcs(container: &str, timeout: Duration) -> anyhow::Result<StoreClient> {
-    let client = build_gcs_store(container, timeout)?;
+    gcs_with_login(container, timeout, GcsLogin::Host)
+}
+
+/// Open a GCS bucket and sign URLs with the selected account.
+///
+/// Use the timeout for requests and for the retry window.
+///
+/// # Errors
+/// Returns an error for an invalid credential, or if the client cannot be created.
+pub fn gcs_with_login(
+    container: &str,
+    timeout: Duration,
+    login: GcsLogin<&str>,
+) -> anyhow::Result<StoreClient> {
+    let client = build_gcs_store(container, timeout, login)?;
     let store = Arc::clone(&client);
     Ok(StoreClient {
         store: Objects::new(store),
@@ -208,16 +224,49 @@ fn s3_http_error(source: impl std::error::Error + Send + Sync + 'static) -> obje
     }
 }
 
-/// Build Cloud Storage with pod metadata credentials and IAM signing.
-/// Explicit providers prevent fallback to stored ADC keys.
+/// Parse the client's credential and its signing key.
+/// The dropped error sources can quote credential text.
+fn service_account(secret: &str) -> anyhow::Result<ServiceAccountCredential> {
+    let account: ServiceAccountCredential = serde_json::from_str(secret)
+        .map_err(|_| anyhow::anyhow!("invalid GCS service account credential"))?;
+    anyhow::ensure!(
+        !account.client_email.is_empty() && !account.private_key_id.is_empty(),
+        "missing GCS service account email or key ID"
+    );
+    object_store::gcp::ServiceAccountKey::from_pem(account.private_key.expose_secret().as_bytes())
+        .map_err(|_| anyhow::anyhow!("invalid GCS private key"))?;
+    Ok(account)
+}
+
+/// Check the client's credential without a network connection.
+///
+/// # Errors
+/// Returns an error for a missing, extra or empty field, or an invalid private key.
+pub fn validate_gcs_credential(secret: &str) -> anyhow::Result<()> {
+    service_account(secret).map(drop)
+}
+
+/// Build Cloud Storage for the host's account or the client's account.
+/// Explicit credentials prevent fallback to stored ADC keys.
 fn build_gcs_store(
     container: &str,
     timeout: Duration,
+    login: GcsLogin<&str>,
 ) -> anyhow::Result<Arc<object_store::gcp::GoogleCloudStorage>> {
-    let (credentials, signing_credentials) = crate::pod_identity::providers()?;
-    let store = GoogleCloudStorageBuilder::new()
-        .with_credentials(credentials)
-        .with_signing_credentials(signing_credentials)
+    let builder = GoogleCloudStorageBuilder::new();
+    let builder = match login {
+        GcsLogin::Host => {
+            let (credentials, signing_credentials) = crate::pod_identity::providers()?;
+            builder
+                .with_credentials(credentials)
+                .with_signing_credentials(signing_credentials)
+        }
+        GcsLogin::Client(secret) => {
+            let account = service_account(secret)?;
+            builder.with_service_account_key(account.to_secret().expose_secret())
+        }
+    };
+    let store = builder
         .with_bucket_name(container)
         .with_client_options(ClientOptions::new().with_timeout(timeout))
         .with_retry(RetryConfig {
@@ -238,6 +287,7 @@ fn build_gcs_store(
 pub async fn health(
     integration_type: &wamn_registry::integration_code::IntegrationCode,
     parameters: &serde_json::Value,
+    auth_type: &str,
     credential: Option<&str>,
     timeout: Duration,
     permits_address: fn(IpAddr) -> bool,
@@ -247,7 +297,11 @@ pub async fn health(
     let bound = BlobstoreDefinition::parse_for(parameters, integration_type)?;
     let prefix = object_store::path::Path::parse(&bound.prefix)?;
     let store: Arc<dyn PaginatedListStore> = match &bound.provider {
-        BlobstoreProvider::Gcs => build_gcs_store(&bound.container, timeout)?,
+        BlobstoreProvider::Gcs => build_gcs_store(
+            &bound.container,
+            timeout,
+            GcsLogin::parse(auth_type, credential).map_err(anyhow::Error::msg)?,
+        )?,
         BlobstoreProvider::S3(s3) => {
             let endpoint = &s3.endpoint;
             let credential =
@@ -297,6 +351,70 @@ mod tests {
 
     use super::*;
     use crate::store::ObjectPath;
+
+    fn gcs_account(email: &str) -> serde_json::Value {
+        let key =
+            rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+                .unwrap()
+                .serialize_pem();
+        serde_json::json!({"client_email":email,"private_key_id":"id","private_key":key})
+    }
+
+    #[test]
+    fn rejects_invalid_gcs_keys_and_client_options() {
+        let mut account = gcs_account("service@example.org");
+        validate_gcs_credential(&account.to_string()).unwrap();
+        for (name, value) in [
+            ("gcs_base_url", serde_json::json!("https://example.org")),
+            ("disable_oauth", true.into()),
+        ] {
+            account[name] = value;
+            assert!(validate_gcs_credential(&account.to_string()).is_err());
+            account.as_object_mut().unwrap().remove(name);
+        }
+        account["private_key"] = "invalid".into();
+        assert!(validate_gcs_credential(&account.to_string()).is_err());
+    }
+
+    #[tokio::test]
+    async fn gcs_signs_locally_as_the_client() {
+        let email = "service@example.org";
+        let secret = gcs_account(email).to_string();
+        let timeout = Duration::from_secs(60);
+        let client = gcs_with_login("bucket", timeout, GcsLogin::Client(&secret)).unwrap();
+        assert!(!format!("{client:?}").contains("PRIVATE KEY"));
+        let signed = client
+            .signer
+            .signed_get(&ObjectPath::new("item").unwrap(), timeout)
+            .await
+            .unwrap();
+        let url = Url::parse(&signed).unwrap();
+        assert_eq!(url.host_str(), Some("storage.googleapis.com"));
+        assert!(url.query_pairs().any(|(key, value)| {
+            key.eq_ignore_ascii_case("X-Goog-Credential") && value.starts_with(&format!("{email}/"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn gcs_health_refuses_mismatched_credentials() {
+        let parameters = serde_json::json!({"provider":"gcs","container":"bucket","prefix":"app"});
+        let integration = "gcs".parse().unwrap();
+        BlobstoreDefinition::parse_for(&parameters, &integration).unwrap();
+        for (auth, secret) in [("none", Some("{}")), ("google_service_account", None)] {
+            assert!(
+                health(
+                    &integration,
+                    &parameters,
+                    auth,
+                    secret,
+                    Duration::from_secs(1),
+                    |_| true
+                )
+                .await
+                .is_err()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn s3_signs_for_the_connection_region_and_bucket_address() {

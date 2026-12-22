@@ -37,7 +37,7 @@ Replace the project, environment, bucket, and prefix with your values.
   "env": "dev",
   "name": "tracker-files",
   "integration_type": "gcs",
-  "auth_type": "custom",
+  "auth_type": "none",
   "parameters": {
     "provider": "gcs",
     "container": "example-tracker-files",
@@ -46,17 +46,12 @@ Replace the project, environment, bucket, and prefix with your values.
 }
 ```
 
-Save the following JSON object as `/private/credential.json` for the connection write. [Connection setup](../../../docs/operations/deployment.md#project-integrations-and-environment-connections)
-
-```json
-{}
-```
-
-The GCS client uses the host pod's Google Cloud identity.
+With `none`, the GCS client uses the host pod's Google Cloud identity and takes no credential.
 Give that identity access to the bucket. [Google Cloud deployment](../../../docs/operations/gcp.md)
+To use a service account of the client instead, see [connection setup](../../../docs/operations/deployment.md#project-integrations-and-environment-connections).
 
 ```bash
-wamn connection write --file tracker-files.json --credential-file /private/credential.json
+wamn connection write --file tracker-files.json
 ```
 
 In `env.yaml`, pin the version of `tracker-files` and bind it to the app's `files` alias.

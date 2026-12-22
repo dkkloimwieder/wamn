@@ -148,6 +148,10 @@ fn response_parts(response: Response) -> Result<SendResult, SendError> {
     if !(200..300).contains(&response.status) {
         return Err(SendError::HttpError(HttpErrorDetail {
             observed: response.status.to_string(),
+            body: match response.body.len() {
+                1..=65_536 => String::from_utf8(response.body).ok(),
+                _ => None,
+            },
         }));
     }
     let headers = response

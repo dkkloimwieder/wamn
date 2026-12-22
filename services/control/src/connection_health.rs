@@ -38,6 +38,7 @@ impl ConnectionHealth {
                 "gcs" | "s3" => wamn_storage::client::health(
                     integration_type,
                     parameters,
+                    auth_type,
                     credential,
                     wamn_app::MAX_HOST_CALL_DURATION,
                     wamn_http::permits_cloud_address,

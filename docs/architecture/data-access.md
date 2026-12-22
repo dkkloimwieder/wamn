@@ -1144,6 +1144,14 @@ The host also requires a component in the application's packages to declare that
 Binding changes do not restart release hosts.
 
 File stores use Google Cloud Storage (GCS) or S3.
+The authentication type of a `gcs` connection selects the Google account:
+
+| Authentication type | Account | Credential |
+| --- | --- | --- |
+| `none` | The pod identity of the host | None. The platform refuses a credential. |
+| `google_service_account` | A service account of the client | `client_email`, `private_key_id` and `private_key`, and no other field |
+
+If a `google_service_account` connection has no usable credential, the call fails. The host never uses its own account instead.
 Each mutation requires a write binding. Native host code transfers bytes, and guest operations carry only `file_id`.
 No file byte transfer changes WIT.
 
@@ -1177,8 +1185,9 @@ A package marks a UUID result field with `result.signed_reads` in its public KCL
 The host replaces that file ID with a signed URL after the operation returns. The guest uses the existing WIT contract.
 The roles that hold the operation can read the private file through that result.
 The optional `lifetime_seconds` accepts 1 through 900 and defaults to 900. Signed URLs last at most 15 minutes.
-GCS uses IAM `signBlob` with the pod identity and stores no signing key.
-The host reads the S3 credential through the `wamn-connection` reader.
+With `none`, GCS signs through IAM `signBlob` with the pod identity and stores no signing key.
+With `google_service_account`, the host signs with the private key of the client and makes no call to Google.
+The host reads the S3 credential and the Google key through the `wamn-connection` reader.
 The reader reads the encrypted value from the project database and decrypts it outside the transaction.
 The credential ID binds the value to its record during encryption and decryption.
 Reads and deletes use the bucket and prefix of the recorded generation.

@@ -147,6 +147,24 @@ fn reports_http_status() {
 }
 
 #[test]
+fn returns_complete_http_error_text_up_to_64_kib() {
+    let limit = "é".repeat(32_768);
+    let oversized = format!("{limit}!");
+    for (body, expected) in [
+        ("failed".as_bytes(), Some("failed")),
+        (&[], None),
+        (&[0xff], None),
+        (limit.as_bytes(), Some(limit.as_str())),
+        (oversized.as_bytes(), None),
+    ] {
+        let Err(SendError::HttpError(detail)) = response_parts(response(400, body)) else {
+            panic!("expected HTTP error");
+        };
+        assert_eq!(detail.body.as_deref(), expected);
+    }
+}
+
+#[test]
 fn returns_headers_and_json_text_or_empty_body() {
     for (body, expected) in [
         ("", Value::Null),

@@ -330,6 +330,7 @@ The teardown keeps these project resources. Set them up once.
 - The registry grants for org and environment namespaces and the web bucket grants for the agent (owner inputs 4 and 9).
 - The Google Sheets API `sheets.googleapis.com`, the BigQuery API `bigquery.googleapis.com` and the BigQuery dataset `wamn_test` in location `US`.
 - The Google service account `wamn-sheets-test`. It has `roles/bigquery.jobUser` on the project and `roles/bigquery.dataEditor` on the dataset `wamn_test`.
+  It also has `roles/storage.objectUser` on one test bucket.
   The `google_sheets` journey also uses a spreadsheet in the owner's Drive.
 
 ### Google journey account
@@ -354,6 +355,14 @@ BigQuery uses the same service account and key. The owner does these steps too.
 
 A check creates a table with a random name in `wamn_test` and drops it at the end. Keep the dataset.
 See [BigQuery through the HTTPS package](../../packages/integrations/https/README.md#bigquery) for the connection and the calls.
+
+The check of a client-owned Cloud Storage bucket uses the same service account and key. The owner does these steps too.
+
+1. Create one bucket with uniform bucket-level access and without public access. Do not commit its name.
+2. Give the service account the role Storage Object User, `roles/storage.objectUser`, on this bucket only.
+
+A check writes under a prefix with a random name and deletes everything under that prefix at the end. Keep the bucket.
+See [project integrations and environment connections](deployment.md#project-integrations-and-environment-connections) for the connection.
 
 The agent reads the key file only through `WAMN_GOOGLE_KEY_FILE`. It does not copy, print, change or delete the file.
 

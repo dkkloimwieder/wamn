@@ -13,6 +13,7 @@ futures-util.workspace = true
 humantime.workspace = true
 object_store = { workspace = true, features = ["gcp"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+secrecy.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time"] }
@@ -23,6 +24,7 @@ wamn-gcp-metadata.workspace = true
 wamn-registry.workspace = true
 
 [dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
 wamn-test-infrastructure.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros"] }
 

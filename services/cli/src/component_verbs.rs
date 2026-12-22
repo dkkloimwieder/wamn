@@ -81,7 +81,7 @@ pub enum ConnectionCommand {
     Write {
         #[command(flatten)]
         args: ConfigurationArgs,
-        /// Google service account key for a JWT bearer grant.
+        /// Google service account key for GCS or an HTTP JWT bearer grant.
         #[arg(long, conflicts_with = "credential_file", value_name = "PATH")]
         google_key_file: Option<PathBuf>,
     },
@@ -164,10 +164,21 @@ fn google_request(value: &mut Value, key: &[u8]) -> anyhow::Result<()> {
         value.get("auth_type").is_none(),
         "--google-key-file supplies auth_type"
     );
+    let gcs = value["integration_type"] == "gcs";
     let parameters = value
         .get_mut("parameters")
         .and_then(Value::as_object_mut)
         .context("expected connection parameters")?;
+    if gcs {
+        ensure!(
+            !parameters.contains_key("auth"),
+            "GCS key files do not accept parameters.auth"
+        );
+        let account = wamn_connection_type::google::gcs_service_account(key)?;
+        value["auth_type"] = "google_service_account".into();
+        value["credential"] = account.to_secret().expose_secret().into();
+        return Ok(());
+    }
     let auth = parameters
         .entry("auth")
         .or_insert_with(|| serde_json::json!({}))
@@ -285,6 +296,27 @@ mod tests {
     use super::*;
     use crate::route_request::request as route_request;
     use serde_json::json;
+
+    #[test]
+    fn gcs_write_supplies_the_credential_and_refuses_auth_options() {
+        let key =
+            rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+                .unwrap()
+                .serialize_pem();
+        let bytes = serde_json::to_vec(&json!({"type":"service_account","client_email":"service@example.org","token_uri":"https://example.org/token","private_key_id":"id","private_key":key})).unwrap();
+        let request = || json!({"integration_type":"gcs","parameters":{"container":"bucket"}});
+        let mut value = request();
+        google_request(&mut value, &bytes).unwrap();
+        assert_eq!(value["auth_type"], "google_service_account");
+        assert_eq!(value["parameters"], json!({"container":"bucket"}));
+        let account: Value = serde_json::from_str(value["credential"].as_str().unwrap()).unwrap();
+        assert!(account["private_key"].eq(&key));
+        for auth in [Value::Null, json!({}), json!({"scopes":[]})] {
+            let mut value = request();
+            value["parameters"]["auth"] = auth;
+            assert!(google_request(&mut value, &bytes).is_err());
+        }
+    }
 
     #[test]
     fn google_key_is_exclusive_to_connection_write() {
