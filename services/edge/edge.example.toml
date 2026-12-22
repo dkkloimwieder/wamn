@@ -32,6 +32,8 @@ principal = "0b5c7f3e-9a41-4d2e-8f6a-1c2d3e4f5a6b"
 role = "device"
 
 [device.serial]
+# Set the scale to send one line on print or on stable weight, not all
+# the time, because each frame writes to the SD card.
 path = "/dev/ttyUSB0"
 baud = 9600
 # The most bytes in one frame before its newline. The loop drops a longer
@@ -48,7 +50,7 @@ max_attempts = 20
 retry_wait_seconds = 5
 max_retry_wait_seconds = 900
 max_reconnect_wait_seconds = 60
-timeout_seconds = 30
+timeout_seconds = 70
 
 # Direct calls read the device PAT for each request.
 [connection.platform]

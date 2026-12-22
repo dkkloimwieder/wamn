@@ -195,7 +195,7 @@ impl TryFrom<ConnectionSettings> for ConnectionConfig {
                 settings.max_reconnect_wait_seconds,
                 60,
             )?,
-            timeout_seconds: setting("timeout_seconds", settings.timeout_seconds, 30)?,
+            timeout_seconds: setting("timeout_seconds", settings.timeout_seconds, 70)?,
         };
         if retry.max_retry_wait_seconds < retry.retry_wait_seconds {
             return Err("max_retry_wait_seconds is below retry_wait_seconds".into());
@@ -273,7 +273,7 @@ token_file = "/missing"
                 retry_wait_seconds: 5,
                 max_retry_wait_seconds: 900,
                 max_reconnect_wait_seconds: 60,
-                timeout_seconds: 30,
+                timeout_seconds: 70,
             })
         );
     }

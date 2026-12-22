@@ -45,7 +45,11 @@ async fn offline_writes_survive_restart_and_repeat_the_same_request_after_a_lost
     input.write_all(b"first\nsecond\n").unwrap();
     edge.wait_for(|s| {
         let c = &s["connections"]["readings"];
-        c["waiting"] == 2 && c["last_error"].is_string() && c["up"] == false
+        c["waiting"] == 2
+            && c["last_error"]
+                .as_str()
+                .is_some_and(|error| error.contains("elapsed"))
+            && c["up"] == false
     })
     .await;
     edge.kill();

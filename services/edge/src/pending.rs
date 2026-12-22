@@ -1,6 +1,6 @@
 //! Durable outgoing writes. Each configured connection sends one request at a time.
 use crate::config::{ConnectionConfig, StoreAndForward, StoreConfig, WhenFull};
-use crate::connection::{Connection, Delivery};
+use crate::connection::{Connection, Delivery, bounded};
 use crate::store::EdgeStore;
 use chrono::{DateTime, SecondsFormat, Utc};
 
@@ -17,7 +17,8 @@ struct State {
     up: Option<bool>,
     last_success: Option<String>,
     last_error: Option<String>,
-    lost: u64,
+    deleted: u64,
+    refused: u64,
 }
 
 #[derive(Debug, Default)]
@@ -45,11 +46,13 @@ pub(crate) struct Saved {
 }
 
 pub(crate) fn valid_write(body: &str) -> bool {
-    serde_json::from_str::<Vec<Value>>(body).is_ok_and(|items| {
-        !items.is_empty()
-            && items
-                .iter()
-                .all(|item| item["request_id"].as_str().is_some_and(|id| !id.is_empty()))
+    serde_json::from_str::<Vec<Value>>(body).is_ok_and(|request_elements| {
+        !request_elements.is_empty()
+            && request_elements.iter().all(|element| {
+                element["request_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+            })
     })
 }
 
@@ -57,13 +60,12 @@ pub(crate) fn timestamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
-fn bounded(mut message: String) -> String {
-    message.truncate(message.floor_char_boundary(1024));
-    message
-}
-
 fn delay(seconds: u32) -> Duration {
     Duration::from_secs(seconds.into())
+}
+
+fn log_save_error(connection: &str, error: &anyhow::Error) {
+    tracing::error!(connection, error=%format_args!("{error:#}"), "could not save request");
 }
 
 impl Pending {
@@ -102,7 +104,7 @@ impl Pending {
                 "SELECT count(*) FILTER(WHERE failed=0),
                   min(created_at) FILTER(WHERE failed=0),
                   count(*) FILTER(WHERE failed=1)
-            FROM pending_request WHERE connection=?",
+            FROM pending_request WHERE failed IN (0,1) AND connection=?",
             )
             .bind(name)
             .fetch_one(self.store.pool())
@@ -113,7 +115,7 @@ impl Pending {
                 "waiting": waiting,
                 "oldest": oldest,
                 "failed": failed,
-                "lost": state.lost,
+                "lost": state.deleted + state.refused,
                 "last_success": state.last_success,
                 "last_error": state.last_error,
             });
@@ -129,59 +131,77 @@ impl Pending {
         headers: String,
         body: String,
     ) -> anyhow::Result<bool> {
-        let size = (name.len() + method.len() + path.len() + headers.len() + body.len()) as u64;
-        let mut tx = self.store.pool().begin().await?;
-        let mut lost = HashMap::<String, u64>::new();
-        loop {
-            let used: i64 = sqlx::query_scalar(
-                "SELECT (page_count-freelist_count)*page_size
-             FROM pragma_page_count,pragma_freelist_count,pragma_page_size",
-            )
-            .fetch_one(&mut *tx)
-            .await?;
-            if u64::try_from(used)?.saturating_add(size) <= self.max_bytes {
-                break;
+        let transaction = async {
+            let mut deleted = HashMap::<String, u64>::new();
+            let size = (name.len() + method.len() + path.len() + headers.len() + body.len()) as u64;
+            let mut tx = self.store.pool().begin().await?;
+
+            loop {
+                let used: i64 = sqlx::query_scalar(
+                    "SELECT (page_count-freelist_count)*page_size
+                     FROM pragma_page_count,pragma_freelist_count,pragma_page_size",
+                )
+                .fetch_one(&mut *tx)
+                .await?;
+                if u64::try_from(used)?.saturating_add(size) <= self.max_bytes {
+                    break;
+                }
+                if self.when_full == WhenFull::RefuseNew {
+                    return anyhow::Ok(None);
+                }
+                let removed = sqlx::query_scalar::<_, String>(
+                    "DELETE FROM pending_request WHERE id=coalesce(
+                        (SELECT min(id) FROM pending_request WHERE failed=1),
+                        (SELECT min(id) FROM pending_request))
+                     RETURNING connection",
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(connection) = removed else {
+                    return anyhow::Ok(None);
+                };
+                *deleted.entry(connection).or_default() += 1;
             }
-            if self.when_full == WhenFull::RefuseNew {
-                return Ok(false);
-            }
-            let deleted = sqlx::query_scalar::<_, String>(
-                "DELETE FROM pending_request WHERE id=
-              (SELECT id FROM pending_request ORDER BY failed DESC,id LIMIT 1)
-             RETURNING connection",
+            let now = timestamp(Utc::now());
+            sqlx::query(
+                "INSERT INTO pending_request
+                 (connection,method,path,headers,body,created_at,next_attempt_at)
+                 VALUES(?,?,?,?,?,?,?)",
             )
-            .fetch_optional(&mut *tx)
+            .bind(&name)
+            .bind(method)
+            .bind(path)
+            .bind(headers)
+            .bind(body)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
             .await?;
-            let Some(connection) = deleted else {
-                return Ok(false);
-            };
-            *lost.entry(connection).or_default() += 1;
+            Ok(Some((tx, deleted)))
         }
-        let now = timestamp(Utc::now());
-        sqlx::query(
-            "INSERT INTO pending_request
-            (connection,method,path,headers,body,created_at,next_attempt_at)
-            VALUES(?,?,?,?,?,?,?)",
-        )
-        .bind(&name)
-        .bind(method)
-        .bind(path)
-        .bind(headers)
-        .bind(body)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
+        .await
+        .inspect_err(|error| log_save_error(&name, error))?;
+        let Some((tx, deleted)) = transaction else {
+            let mut state = self.senders[&name].state.lock().await;
+            if state.refused == 0 {
+                tracing::error!(connection=%name, "store full, request refused");
+            }
+            state.refused += 1;
+            return Ok(false);
+        };
         let pending = Arc::clone(self);
         tokio::spawn(async move {
-            tx.commit().await?;
-            for (connection, count) in lost {
+            tx.commit()
+                .await
+                .map_err(anyhow::Error::from)
+                .inspect_err(|error| log_save_error(&name, error))?;
+            for (connection, count) in deleted {
                 let sender = &pending.senders[&connection];
                 let mut state = sender.state.lock().await;
-                if state.lost == 0 {
+                if state.deleted == 0 {
                     tracing::error!(%connection, count, "full store deleted requests");
                 }
-                state.lost += count;
+                state.deleted += count;
             }
             pending.senders[&name].ready.notify_one();
             Ok(true)
@@ -208,39 +228,31 @@ impl Pending {
     ) -> anyhow::Result<()> {
         let sender = &self.senders[name];
         let pool = self.store.pool();
-        let now = Utc::now();
-        let max_wait = delay(retry.max_retry_wait_seconds);
         let row = sqlx::query(
-            "SELECT id,created_at,method,path,headers,body,attempts
-            FROM pending_request WHERE connection=? AND failed=0
-             AND (next_attempt_at<=? OR next_attempt_at>?) ORDER BY id LIMIT 1",
+            "SELECT id,created_at,method,path,headers,body,attempts,next_attempt_at
+             FROM pending_request WHERE failed=0 AND connection=?
+             ORDER BY next_attempt_at,created_at,id LIMIT 1",
         )
         .bind(name)
-        .bind(timestamp(now))
-        .bind(timestamp(now + max_wait))
         .fetch_optional(pool)
         .await?;
         let Some(row) = row else {
-            let next: Option<String> = sqlx::query_scalar(
-                "SELECT min(next_attempt_at)
-            FROM pending_request WHERE connection=? AND failed=0",
-            )
-            .bind(name)
-            .fetch_one(pool)
-            .await?;
-            if let Some(time) = next {
-                let wait = (time.parse::<DateTime<Utc>>()? - Utc::now())
-                    .to_std()
-                    .unwrap_or_default();
-                tokio::select! {
-                    () = sleep(wait.min(max_wait)) => (),
-                    () = sender.ready.notified() => (),
-                }
-            } else {
-                sender.ready.notified().await;
-            }
+            sender.ready.notified().await;
             return Ok(());
         };
+        let next = row.try_get::<&str, _>(7)?.parse::<DateTime<Utc>>()?;
+        let max_wait = delay(retry.max_retry_wait_seconds);
+        if let Ok(wait) = (next - Utc::now()).to_std()
+            && !wait.is_zero()
+            && wait <= max_wait
+        {
+            drop(row);
+            tokio::select! {
+                () = sleep(wait) => (),
+                () = sender.ready.notified() => (),
+            }
+            return Ok(());
+        }
         let saved = Saved {
             id: row.try_get(0)?,
             created: row.try_get(1)?,
@@ -253,30 +265,23 @@ impl Pending {
         drop(row);
         let delivery = timeout(delay(retry.timeout_seconds), connection.deliver(&saved))
             .await
-            .unwrap_or_else(|error| Delivery::Down("request timeout", error.to_string()));
+            .unwrap_or_else(|error| Delivery::Down(format!("request timeout: {error}")));
         let (status, body) = match delivery {
             Delivery::Answer(status, body) => (status, body),
             Delivery::Refused(reason) => {
-                return self
-                    .record(name, &saved, retry, None, reason.to_owned(), None)
-                    .await;
+                return self.record(name, &saved, retry, None, reason, None).await;
             }
-            Delivery::Down(reason, source) => {
-                let message = if source.is_empty() {
-                    reason.to_owned()
-                } else {
-                    bounded(format!("{reason}: {source}"))
-                };
+            Delivery::Down(reason) => {
                 {
                     let mut state = sender.state.lock().await;
                     if state.up != Some(false) {
                         tracing::warn!(connection=name,%reason,"connection down");
                     }
                     state.up = Some(false);
-                    state.last_error = Some(reason.to_owned());
+                    state.last_error = Some(reason.clone());
                 }
                 sqlx::query("UPDATE pending_request SET last_error=? WHERE id=? AND created_at=?")
-                    .bind(message)
+                    .bind(reason)
                     .bind(saved.id)
                     .bind(&saved.created)
                     .execute(pool)
@@ -378,7 +383,7 @@ impl Pending {
 }
 
 fn accepted(body: &str, response: &Value) -> anyhow::Result<bool> {
-    let items: Vec<Value> = serde_json::from_str(body)?;
+    let request_elements: Vec<Value> = serde_json::from_str(body)?;
     let Some(answers) = response.as_array() else {
         return Ok(false);
     };
@@ -387,8 +392,8 @@ fn accepted(body: &str, response: &Value) -> anyhow::Result<bool> {
         .filter(|answer| answer.get("value").is_some())
         .filter_map(|answer| answer["request_id"].as_str())
         .collect();
-    Ok(items.iter().all(|item| {
-        item["request_id"]
+    Ok(request_elements.iter().all(|element| {
+        element["request_id"]
             .as_str()
             .is_some_and(|id| ids.contains(id))
     }))
@@ -401,7 +406,7 @@ fn failure(status: u16, response: &Value) -> (String, Option<String>) {
             response
                 .as_array()?
                 .iter()
-                .find_map(|item| item.get("error"))
+                .find_map(|element| element.get("error"))
         })
         .unwrap_or(response);
     let Some(code) = error["code"].as_str().filter(|code| {
@@ -554,6 +559,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!save(&pending, "new", 40_000).await);
+        assert_eq!(pending.status().await.unwrap()["readings"]["lost"], 1);
         Arc::get_mut(&mut pending).unwrap().when_full = WhenFull::DeleteOldest;
         assert!(!save(&pending, "oversize", 110_000).await);
         assert!(save(&pending, "new", 40_000).await);
@@ -562,6 +568,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(paths, ["/waiting", "/new"]);
-        assert_eq!(pending.status().await.unwrap()["readings"]["lost"], 1);
+        assert_eq!(pending.status().await.unwrap()["readings"]["lost"], 3);
     }
 }

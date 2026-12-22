@@ -52,10 +52,13 @@ The edge refuses to start if a declaration lacks settings.
 | `connection.<name>.retry_wait_seconds` | `5` | First delay for a retry or reconnect |
 | `connection.<name>.max_retry_wait_seconds` | `900` | Longest delay for one request |
 | `connection.<name>.max_reconnect_wait_seconds` | `60` | Longest delay while the connection is down |
-| `connection.<name>.timeout_seconds` | `30` | Time allowed for one background send |
+| `connection.<name>.timeout_seconds` | `70` | Time allowed for one background send |
 
 Use the last five settings only with `store_and_forward = true`.
 They and `max_bytes` must be positive. Neither maximum wait can be shorter than the first delay.
+Keep `timeout_seconds` above 60. The platform allows 30 seconds for a call and its web service answers within 60 seconds.
+A shorter wait can make a slow request look like a lost connection, blocking other requests on that connection.
+
 The edge reads the token before each send. Only the file owner may have access.
 
 ## Post a reading and ask a question
@@ -68,7 +71,7 @@ Enable store and forward on `readings` only.
    Use the input request ID and the trimmed frame, for example `[{"request_id":"r1","value":{"label":"12.5 kg"}}]`.
    HTTP 202 confirms a local commit. The platform may still be offline.
 2. Call `counter.ask` with the counter ID. Send `GET /counter/get?id=%22one%22` on `platform` for ID `one`.
-   Read the label from the first result. A direct call returns an error if the platform is down. The edge saves nothing.
+   Read the label from the first result. If a direct call gets no answer, the edge logs a warning with the connection name and cause and returns an error. The edge saves nothing.
 
 Use paths relative to the base URL, starting with one slash. Leave authorization to the edge.
 Read-only connections allow GET, HEAD and OPTIONS. These methods always run directly.
@@ -85,7 +88,7 @@ The command prints one tab-separated name and value per line, such as `connectio
 The socket beside the database serves JSON with mode `0600`.
 Device counts and `lost` start at zero at `started_at`. Check serial settings for dropped frames and application errors for failed calls.
 
-- **Down**. Check `last_error`, the network, URL, CA and token permissions. Replace an expired token without restarting.
+- **Down**. The connection down warning and `last_error` include the cause, up to 1 KiB. Check the network, URL, CA and token permissions. Replace an expired token without restarting.
   A new connection shows `up=false` until it receives an answer other than HTTP 401.
   A missing answer, timeout, unreadable token or HTTP 401 pauses the sender without counting an attempt.
   The delay doubles up to the reconnect limit. New writes do not shorten it.
@@ -94,7 +97,7 @@ Device counts and `lost` start at zero at `started_at`. Check serial settings fo
   A 2xx response must contain a value for every request ID. Other complete answers except HTTP 401 count as attempts.
   The delay for that request doubles up to the retry limit.
 - **Failed**. Inspect failed requests below. Correct the cause before retrying. If a connection has no sender, restore its settings and restart.
-- **Lost**. Check the log for the first deletion. Increase `max_bytes` or restore connectivity. Recover deleted readings from the source if possible.
+- **Lost**. `lost` counts requests deleted or refused because the store was full. The edge logs the first deletion and first refusal for each connection. Increase `max_bytes` or restore connectivity. Recover lost readings from the source if possible.
 
 The edge checks used SQLite pages times page size plus the new request size only when saving a write.
 With `refuse_new`, the application gets an error. With `delete_oldest`, the edge deletes failed requests first, oldest first, then other requests in age order.

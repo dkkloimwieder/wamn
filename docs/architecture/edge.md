@@ -32,7 +32,7 @@ For POST, PUT, PATCH and DELETE, the edge commits the request to `pending_reques
 This transaction includes any deletions needed to make space. It stores no bearer token.
 It runs separately from HTTP claim completion. Sending a request leaves the HTTP list revision unchanged.
 
-One sender per configured connection with store and forward selects the oldest due request.
+One sender per configured connection with store and forward selects the earliest next attempt, breaking ties by creation time and then row ID.
 It releases SQLite before it sends the request. It deletes the row after a 2xx answer with a value for every request ID.
 A lost answer, timeout, unavailable token or HTTP 401 delays the whole connection without counting an attempt.
 Other unsuccessful answers delay only that request. The attempt count and failure flag change together.
@@ -49,4 +49,6 @@ The socket uses its own accept loop and has no TCP port.
 The JSON answer contains `started_at`, `device` and `connections`.
 Without a device, `device` is null. Otherwise it contains `dropped_frames` and `failed_calls`.
 Each connection entry reports `up`, `waiting`, `oldest`, `failed`, `lost`, `last_success` and `last_error`.
-Device counts and lost requests count from `started_at`. Waiting and failed counts come from SQLite.
+A full store adds each deletion and refusal to `lost` for the affected connection.
+The connection down warning and `last_error` include the cause, limited to 1 KiB.
+Device counts and `lost` start at zero at `started_at`. Waiting and failed counts come from SQLite.

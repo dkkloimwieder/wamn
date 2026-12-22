@@ -232,23 +232,18 @@ impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
         let now = Instant::now();
         let deadline =
             (execution.deadline() - Duration::from_secs(1)).min(now + Duration::from_secs(30));
-        if deadline <= now {
-            return Ok(Err(Error::Timeout));
-        }
-        let call = timeout_at(deadline, component.send(request));
         Ok(execution
-            .run(call)
+            .run(component.send(request, deadline))
             .await
-            .and_then(Result::ok)
             .unwrap_or(Err(Error::Timeout)))
     }
 }
 
 impl ComponentHttp {
-    async fn send(&self, request: Request) -> Result<Response, Error> {
-        let binding = self
+    async fn send(&self, request: Request, deadline: Instant) -> Result<Response, Error> {
+        let (name, binding) = self
             .bindings
-            .get(&request.requirement)
+            .get_key_value(&request.requirement)
             .ok_or(Error::Unbound)?;
         let method = request.method.to_ascii_uppercase();
         let read = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
@@ -257,6 +252,14 @@ impl ComponentHttp {
         }
         let connection = &binding.connection;
         let save = !read && connection.config.store_and_forward.is_some();
+        if deadline <= Instant::now() {
+            if save {
+                tracing::error!(connection=%name, "could not save request: deadline elapsed");
+            } else {
+                tracing::warn!(connection=%name, "direct call failed: deadline elapsed");
+            }
+            return Err(Error::Timeout);
+        }
         if save && !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
             return Err(Error::Incompatible);
         }
@@ -290,15 +293,19 @@ impl ComponentHttp {
                 return Err(Error::Incompatible);
             }
             let headers = serde_json::to_string(&headers).expect("text headers serialize");
-            self.pending
-                .save(
-                    request.requirement,
-                    request.method,
-                    request.path_and_query,
-                    headers,
-                    body,
-                )
+            let save = self.pending.save(
+                request.requirement,
+                request.method,
+                request.path_and_query,
+                headers,
+                body,
+            );
+            timeout_at(deadline, save)
                 .await
+                .map_err(|_| {
+                    tracing::error!(connection=%name, "save not confirmed before the deadline");
+                    Error::Timeout
+                })?
                 .map_err(|_| Error::Transport("could not save request".into()))?
                 .then_some(())
                 .ok_or_else(|| Error::Transport("request store full".into()))?;
@@ -309,20 +316,46 @@ impl ComponentHttp {
                 body: vec![],
             });
         }
-        let response = connection
-            .dispatch(outbound)
+        let direct = async {
+            let response = connection.dispatch(outbound).await?;
+            receive(response).await
+        };
+        timeout_at(deadline, direct)
             .await
-            .map_err(|(error, _)| error)?;
-        receive(response).await
+            .unwrap_or_else(|error| Err((Error::Timeout, error.to_string())))
+            .map_err(|(error, reason)| {
+                tracing::warn!(connection=%name, %reason, "direct call failed");
+                error
+            })
     }
 }
 
-type Failure = (&'static str, String);
+pub(crate) fn bounded(mut message: String) -> String {
+    message.truncate(message.floor_char_boundary(1024));
+    message
+}
+
+fn cause(context: &str, error: impl Into<anyhow::Error>) -> String {
+    use std::fmt::Write as _;
+
+    let mut message = context.to_owned();
+    for source in error.into().chain() {
+        // Hyper 1.12 can include a trailer value in an InvalidInput message.
+        if let Some(error) = source.downcast_ref::<std::io::Error>()
+            && error.kind() == std::io::ErrorKind::InvalidInput
+        {
+            write!(message, ": {}", error.kind()).unwrap();
+        } else {
+            write!(message, ": {source}").unwrap();
+        }
+    }
+    bounded(message)
+}
 
 pub(crate) enum Delivery {
     Answer(u16, Vec<u8>),
-    Down(&'static str, String),
-    Refused(&'static str),
+    Down(String),
+    Refused(String),
 }
 
 impl Connection {
@@ -340,29 +373,25 @@ impl Connection {
     async fn dispatch(
         self: &Arc<Self>,
         mut outbound: hyper::Request<Vec<u8>>,
-    ) -> Result<hyper::Response<hyper::body::Incoming>, (Error, Failure)> {
+    ) -> Result<hyper::Response<hyper::body::Incoming>, (Error, String)> {
         let source = Arc::clone(self);
         let token = tokio::task::spawn_blocking(move || authorization(&source.config.token_file))
             .await
             .map_err(|_| {
                 (
                     Error::CredentialUnavailable,
-                    ("token reader unavailable", String::new()),
+                    "token reader unavailable".into(),
                 )
             })?
             .map_err(|error| {
                 (
                     Error::CredentialUnavailable,
-                    ("token unavailable", error.root_cause().to_string()),
+                    cause("token unavailable", error),
                 )
             })?;
         outbound.headers_mut().insert(AUTHORIZATION, token);
-        check_headers(outbound.headers(), (0, 0)).ok_or_else(|| {
-            (
-                Error::Incompatible,
-                ("header limit exceeded", String::new()),
-            )
-        })?;
+        check_headers(outbound.headers(), (0, 0))
+            .ok_or_else(|| (Error::Incompatible, "header limit exceeded".into()))?;
         self.client
             .request(outbound.map(|body| Full::new(Bytes::from(body))))
             .await
@@ -372,9 +401,7 @@ impl Connection {
                 } else {
                     "HTTP request failed"
                 };
-                let source = std::error::Error::source(&error)
-                    .map_or_else(|| error.to_string(), ToString::to_string);
-                (Error::Transport(detail.into()), (detail, source))
+                (Error::Transport(detail.into()), cause(detail, error))
             })
     }
 
@@ -407,21 +434,21 @@ impl Connection {
 
     pub(crate) async fn deliver(self: &Arc<Self>, row: &Saved) -> Delivery {
         let Ok(request) = self.restore(row) else {
-            return Delivery::Refused("invalid saved request");
+            return Delivery::Refused("invalid saved request".into());
         };
         let response = match self.dispatch(request).await {
             Ok(response) => response,
-            Err((Error::Incompatible, (reason, _))) => return Delivery::Refused(reason),
-            Err((_, (reason, source))) => return Delivery::Down(reason, source),
+            Err((Error::Incompatible, reason)) => return Delivery::Refused(reason),
+            Err((_, reason)) => return Delivery::Down(reason),
         };
         let status = response.status().as_u16();
         if status == 401 {
-            return Delivery::Down("HTTP 401", String::new());
+            return Delivery::Down("HTTP 401".into());
         }
         match read_response(response).await {
             Ok((_, body)) => Delivery::Answer(status, body),
             Err(ResponseError::Limit) => Delivery::Answer(status, Vec::new()),
-            Err(ResponseError::Lost(error)) => Delivery::Down("response lost", error.to_string()),
+            Err(ResponseError::Lost(error)) => Delivery::Down(cause("response lost", error)),
         }
     }
 
@@ -526,10 +553,16 @@ async fn read_response(
     Ok((parts, bytes))
 }
 
-async fn receive(response: hyper::Response<hyper::body::Incoming>) -> Result<Response, Error> {
-    let (parts, bytes) = read_response(response)
-        .await
-        .map_err(|_| Error::Transport("connection-response-lost".into()))?;
+async fn receive(
+    response: hyper::Response<hyper::body::Incoming>,
+) -> Result<Response, (Error, String)> {
+    let (parts, bytes) = read_response(response).await.map_err(|error| {
+        let reason = match error {
+            ResponseError::Limit => "response limit exceeded".into(),
+            ResponseError::Lost(error) => cause("response lost", error),
+        };
+        (Error::Transport("connection-response-lost".into()), reason)
+    })?;
     Ok(Response {
         external_system: None,
         status: parts.status.as_u16(),
@@ -628,15 +661,76 @@ mod tests {
             pending,
         };
         let result = component
-            .send(Request {
-                requirement: "readings".into(),
-                method: "GET".into(),
-                path_and_query: "/counter/get".into(),
-                headers: vec![],
-                body: None,
-                idempotency_key: None,
-            })
+            .send(
+                Request {
+                    requirement: "readings".into(),
+                    method: "GET".into(),
+                    path_and_query: "/counter/get".into(),
+                    headers: vec![],
+                    body: None,
+                    idempotency_key: None,
+                },
+                Instant::now() + Duration::from_secs(30),
+            )
             .await;
         assert!(matches!(result, Err(Error::Unbound)));
+    }
+
+    #[tokio::test]
+    async fn read_only_connection_neither_sends_nor_saves_a_post() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let token = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token.path(), "device-test").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = toml::from_str::<crate::EdgeConfig>(
+            &include_str!("../edge.example.toml")
+                .replace(
+                    "routes.example.test",
+                    &listener.local_addr().unwrap().to_string(),
+                )
+                .replace("/etc/wamn-edge/device.pat", token.path().to_str().unwrap()),
+        )
+        .unwrap();
+        let store = EdgeStore::open(directory.path().join("edge.db"))
+            .await
+            .unwrap();
+        let pending = Pending::new(store.clone(), &settings.store, &settings.connection)
+            .await
+            .unwrap();
+        let connection = Connection::new(settings.connection.remove("readings").unwrap()).unwrap();
+        let component = ComponentHttp {
+            bindings: HashMap::from([(
+                "readings".into(),
+                Binding {
+                    connection: Arc::new(connection),
+                    read_only: true,
+                },
+            )]),
+            pending,
+        };
+        let result = component
+            .send(
+                Request {
+                    requirement: "readings".into(),
+                    method: "POST".into(),
+                    path_and_query: "/counter/create".into(),
+                    headers: vec![],
+                    body: Some(br#"[{"request_id":"r"}]"#.to_vec()),
+                    idempotency_key: None,
+                },
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::AuthorityDenied)));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_request")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

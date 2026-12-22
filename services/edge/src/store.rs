@@ -31,6 +31,8 @@ CREATE TABLE pending_request (
     attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL, last_error TEXT,
     failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1))
 ) STRICT;
+CREATE INDEX pending_request_next ON pending_request
+    (failed, connection, next_attempt_at, created_at);
 ";
 
 #[derive(Debug)]
