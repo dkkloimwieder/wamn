@@ -7143,6 +7143,8 @@ dependencies = [
  "wamn-broker",
  "wamn-build-output",
  "wamn-connection-type",
+ "wamn-digest",
+ "wamn-edge-document",
  "wamn-env",
  "wamn-event",
  "wamn-http-client",

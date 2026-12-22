@@ -1,12 +1,41 @@
-The `edge_device` application processes each frame from a serial device on the edge. See the [edge architecture](../../../docs/architecture/edge.md).
-It declares no SQL: no model, no relation, no connection and no migration, so its component imports no `wamn:postgres`.
-Its one command `sample.read` is stateless: it takes `{"request_id", "value": {"frame", "captured_at"}}`, trims the frame, and refuses a blank frame on `value.frame`.
-The edge stores the answer as the sample. If forwarding is enabled, the edge sends the sample to the configured route.
-The edge service owns the committed release bundle that its tests load. [Edge bundle fixture](../../../services/edge/tests/fixtures/edge-device)
-One edge test compares the device guest and declarations with the output of `cargo xtask prepare-tests`.
-The device tests use the bundle's admin grant. The anonymous write test uses a temporary copy without the operation registration or grant.
+# Edge device
 
-[Manifest](wamn.k): Package identity and the declared command. `wamn build` compiles it to `wamn.json` in the build output.
-Generated output: Derived contracts and client code. `wamn build` writes it to `packages/target/wamn/edge_device/`, outside Git.
-[Component](component/): Application guest.
-See [Running tests](../../../docs/operations/running-tests.md) for the preparation steps.
+The [device component](component/) uses two HTTP connections declared in
+[wamn.k](wamn.k). It has no SQL. The edge supplies the bearer token and trusts
+the configured CA. Set both URLs to the platform application's HTTPS API root,
+including the app mount and ending in `/api`. See [edge settings](../../../docs/operations/edge.md).
+
+## Post a reading
+
+Set `device.attachment` to `reading-send-http` and enable `store_and_forward`
+on `connection.readings`. For each serial line the edge calls `reading.send`
+with a request ID, `value.frame` and `value.captured_at`. The command trims the
+frame and refuses a blank `value.frame`. For a frame containing `12 kg`, it
+posts this JSON to `/counter/create` using the original request ID.
+
+```json
+[{"request_id":"scale-42","value":{"label":"12 kg"}}]
+```
+
+The command returns `{"status":202}` once the edge saves the request.
+Check `wamn-edge status` for delivery. After an outage new readings wait behind
+saved ones. A retry can arrive after a later reading. The platform remembers
+request keys for 30 days. If it stored a reading and the reply was lost,
+reconnecting after 30 days can create a duplicate.
+
+## Ask a question
+
+Leave `connection.platform` direct. POST the following list to the local
+`/counter/ask` route with the ID of an existing counter.
+
+```json
+[{"request_id":"question-1","value":{"id":"42"}}]
+```
+
+`counter.ask` sends `GET /counter/get?id=%2242%22` on the read-only connection.
+Its answer contains the counter's `value.label`. A connection failure or missing
+answer produces an error. The edge never queues the question.
+
+The [bundle test](../../../services/edge/tests/bundle.rs) compares the committed
+[fixture](../../../services/edge/tests/fixtures/edge-device) with the prepared
+build. See [running tests](../../../docs/operations/running-tests.md).

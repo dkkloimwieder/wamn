@@ -3,16 +3,16 @@
 import manifest
 
 manifest.Package {
-    package = {id = "edge_device", version = "2.1.1"}
+    package = {id = "edge_device", version = "3.0.0"}
     models = {}
     custom_operations = {
-        "sample.read" = manifest.Command("sample.read") {
+        "reading.send" = manifest.Command("reading.send") {
             connection = None
             transaction = None
             automatic_retry = None
             idempotent_by = "stateless"
-            label = "Read a sample"
-            description = "The edge device turns one serial frame into a sample that it stores and can forward. This operation declares no SQL."
+            label = "Send a reading"
+            description = "Post the trimmed frame as a counter label."
             input: {
                 request_id = "request_id"
                 labels = {
@@ -21,12 +21,25 @@ manifest.Package {
                 }
             }
         }
+        "counter.ask" = manifest.Command("counter.ask") {
+            connection = None
+            transaction = None
+            automatic_retry = None
+            idempotent_by = "stateless"
+            label = "Ask for a counter"
+            description = "Read a counter label from the platform."
+            input: {request_id = "request_id"}
+        }
     }
-    connections = {}
-    components = {device = {}}
+    connections = {
+        readings = {interface = "wamn:connection/http@0.1.0", mode = "write"}
+        platform = {interface = "wamn:connection/http@0.1.0", mode = "read"}
+    }
+    components = {device = {connections = ["readings", "platform"]}}
     routes = {
         operations = {
-            "sample.read" = {id = "sample-read-http", path = "/sample/read"}
+            "reading.send" = {id = "reading-send-http", path = "/reading/send"}
+            "counter.ask" = {id = "counter-ask-http", path = "/counter/ask"}
         }
     }
 }

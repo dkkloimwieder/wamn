@@ -2,11 +2,12 @@
 
 use std::path::Path;
 
-use wamn_component_policy::{PackageManifest, normalize_component_fact};
+use wamn_component_policy::{PackageManifest, instance_type, normalize_component_fact};
 use wamn_digest::bytes_sha256;
 use wamn_edge_document::edge_bundle::local_component_path;
 use wamn_edge_document::{RELEASE_MANIFEST_FILE_NAME, RouteAttachment, ServingManifest};
 use wamn_package::{AttachmentAuthPolicy, ComponentDeclaration, PackageCoordinate};
+use wash_runtime::wasmtime::component::Component;
 
 fn read_prepared(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|error| {
@@ -39,6 +40,7 @@ fn the_committed_device_guest_matches_the_prepared_build() {
     );
 
     assert_eq!(manifest.components.len(), deploy.declarations.len());
+    let engine = wamn_engine::build_engine(&[]).expect("build the edge engine");
     for (component, declaration) in deploy.declarations {
         let descriptor = &manifest
             .components
@@ -63,6 +65,12 @@ fn the_committed_device_guest_matches_the_prepared_build() {
             digest,
             "the committed guest {component} differs from the prepared build"
         );
+        let guest = Component::new(engine.inner(), &guest).expect("load the prepared guest");
+        let guest_type = guest.component_type();
+        let imports = guest_type
+            .imports(guest.engine())
+            .map(|(name, item)| instance_type(name, item.implements).to_owned());
+        // Normalization checks the stored effects against the prepared guest's imports.
         let expected = normalize_component_fact(
             ComponentDeclaration {
                 target: target.clone(),
@@ -72,32 +80,33 @@ fn the_committed_device_guest_matches_the_prepared_build() {
                 connections: declaration.connections,
             },
             digest,
-            [],
-            Vec::new(),
+            imports,
+            descriptor.effects.clone(),
         )
         .expect("normalize the prepared component declaration");
+        assert_eq!(descriptor.imports, expected.imports);
         assert_eq!(descriptor.interface_version, expected.interface_version);
         assert_eq!(descriptor.connections, expected.connections);
         assert_eq!(descriptor.operations, expected.operations);
     }
 
-    let mut additions = manifest
+    for id in manifest
         .attachments
         .keys()
-        .filter(|id| !deploy.routes.contains_key(*id));
-    assert_eq!(
-        admitted.auth_policy(
-            additions
-                .next()
-                .expect("the fixture adds an anonymous attachment")
-        ),
-        Some(&AttachmentAuthPolicy::None)
-    );
-    assert!(
-        additions.next().is_none(),
-        "only the anonymous attachment is added"
-    );
+        .filter(|id| !deploy.routes.contains_key(*id))
+    {
+        assert_eq!(
+            admitted.auth_policy(id),
+            Some(&AttachmentAuthPolicy::None),
+            "extra attachment {id}"
+        );
+    }
     for (id, mut attachment) in deploy.routes {
+        let anonymous = manifest.attachments.iter().any(|(name, route)| {
+            route.operation == attachment.operation
+                && admitted.auth_policy(name) == Some(&AttachmentAuthPolicy::None)
+        });
+        assert!(anonymous, "no anonymous attachment for {id}");
         let type_ = package
             .compiled_operations
             .values()

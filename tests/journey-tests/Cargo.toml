@@ -14,6 +14,8 @@ wamn-storage.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wamn-app.workspace = true
+wamn-digest.workspace = true
+wamn-edge-document.workspace = true
 wamn-build-output.workspace = true
 wamn-broker.workspace = true
 wamn-event.workspace = true
@@ -47,7 +49,7 @@ tower-service.workspace = true
 kube = { workspace = true, features = ["ws"] }
 k8s-openapi = { workspace = true }
 rustls.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["pty"] }
 # The host user and CDC checks connect to NATS with signed users.
 async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys"] }
 nkeys.workspace = true

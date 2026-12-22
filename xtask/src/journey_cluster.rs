@@ -188,7 +188,12 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         serde_json::to_vec(&serde_json::json!({"auths": {REGISTRY_ADDRESS: {}}}))?,
     )?;
 
-    process::run(root, "cargo", &["build", "--locked", "-p", "wamn-cli"]).await?;
+    process::run(
+        root,
+        "cargo",
+        &["build", "--locked", "-p", "wamn-cli", "-p", "wamn-edge"],
+    )
+    .await?;
     let wamn = cargo_metadata::MetadataCommand::new()
         .current_dir(root)
         .no_deps()
