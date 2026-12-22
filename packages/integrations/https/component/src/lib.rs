@@ -21,7 +21,7 @@ wit_bindgen::generate!({
 
 use contract::{HttpErrorDetail, SendError, SendRequest, SendResult};
 use exports::https::request::send as contract;
-use http::header::{CONTENT_TYPE, HeaderName};
+use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::Value;
 use wamn::connection::http::{ConnectionError, Header, Request, Response, send};
 use wamn::node::types::{ErrorDetail, JsonValue, NodeContext, NodeError};
@@ -85,7 +85,7 @@ fn prepare(input: SendRequest) -> Result<Request, SendError> {
     ) {
         return Err(invalid("method"));
     }
-    if !input.path.starts_with('/') {
+    if !input.path.starts_with('/') || input.path == "/" || input.path.starts_with("//") {
         return Err(invalid("path"));
     }
     let json = input.body.encoded_json;
@@ -94,10 +94,21 @@ fn prepare(input: SendRequest) -> Result<Request, SendError> {
         _ => Some(json.into_bytes()),
     };
     let mut headers = Vec::with_capacity(input.headers.len());
+    let mut idempotency_key = None;
     let mut has_type = false;
     for header in input.headers {
         let name =
             HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| invalid("headers"))?;
+        if name == "idempotency-key" {
+            if idempotency_key.is_some()
+                || header.value.is_empty()
+                || HeaderValue::from_str(&header.value).is_err()
+            {
+                return Err(invalid("headers"));
+            }
+            idempotency_key = Some(header.value);
+            continue;
+        }
         if name == CONTENT_TYPE {
             if body.is_none() {
                 continue;
@@ -121,7 +132,7 @@ fn prepare(input: SendRequest) -> Result<Request, SendError> {
         path_and_query: input.path,
         headers,
         body,
-        idempotency_key: None,
+        idempotency_key,
     })
 }
 
