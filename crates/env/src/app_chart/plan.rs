@@ -61,6 +61,13 @@ pub fn roles(
     let mut components = Vec::new();
     let mut connection_plan = ConnectionPlan::default();
     let bindings = bindings.iter().filter(|binding| &binding.app == app);
+    // The host reaches Cloud Storage for a store without a component too.
+    if bindings
+        .clone()
+        .any(|binding| binding.integration_type.as_str() == "gcs")
+    {
+        connection_plan.ports.insert(443);
+    }
     let integration_repository =
         wamn_oci_reference::parse_component_artifact_base(integration_repository);
     let component_names: BTreeSet<_> = published_components(package_manifests)
@@ -756,6 +763,23 @@ mod tests {
             component("b", &[OPERATION], &[]),
         ]);
         assert!(render(&duplicate, &[]).is_err());
+    }
+
+    #[test]
+    fn only_gcs_adds_a_storage_port() {
+        let packages = packages(&[component("a", &[], &[])]);
+        let mut store = binding("files", "c1", "a");
+        store.components.clear();
+        store.interface = super::ComponentConnectionType::Blobstore
+            .interfaces()
+            .next()
+            .unwrap()
+            .into();
+        for (provider, ports) in [("gcs", vec![443]), ("s3", vec![])] {
+            store.integration_type = provider.parse().unwrap();
+            let route = render(&packages, std::slice::from_ref(&store)).unwrap();
+            assert_eq!(route.connection_ports, ports.into_iter().collect());
+        }
     }
 
     #[test]
