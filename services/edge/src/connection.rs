@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full, Limited};
+use http_body_util::{BodyExt as _, Full};
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, HeaderValue};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
@@ -86,16 +86,9 @@ impl Connections {
     ) -> anyhow::Result<Self> {
         let mut connections = HashMap::new();
         for (name, config) in settings {
-            let tls = connector(config.ca_file.as_deref())
-                .with_context(|| format!("connection {name}"))?;
-            let client = Client::builder(TokioExecutor::new())
-                .pool_idle_timeout(Duration::from_secs(10))
-                .pool_timer(TokioTimer::new())
-                .retry_canceled_requests(false)
-                .http1_max_headers(MAX_HEADERS)
-                .http1_max_buf_size(MAX_HEADER_BYTES)
-                .build(tls);
-            connections.insert(name, Arc::new(Connection { config, client }));
+            let connection =
+                Connection::new(config).with_context(|| format!("connection {name}"))?;
+            connections.insert(name, Arc::new(connection));
         }
         let mut components = HashMap::new();
         // admitted_components preserves manifest order.
@@ -326,7 +319,24 @@ impl ComponentHttp {
 
 type Failure = (&'static str, String);
 
+pub(crate) enum Delivery {
+    Answer(u16, Vec<u8>),
+    Down(&'static str, String),
+    Refused(&'static str),
+}
+
 impl Connection {
+    pub(crate) fn new(config: ConnectionConfig) -> anyhow::Result<Self> {
+        let tls = connector(config.ca_file.as_deref())?;
+        let client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(10))
+            .pool_timer(TokioTimer::new())
+            .retry_canceled_requests(false)
+            .http1_max_headers(MAX_HEADERS)
+            .http1_max_buf_size(MAX_HEADER_BYTES)
+            .build(tls);
+        Ok(Self { config, client })
+    }
     async fn dispatch(
         self: &Arc<Self>,
         mut outbound: hyper::Request<Vec<u8>>,
@@ -368,37 +378,50 @@ impl Connection {
             })
     }
 
-    pub(crate) async fn deliver(
-        self: &Arc<Self>,
-        row: &Saved,
-    ) -> anyhow::Result<Result<(u16, Vec<u8>), Failure>> {
+    fn restore(&self, row: &Saved) -> anyhow::Result<hyper::Request<Vec<u8>>> {
+        anyhow::ensure!(
+            crate::pending::valid_write(&row.body)
+                && matches!(
+                    row.method.to_ascii_uppercase().as_str(),
+                    "POST" | "PUT" | "PATCH" | "DELETE"
+                ),
+            "invalid saved write"
+        );
         let mut request = self
             .prepare(&row.method, &row.path, row.body.as_bytes().to_vec())
-            .map_err(|_| anyhow::anyhow!("invalid saved request"))?;
+            .map_err(|_| anyhow::anyhow!("invalid saved target"))?;
         let headers: Vec<(String, String)> = serde_json::from_str(&row.headers)?;
+        anyhow::ensure!(headers.len() <= MAX_HEADERS, "too many saved headers");
         for (name, value) in headers {
-            request.headers_mut().append(
-                HeaderName::from_bytes(name.as_bytes())?,
-                HeaderValue::from_str(&value)?,
+            let name = HeaderName::from_bytes(name.as_bytes())?;
+            anyhow::ensure!(
+                name != AUTHORIZATION && (!reserved_header(&name) || name == "idempotency-key"),
+                "invalid saved header"
             );
+            request
+                .headers_mut()
+                .append(name, HeaderValue::from_str(&value)?);
         }
+        Ok(request)
+    }
+
+    pub(crate) async fn deliver(self: &Arc<Self>, row: &Saved) -> Delivery {
+        let Ok(request) = self.restore(row) else {
+            return Delivery::Refused("invalid saved request");
+        };
         let response = match self.dispatch(request).await {
             Ok(response) => response,
-            Err((_, reason)) => return Ok(Err(reason)),
+            Err((Error::Incompatible, (reason, _))) => return Delivery::Refused(reason),
+            Err((_, (reason, source))) => return Delivery::Down(reason, source),
         };
         let status = response.status().as_u16();
         if status == 401 {
-            return Ok(Ok((status, Vec::new())));
+            return Delivery::Down("HTTP 401", String::new());
         }
-        match Limited::new(response.into_body(), MAX_BODY_BYTES)
-            .collect()
-            .await
-        {
-            Ok(body) => Ok(Ok((status, body.to_bytes().to_vec()))),
-            Err(error) if error.is::<http_body_util::LengthLimitError>() => {
-                Ok(Ok((status, Vec::new())))
-            }
-            Err(error) => Ok(Err(("response lost", error.to_string()))),
+        match read_response(response).await {
+            Ok((_, body)) => Delivery::Answer(status, body),
+            Err(ResponseError::Limit) => Delivery::Answer(status, Vec::new()),
+            Err(ResponseError::Lost(error)) => Delivery::Down("response lost", error.to_string()),
         }
     }
 
@@ -477,21 +500,36 @@ fn check_headers(
     Some((count, bytes))
 }
 
-async fn receive(response: hyper::Response<hyper::body::Incoming>) -> Result<Response, Error> {
-    let (parts, body) = response.into_parts();
-    let lost = || Error::Transport("connection-response-lost".into());
-    let mut budget = check_headers(&parts.headers, (0, 0)).ok_or_else(lost)?;
-    let mut body = Limited::new(body, MAX_BODY_BYTES);
+enum ResponseError {
+    Limit,
+    Lost(hyper::Error),
+}
+
+async fn read_response(
+    response: hyper::Response<hyper::body::Incoming>,
+) -> Result<(hyper::http::response::Parts, Vec<u8>), ResponseError> {
+    let (parts, mut body) = response.into_parts();
+    let mut budget = check_headers(&parts.headers, (0, 0)).ok_or(ResponseError::Limit)?;
     let mut bytes = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| lost())?;
+        let frame = frame.map_err(ResponseError::Lost)?;
         if let Some(data) = frame.data_ref() {
+            if data.len() > MAX_BODY_BYTES - bytes.len() {
+                return Err(ResponseError::Limit);
+            }
             bytes.extend_from_slice(data);
         }
         if let Some(trailers) = frame.trailers_ref() {
-            budget = check_headers(trailers, budget).ok_or_else(lost)?;
+            budget = check_headers(trailers, budget).ok_or(ResponseError::Limit)?;
         }
     }
+    Ok((parts, bytes))
+}
+
+async fn receive(response: hyper::Response<hyper::body::Incoming>) -> Result<Response, Error> {
+    let (parts, bytes) = read_response(response)
+        .await
+        .map_err(|_| Error::Transport("connection-response-lost".into()))?;
     Ok(Response {
         external_system: None,
         status: parts.status.as_u16(),

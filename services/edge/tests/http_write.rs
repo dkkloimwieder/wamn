@@ -214,10 +214,16 @@ listen = "127.0.0.1:0"
     let _ = task.await;
     let error = ask("offline").await;
     assert!(error[0].get("error").is_some(), "{error}");
-    let status = wamn_edge::read_status(&directory.path().join("edge.db"))
-        .await
-        .unwrap();
-    assert_eq!(status["connections"]["readings"]["waiting"], 0);
     drop(client);
     edge.stop().await.expect("stop the edge");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(directory.path().join("edge.db"))
+        .read_only(true);
+    let store = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_request)")
+        .fetch_one(&store)
+        .await
+        .unwrap();
+    assert!(!pending);
+    store.close().await;
 }

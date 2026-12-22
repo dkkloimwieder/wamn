@@ -1,6 +1,6 @@
 //! Durable outgoing writes. Each configured connection sends one request at a time.
 use crate::config::{ConnectionConfig, StoreAndForward, StoreConfig, WhenFull};
-use crate::connection::Connection;
+use crate::connection::{Connection, Delivery};
 use crate::store::EdgeStore;
 use chrono::{DateTime, SecondsFormat, Utc};
 
@@ -14,7 +14,7 @@ use tokio::time::{sleep, timeout};
 
 #[derive(Debug, Default)]
 struct State {
-    up: bool,
+    up: Option<bool>,
     last_success: Option<String>,
     last_error: Option<String>,
     lost: u64,
@@ -46,7 +46,10 @@ pub(crate) struct Saved {
 
 pub(crate) fn valid_write(body: &str) -> bool {
     serde_json::from_str::<Vec<Value>>(body).is_ok_and(|items| {
-        !items.is_empty() && items.iter().all(|item| item["request_id"].is_string())
+        !items.is_empty()
+            && items
+                .iter()
+                .all(|item| item["request_id"].as_str().is_some_and(|id| !id.is_empty()))
     })
 }
 
@@ -106,7 +109,7 @@ impl Pending {
             .await?;
             let state = sender.state.lock().await;
             result[name] = json!({
-                "up": state.up,
+                "up": state.up.unwrap_or(false),
                 "waiting": waiting,
                 "oldest": oldest,
                 "failed": failed,
@@ -205,13 +208,16 @@ impl Pending {
     ) -> anyhow::Result<()> {
         let sender = &self.senders[name];
         let pool = self.store.pool();
+        let now = Utc::now();
+        let max_wait = delay(retry.max_retry_wait_seconds);
         let row = sqlx::query(
             "SELECT id,created_at,method,path,headers,body,attempts
             FROM pending_request WHERE connection=? AND failed=0
-             AND next_attempt_at<=? ORDER BY id LIMIT 1",
+             AND (next_attempt_at<=? OR next_attempt_at>?) ORDER BY id LIMIT 1",
         )
         .bind(name)
-        .bind(timestamp(Utc::now()))
+        .bind(timestamp(now))
+        .bind(timestamp(now + max_wait))
         .fetch_optional(pool)
         .await?;
         let Some(row) = row else {
@@ -227,7 +233,7 @@ impl Pending {
                     .to_std()
                     .unwrap_or_default();
                 tokio::select! {
-                    () = sleep(wait) => (),
+                    () = sleep(wait.min(max_wait)) => (),
                     () = sender.ready.notified() => (),
                 }
             } else {
@@ -245,17 +251,17 @@ impl Pending {
             attempts: row.try_get(6)?,
         };
         drop(row);
-        let answer = match timeout(delay(retry.timeout_seconds), connection.deliver(&saved)).await {
-            Ok(result) => result?,
-            Err(error) => Err(("request timeout", error.to_string())),
-        };
-        let answer = match answer {
-            Ok((401, _)) => Err(("HTTP 401", String::new())),
-            other => other,
-        };
-        let (status, body) = match answer {
-            Ok(answer) => answer,
-            Err((reason, source)) => {
+        let delivery = timeout(delay(retry.timeout_seconds), connection.deliver(&saved))
+            .await
+            .unwrap_or_else(|error| Delivery::Down("request timeout", error.to_string()));
+        let (status, body) = match delivery {
+            Delivery::Answer(status, body) => (status, body),
+            Delivery::Refused(reason) => {
+                return self
+                    .record(name, &saved, retry, None, reason.to_owned(), None)
+                    .await;
+            }
+            Delivery::Down(reason, source) => {
                 let message = if source.is_empty() {
                     reason.to_owned()
                 } else {
@@ -263,10 +269,10 @@ impl Pending {
                 };
                 {
                     let mut state = sender.state.lock().await;
-                    if state.up || state.last_error.is_none() {
+                    if state.up != Some(false) {
                         tracing::warn!(connection=name,%reason,"connection down");
                     }
-                    state.up = false;
+                    state.up = Some(false);
                     state.last_error = Some(reason.to_owned());
                 }
                 sqlx::query("UPDATE pending_request SET last_error=? WHERE id=? AND created_at=?")
@@ -283,7 +289,26 @@ impl Pending {
             }
         };
         *reconnect = retry.retry_wait_seconds;
-        self.record(name, &saved, retry, status, &body).await
+        {
+            let mut state = sender.state.lock().await;
+            if state.up == Some(false) {
+                tracing::info!(connection = name, "connection restored");
+            }
+            state.up = Some(true);
+        }
+        let response = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        if (200..300).contains(&status) && accepted(&saved.body, &response)? {
+            sqlx::query("DELETE FROM pending_request WHERE id=? AND created_at=?")
+                .bind(saved.id)
+                .bind(&saved.created)
+                .execute(pool)
+                .await?;
+            sender.state.lock().await.last_success = Some(timestamp(Utc::now()));
+            return Ok(());
+        }
+        let (message, code) = failure(status, &response);
+        self.record(name, &saved, retry, Some(status), message, code)
+            .await
     }
 
     async fn record(
@@ -291,27 +316,11 @@ impl Pending {
         name: &str,
         saved: &Saved,
         retry: &StoreAndForward,
-        status: u16,
-        body: &[u8],
+        status: Option<u16>,
+        message: String,
+        code: Option<String>,
     ) -> anyhow::Result<()> {
         let pool = self.store.pool();
-        let sender = &self.senders[name];
-        let mut state = sender.state.lock().await;
-        if !state.up && state.last_error.is_some() {
-            tracing::info!(connection = name, "connection restored");
-        }
-        state.up = true;
-        let response = serde_json::from_slice::<Value>(body).unwrap_or_default();
-        if (200..300).contains(&status) && accepted(&saved.body, &response)? {
-            sqlx::query("DELETE FROM pending_request WHERE id=? AND created_at=?")
-                .bind(saved.id)
-                .bind(&saved.created)
-                .execute(pool)
-                .await?;
-            state.last_success = Some(timestamp(Utc::now()));
-            return Ok(());
-        }
-        let (message, code) = failure(status, &response);
         let attempts = saved.attempts.saturating_add(1);
         let failed = attempts >= retry.max_attempts;
         let seconds = retry
@@ -332,12 +341,12 @@ impl Pending {
         .execute(pool)
         .await?
         .rows_affected();
-        let mut summary = format!("HTTP {status}");
+        let mut summary = status.map_or_else(|| message, |status| format!("HTTP {status}"));
         if let Some(code) = &code {
             summary.push(' ');
             summary.push_str(code);
         }
-        state.last_error = Some(summary);
+        self.senders[name].state.lock().await.last_error = Some(summary);
         if changed > 0 {
             let path = saved.path.split('?').next().unwrap_or_default();
             if failed {
@@ -395,13 +404,19 @@ fn failure(status: u16, response: &Value) -> (String, Option<String>) {
                 .find_map(|item| item.get("error"))
         })
         .unwrap_or(response);
-    let Some(code) = error["code"].as_str() else {
+    let Some(code) = error["code"].as_str().filter(|code| {
+        !code.is_empty()
+            && code.len() <= 64
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    }) else {
         return (format!("HTTP {status}"), None);
     };
     let detail = json!({"code":code,"detail":error["detail"]});
     (
         bounded(format!("HTTP {status} {detail}")),
-        Some(code.chars().filter(|c| !c.is_control()).take(100).collect()),
+        Some(code.to_owned()),
     )
 }
 
@@ -411,7 +426,14 @@ mod tests {
 
     #[test]
     fn writes_require_request_ids_and_answers_for_every_id() {
-        for invalid in ["{}", "[]", r#"[{"request_id":2}]"#, "[{}]", r#"[["id"]]"#] {
+        for invalid in [
+            "{}",
+            "[]",
+            r#"[{"request_id":""}]"#,
+            r#"[{"request_id":2}]"#,
+            "[{}]",
+            r#"[["id"]]"#,
+        ] {
             assert!(!valid_write(invalid));
         }
         let body = r#"[{"request_id":"a"},{"request_id":"b"}]"#;
@@ -420,6 +442,77 @@ mod tests {
         assert!(!accepted(body, &answer).unwrap());
         answer[1] = json!({"request_id":"a","value":{}});
         assert!(accepted(body, &answer).unwrap());
+    }
+
+    #[test]
+    fn only_short_ascii_error_codes_reach_status_and_logs() {
+        for code in ["bad code", "a/b", "é", &"x".repeat(65)] {
+            let response = json!({"error":{"code":code,"detail":{"field":"label"}}});
+            assert_eq!(failure(400, &response), (String::from("HTTP 400"), None));
+        }
+        let code = "A_9.".repeat(16);
+        let (_, visible) = failure(400, &json!([{"error":{"code":code}}]));
+        assert_eq!(visible, Some(code));
+    }
+
+    #[tokio::test]
+    async fn local_refusals_count_and_a_backward_clock_step_cannot_strand_retries() {
+        let directory = tempfile::tempdir().unwrap();
+        let token = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token.path(), "x".repeat(2048)).unwrap();
+        let mut config =
+            toml::from_str::<crate::EdgeConfig>(include_str!("../edge.example.toml")).unwrap();
+        let store = EdgeStore::open(directory.path().join("edge.db"))
+            .await
+            .unwrap();
+        let pending = Pending::new(store, &config.store, &config.connection)
+            .await
+            .unwrap();
+        let mut settings = config.connection.remove("readings").unwrap();
+        settings.token_file = token.path().to_path_buf();
+        let mut retry = settings.store_and_forward.take().unwrap();
+        retry.max_attempts = 2;
+        let connection = Arc::new(Connection::new(settings).unwrap());
+        // The headers fit until the sender adds the token.
+        let headers = json!([["x-data", "a".repeat(31 * 1024)]]).to_string();
+        for value in [headers, "invalid JSON".into()] {
+            assert!(
+                pending
+                    .save(
+                        "readings".into(),
+                        "POST".into(),
+                        "/counter/create".into(),
+                        value,
+                        r#"[{"request_id":"r"}]"#.into()
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+        let pool = pending.store.pool();
+        let mut reconnect = retry.retry_wait_seconds;
+        for attempt in 1..=2 {
+            if attempt == 2 {
+                // Simulate a clock correction between scheduling and selecting the retry.
+                sqlx::query("UPDATE pending_request SET next_attempt_at=?")
+                    .bind(timestamp(Utc::now() + chrono::Duration::days(365)))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                pending
+                    .step("readings", &connection, &retry, &mut reconnect)
+                    .await
+                    .unwrap();
+            }
+            let rows: Vec<(i64, bool)> =
+                sqlx::query_as("SELECT attempts,failed FROM pending_request ORDER BY id")
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(rows, [(attempt, attempt == 2); 2]);
+        }
     }
 
     #[tokio::test]
