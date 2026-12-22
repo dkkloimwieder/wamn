@@ -23,6 +23,7 @@ interface send {
 
   record http-error-detail {
     observed: string,
+    body: option<string>,
   }
 
   variant send-error {
