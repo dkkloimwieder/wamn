@@ -3,7 +3,6 @@
 
 use crate::serving_context::ReleaseTarget;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -133,10 +132,24 @@ pub struct SerialConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "ConnectionSettings")]
-pub(crate) struct ConnectionConfig {
+#[serde(tag = "type", rename_all = "lowercase")]
+pub(crate) enum ConnectionConfig {
+    Http(HttpConnectionConfig),
+}
+
+impl ConnectionConfig {
+    pub(crate) fn store_and_forward(&self) -> Option<&StoreAndForward> {
+        match self {
+            Self::Http(http) => http.store_and_forward.as_ref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "HttpConnectionSettings")]
+pub(crate) struct HttpConnectionConfig {
     pub url: wamn_authority::connection_authority::HttpConnectionAuthority,
-    pub token_file: PathBuf,
+    pub token_file: Option<std::sync::Arc<Path>>,
     pub ca_file: Option<PathBuf>,
     pub store_and_forward: Option<StoreAndForward>,
 }
@@ -152,35 +165,54 @@ pub(crate) struct StoreAndForward {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ConnectionSettings {
-    r#type: String,
+struct HttpConnectionSettings {
     url: String,
-    token_file: PathBuf,
+    token_file: Option<PathBuf>,
     ca_file: Option<PathBuf>,
     #[serde(default)]
     store_and_forward: bool,
-    max_attempts: Option<NonZeroU32>,
-    retry_wait_seconds: Option<NonZeroU32>,
-    max_retry_wait_seconds: Option<NonZeroU32>,
-    max_reconnect_wait_seconds: Option<NonZeroU32>,
-    timeout_seconds: Option<NonZeroU32>,
+    max_attempts: Option<u32>,
+    retry_wait_seconds: Option<u32>,
+    max_retry_wait_seconds: Option<u32>,
+    max_reconnect_wait_seconds: Option<u32>,
+    timeout_seconds: Option<u32>,
 }
 
-impl TryFrom<ConnectionSettings> for ConnectionConfig {
+impl TryFrom<HttpConnectionSettings> for HttpConnectionConfig {
     type Error = String;
 
-    fn try_from(settings: ConnectionSettings) -> Result<Self, String> {
+    fn try_from(settings: HttpConnectionSettings) -> Result<Self, String> {
         use wamn_authority::connection_authority::{TlsPolicy, parse_http_connection_authority};
-        if settings.r#type != "http" {
-            return Err("connection type must be http".into());
+        let tls = if settings
+            .url
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+        {
+            TlsPolicy::Disabled
+        } else {
+            TlsPolicy::VerifyAuthority
+        };
+        let url = parse_http_connection_authority(&settings.url, tls)
+            .map_err(|_| "url must be a valid HTTP or HTTPS base URL")?;
+        if tls == TlsPolicy::Disabled {
+            if settings.token_file.is_some() {
+                return Err("token_file requires an HTTPS url".into());
+            }
+            if settings.store_and_forward {
+                return Err("store_and_forward requires an HTTPS url".into());
+            }
         }
-        let url = parse_http_connection_authority(&settings.url, TlsPolicy::VerifyAuthority)
-            .map_err(|_| "url must be a valid HTTPS base URL")?;
-        let setting = |name: &str, value: Option<NonZeroU32>, default| {
+        if settings.store_and_forward && settings.token_file.is_none() {
+            return Err("store_and_forward requires token_file".into());
+        }
+        let setting = |name: &str, value: Option<u32>, default| {
             if value.is_some() && !settings.store_and_forward {
                 return Err(format!("{name} requires store_and_forward"));
             }
-            Ok(value.map_or(default, NonZeroU32::get))
+            if value == Some(0) {
+                return Err(format!("{name} must be positive"));
+            }
+            Ok(value.unwrap_or(default))
         };
         let retry = StoreAndForward {
             max_attempts: setting("max_attempts", settings.max_attempts, 20)?,
@@ -205,7 +237,7 @@ impl TryFrom<ConnectionSettings> for ConnectionConfig {
         }
         Ok(Self {
             url,
-            token_file: settings.token_file,
+            token_file: settings.token_file.map(Into::into),
             ca_file: settings.ca_file,
             store_and_forward: settings.store_and_forward.then_some(retry),
         })
@@ -261,14 +293,14 @@ token_file = "/missing"
     #[test]
     fn connections_default_to_direct_and_supply_retry_defaults_when_enabled() {
         let config = EdgeConfig::parse(&format!("{EXAMPLE}{CONNECTION}")).unwrap();
-        let direct = &config.connection["test"];
+        let super::ConnectionConfig::Http(direct) = &config.connection["test"];
         assert!(direct.store_and_forward.is_none());
         assert!(direct.ca_file.is_none());
         let config =
             EdgeConfig::parse(&format!("{EXAMPLE}{CONNECTION}store_and_forward = true")).unwrap();
         assert_eq!(
-            config.connection["test"].store_and_forward,
-            Some(super::StoreAndForward {
+            config.connection["test"].store_and_forward(),
+            Some(&super::StoreAndForward {
                 max_attempts: 20,
                 retry_wait_seconds: 5,
                 max_retry_wait_seconds: 900,
@@ -282,7 +314,11 @@ token_file = "/missing"
     fn invalid_connections_name_the_setting() {
         let refused = |text: &str, setting: &str| {
             let error = EdgeConfig::parse(text).unwrap_err();
-            assert!(format!("{error:#}").contains(setting), "{error:#}");
+            let message = format!("{error:#}");
+            assert!(message.contains(setting), "{message}");
+            if setting != "max_bytes" {
+                assert!(message.contains("connection.test"), "{message}");
+            }
         };
         refused(
             &EXAMPLE.replace("max_bytes = 1073741824", "max_bytes = 0"),
@@ -307,9 +343,19 @@ token_file = "/missing"
                 name,
             );
         }
+        let direct = CONNECTION.split_once("token_file").unwrap().0;
+        let local = direct.replace("https://", "http://");
         refused(
-            &format!("{EXAMPLE}{}", CONNECTION.replace("https://", "http://")),
-            "url",
+            &format!("{EXAMPLE}{local}token_file = \"/missing\""),
+            "token_file",
+        );
+        refused(
+            &format!("{EXAMPLE}{local}store_and_forward = true"),
+            "store_and_forward",
+        );
+        refused(
+            &format!("{EXAMPLE}{direct}store_and_forward = true"),
+            "token_file",
         );
         refused(
             &format!("{EXAMPLE}{}", CONNECTION.replacen("http", "other", 1)),

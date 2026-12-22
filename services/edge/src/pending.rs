@@ -80,7 +80,7 @@ impl Pending {
     ) -> anyhow::Result<Arc<Self>> {
         let mut senders: HashMap<_, _> = settings
             .iter()
-            .filter(|(_, s)| s.store_and_forward.is_some())
+            .filter(|(_, s)| s.store_and_forward().is_some())
             .map(|(name, _)| (name.to_owned(), Sender::default()))
             .collect();
         let counts: Vec<(String, i64)> =
@@ -474,8 +474,8 @@ mod tests {
         let pending = Pending::new(store, &config.store, &config.connection)
             .await
             .unwrap();
-        let mut settings = config.connection.remove("readings").unwrap();
-        settings.token_file = token.path().to_path_buf();
+        let ConnectionConfig::Http(mut settings) = config.connection.remove("readings").unwrap();
+        settings.token_file = Some(token.path().into());
         let mut retry = settings.store_and_forward.take().unwrap();
         retry.max_attempts = 2;
         let connection = Arc::new(Connection::new(settings).unwrap());

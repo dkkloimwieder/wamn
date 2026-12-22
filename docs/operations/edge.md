@@ -44,10 +44,10 @@ The edge refuses to start if a declaration lacks settings.
 | `device.serial.baud` | Required with device | Serial speed in baud |
 | `device.serial.max_frame` | Required with device | Maximum bytes before the newline |
 | `connection.<name>.type` | Required | Must be `"http"` |
-| `connection.<name>.url` | Required | HTTPS base URL, including the application path |
-| `connection.<name>.token_file` | Required | Device bearer token file, mode `0600` |
+| `connection.<name>.url` | Required | HTTP or HTTPS base URL, including the application path |
+| `connection.<name>.token_file` | Optional | HTTPS bearer token file, mode `0600`. Required for store and forward |
 | `connection.<name>.ca_file` | System roots only | Optional PEM file of additional trusted certificates |
-| `connection.<name>.store_and_forward` | `false` | Save writes and send them in the background |
+| `connection.<name>.store_and_forward` | `false` | Save writes and send them in the background over HTTPS with a token |
 | `connection.<name>.max_attempts` | `20` | Counted attempts before a request fails |
 | `connection.<name>.retry_wait_seconds` | `5` | First delay for a retry or reconnect |
 | `connection.<name>.max_retry_wait_seconds` | `900` | Longest delay for one request |
@@ -59,7 +59,11 @@ They and `max_bytes` must be positive. Neither maximum wait can be shorter than 
 Keep `timeout_seconds` above 60. The platform allows 30 seconds for a call and its web service answers within 60 seconds.
 A shorter wait can make a slow request look like a lost connection, blocking other requests on that connection.
 
-The edge reads the token before each send. Only the file owner may have access.
+For a local container, set `url` to its address, for example `http://127.0.0.1:9000/api`.
+Plain HTTP allows only direct calls. Omit `token_file` and leave `store_and_forward` off.
+Without a token file the edge sends no authorization header. The application cannot supply one.
+
+When configured, the edge reads the token before each send. Only the file owner may have access.
 
 ## Post a reading and ask a question
 

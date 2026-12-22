@@ -104,19 +104,9 @@ impl Visit for ListenAddress<'_> {
     }
 }
 
-#[tokio::test]
-async fn anonymous_writes_replay_once_and_questions_call_the_platform_directly() {
-    let observed = Arc::new(Observed::default());
-    tracing::subscriber::set_global_default(
-        tracing_subscriber::registry().with(ObserveEdge(Arc::clone(&observed))),
-    )
-    .expect("install the subscriber for this test process");
-
-    let directory = tempfile::tempdir().expect("create the edge run directory");
-    let (mut server, _token) = platform::Platform::new(directory.path()).await;
-    let task = server.start();
-    let config = directory.path().join("edge.toml");
-    let digest = copy_unregistered_bundle(directory.path());
+fn edge_config(directory: &Path, connections: &str) -> wamn_edge::EdgeConfig {
+    let config = directory.join("edge.toml");
+    let digest = copy_unregistered_bundle(directory);
     std::fs::write(
         &config,
         format!(
@@ -138,16 +128,96 @@ route_host = "{ROUTE_HOST}"
 listen = "127.0.0.1:0"
 {}
 "#,
-            server.config,
-            dir = directory.path().display(),
-            db = directory.path().join("edge.db").display(),
+            connections,
+            dir = directory.display(),
+            db = directory.join("edge.db").display(),
         ),
     )
     .expect("write the edge configuration");
-    let edge =
-        wamn_edge::serve(wamn_edge::EdgeConfig::load(&config).expect("read edge configuration"))
+    wamn_edge::EdgeConfig::load(&config).expect("read edge configuration")
+}
+
+async fn ask(
+    client: &Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>,
+    addr: SocketAddr,
+    id: &str,
+) -> Value {
+    let request = Request::post(format!("http://{addr}/counter/ask-anonymous"))
+        .header("host", ROUTE_HOST)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(
+            json!([{"request_id":id,"value":{"id":"one"}}]).to_string(),
+        )))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice::<Value>(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn counter_ask_sends_no_authorization_to_local_http() {
+    let observed = Arc::new(Observed::default());
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(ObserveEdge(Arc::clone(&observed))),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connections = format!(
+        r#"
+[connection.platform]
+type = "http"
+url = "http://{}/local"
+[connection.readings]
+type = "http"
+url = "https://example.test"
+"#,
+        listener.local_addr().unwrap()
+    );
+    let edge = wamn_edge::serve(edge_config(directory.path(), &connections))
+        .await
+        .unwrap();
+    let addr = *observed.addr.get().unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let service =
+            hyper::service::service_fn(async |request: Request<hyper::body::Incoming>| {
+                assert_eq!(request.uri(), "/local/counter/get?id=%22one%22");
+                assert!(!request.headers().contains_key("authorization"));
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                    Bytes::from_static(br#"[{"value":{"label":"local"}}]"#),
+                )))
+            });
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(hyper_util::rt::TokioIo::new(tcp), service)
             .await
-            .expect("start the edge");
+            .unwrap();
+    };
+    let (answer, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(ask(&client, addr, "local"), server)
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer[0]["value"]["label"], "local", "{answer}");
+    drop(client);
+    edge.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn anonymous_writes_replay_once_and_questions_call_the_platform_directly() {
+    let observed = Arc::new(Observed::default());
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(ObserveEdge(Arc::clone(&observed))),
+    )
+    .expect("install the subscriber for this test process");
+
+    let directory = tempfile::tempdir().expect("create the edge run directory");
+    let (mut server, _token) = platform::Platform::new(directory.path()).await;
+    let task = server.start();
+    let edge = wamn_edge::serve(edge_config(directory.path(), &server.config))
+        .await
+        .expect("start the edge");
     let addr = observed.addr.get().expect("the edge reported its address");
     let client = Client::builder(TokioExecutor::new()).build_http();
     let key = "reading-1";
@@ -191,19 +261,7 @@ listen = "127.0.0.1:0"
     let call = server.next().await;
     assert_eq!(call.body[0]["request_id"], key);
     call.accept();
-    let ask = async |id: &str| {
-        let request = Request::post(format!("http://{addr}/counter/ask-anonymous"))
-            .header("host", ROUTE_HOST)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(
-                json!([{"request_id":id,"value":{"id":"one"}}]).to_string(),
-            )))
-            .unwrap();
-        let response = client.request(request).await.unwrap();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice::<Value>(&bytes).unwrap()
-    };
-    let (answer, ()) = tokio::join!(ask("question"), async {
+    let (answer, ()) = tokio::join!(ask(&client, *addr, "question"), async {
         let call = server.next().await;
         assert!(call.authorized);
         assert_eq!(call.path, "/plant/app/api/counter/get?id=%22one%22");
@@ -212,7 +270,7 @@ listen = "127.0.0.1:0"
     assert_eq!(answer[0]["value"]["label"], "result", "{answer}");
     task.abort();
     let _ = task.await;
-    let error = ask("offline").await;
+    let error = ask(&client, *addr, "offline").await;
     assert!(error[0].get("error").is_some(), "{error}");
     drop(client);
     edge.stop().await.expect("stop the edge");

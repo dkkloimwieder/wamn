@@ -17,7 +17,7 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 use tokio::time::{Instant, timeout_at};
-use wamn_authority::connection_authority::bound_http_target;
+use wamn_authority::connection_authority::{HttpScheme, bound_http_target};
 use wamn_authority::normalize_portable_http_target;
 use wamn_connection_type::http_auth::reserved_header;
 use wamn_engine::invocation_scope::{INVOCATION_SCOPES_ID, InvocationScopes};
@@ -29,7 +29,7 @@ use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::wasmtime::component::Accessor;
 use wash_runtime::wit::{WitInterface, WitWorld};
 
-use crate::config::ConnectionConfig;
+use crate::config::{ConnectionConfig, HttpConnectionConfig};
 use crate::native_operation::native_workload::native_component_name;
 use crate::pending::{Pending, Saved};
 use crate::serving_context::ServingContext;
@@ -53,7 +53,7 @@ const MAX_HEADERS: usize = 100;
 
 #[derive(Debug)]
 pub(crate) struct Connection {
-    config: ConnectionConfig,
+    config: HttpConnectionConfig,
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
 
@@ -85,7 +85,7 @@ impl Connections {
         pending: Arc<Pending>,
     ) -> anyhow::Result<Self> {
         let mut connections = HashMap::new();
-        for (name, config) in settings {
+        for (name, ConnectionConfig::Http(config)) in settings {
             let connection =
                 Connection::new(config).with_context(|| format!("connection {name}"))?;
             connections.insert(name, Arc::new(connection));
@@ -359,8 +359,8 @@ pub(crate) enum Delivery {
 }
 
 impl Connection {
-    pub(crate) fn new(config: ConnectionConfig) -> anyhow::Result<Self> {
-        let tls = connector(config.ca_file.as_deref())?;
+    pub(crate) fn new(config: HttpConnectionConfig) -> anyhow::Result<Self> {
+        let tls = connector(&config)?;
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(10))
             .pool_timer(TokioTimer::new())
@@ -374,22 +374,24 @@ impl Connection {
         self: &Arc<Self>,
         mut outbound: hyper::Request<Vec<u8>>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, (Error, String)> {
-        let source = Arc::clone(self);
-        let token = tokio::task::spawn_blocking(move || authorization(&source.config.token_file))
-            .await
-            .map_err(|_| {
-                (
-                    Error::CredentialUnavailable,
-                    "token reader unavailable".into(),
-                )
-            })?
-            .map_err(|error| {
-                (
-                    Error::CredentialUnavailable,
-                    cause("token unavailable", error),
-                )
-            })?;
-        outbound.headers_mut().insert(AUTHORIZATION, token);
+        if let Some(path) = &self.config.token_file {
+            let path = Arc::clone(path);
+            let token = tokio::task::spawn_blocking(move || authorization(&path))
+                .await
+                .map_err(|_| {
+                    (
+                        Error::CredentialUnavailable,
+                        "token reader unavailable".into(),
+                    )
+                })?
+                .map_err(|error| {
+                    (
+                        Error::CredentialUnavailable,
+                        cause("token unavailable", error),
+                    )
+                })?;
+            outbound.headers_mut().insert(AUTHORIZATION, token);
+        }
         check_headers(outbound.headers(), (0, 0))
             .ok_or_else(|| (Error::Incompatible, "header limit exceeded".into()))?;
         self.client
@@ -611,11 +613,11 @@ pub(super) fn authorization(path: &Path) -> anyhow::Result<HeaderValue> {
     Ok(value)
 }
 
-/// An HTTPS-only connector that trusts the system roots and `ca_file`.
-pub(super) fn connector(ca_file: Option<&Path>) -> anyhow::Result<HttpsConnector<HttpConnector>> {
+/// Allow plain HTTP only for an HTTP URL. HTTPS requires system roots or `ca_file`.
+fn connector(config: &HttpConnectionConfig) -> anyhow::Result<HttpsConnector<HttpConnector>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    if let Some(ca_file) = ca_file {
+    if let Some(ca_file) = &config.ca_file {
         for certificate in CertificateDer::pem_file_iter(ca_file)
             .with_context(|| format!("read the ca file {}", ca_file.display()))?
         {
@@ -624,7 +626,13 @@ pub(super) fn connector(ca_file: Option<&Path>) -> anyhow::Result<HttpsConnector
                 .context("trust the ca file")?;
         }
     }
-    anyhow::ensure!(!roots.is_empty(), "the HTTPS client trusts no certificate");
+    let schemes = match config.url.authority().scheme() {
+        HttpScheme::Http => Schemes::HttpAndHttps,
+        HttpScheme::Https => {
+            anyhow::ensure!(!roots.is_empty(), "the HTTPS client trusts no certificate");
+            Schemes::HttpsOnly
+        }
+    };
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -635,7 +643,7 @@ pub(super) fn connector(ca_file: Option<&Path>) -> anyhow::Result<HttpsConnector
     Ok(http_transport::tls_connector(
         tls,
         HttpConnector::new(),
-        Schemes::HttpsOnly,
+        schemes,
         Protocols::Http1,
     ))
 }
@@ -698,7 +706,8 @@ mod tests {
         let pending = Pending::new(store.clone(), &settings.store, &settings.connection)
             .await
             .unwrap();
-        let connection = Connection::new(settings.connection.remove("readings").unwrap()).unwrap();
+        let ConnectionConfig::Http(config) = settings.connection.remove("readings").unwrap();
+        let connection = Connection::new(config).unwrap();
         let component = ComponentHttp {
             bindings: HashMap::from([(
                 "readings".into(),

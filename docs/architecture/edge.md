@@ -19,13 +19,14 @@ After a restart, the new store ID makes clients read their lists again.
 The device loop calls one operation per frame with a fresh request ID and the configured principal.
 It checks for a matching result with a value. It makes no claim and stores no result.
 
-## HTTPS connections
+## HTTP connections
 
 A component can use only its declared HTTP connections through `wamn:connection/http@0.1.0`.
 The edge checks the declarations against the local settings before it takes work.
-Each request stays under its configured HTTPS base path.
-The edge refuses an application authorization header and reads the bearer token before each send.
-Direct calls return the platform answer or an error. They stop one second before the application deadline and take at most 30 seconds.
+Each request stays under its configured HTTP or HTTPS base path.
+The edge refuses an application authorization header. It reads a configured bearer token before each send and otherwise sends no authorization header.
+Only HTTPS connections can use a token. Store and forward requires one.
+Direct calls return the server answer or an error. They stop one second before the application deadline and take at most 30 seconds.
 
 A connection with store and forward still sends GET, HEAD and OPTIONS directly.
 For POST, PUT, PATCH and DELETE, the edge commits the request to `pending_request` before returning 202.

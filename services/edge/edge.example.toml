@@ -52,7 +52,7 @@ max_retry_wait_seconds = 900
 max_reconnect_wait_seconds = 60
 timeout_seconds = 70
 
-# Direct calls read the device PAT for each request.
+# Direct HTTPS calls read the device PAT for each request if token_file is set.
 [connection.platform]
 type = "http"
 url = "https://routes.example.test/plant/scale/api"
