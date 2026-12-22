@@ -345,7 +345,7 @@ describe("Projects in this environment", () => {
     const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
     input(form.getByLabelText("Storage"), "25Gi");
     fireEvent.click(form.getByRole("button", { name: "Add application" }));
-    const next = within(await form.findByRole("group", { name: `Applications ${Object.keys(entry.apps).length + 1}` }));
+    const next = within(await form.findByRole("group", { name: String(Object.keys(entry.apps).length + 1) }));
     input(next.getByLabelText("Application name"), "audit");
     fireEvent.click(form.getByRole("button", { name: "Save project" }));
     await scope.findByRole("row", { name: /audit/ });
@@ -367,7 +367,7 @@ describe("Projects in this environment", () => {
     fireEvent.click(await scope.findByRole("button", { name: "Edit" }));
     const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
     fireEvent.click(form.getByRole("button", { name: "Add application" }));
-    const row = within(await form.findByRole("group", { name: `Applications ${Object.keys(entry.apps).length + 1}` }));
+    const row = within(await form.findByRole("group", { name: String(Object.keys(entry.apps).length + 1) }));
     const client = { package: "reporting", web: releaseDigest };
     input(row.getByLabelText("Application name"), "reports");
     input(await row.findByLabelText("Client package"), ` ${client.package} `);

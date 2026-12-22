@@ -507,8 +507,8 @@ it.each([
 });
 
 it.each([
-  { case: "a single line", field: "value.line[].quantity", addLine: false, row: "Lines 1" },
-  { case: "an indexed line", field: "value.line[1].quantity", addLine: true, row: "Lines 2" },
+  { case: "a single line", field: "value.line[].quantity", addLine: false, row: "1" },
+  { case: "an indexed line", field: "value.line[1].quantity", addLine: true, row: "2" },
   { case: "an unindexed line in a batch", field: "value.line[].quantity", addLine: true, row: undefined },
 ] as const)("places the Open refusal for $case", async ({ field, addLine, row }) => {
   start(({ operation, requestId }) => {
@@ -524,7 +524,7 @@ it.each([
   await fillOpen(dialog);
   if (addLine) {
     fireEvent.click(dialog.getByRole("button", { name: "Add line" }));
-    await fillOpenLine(within(await dialog.findByRole("group", { name: "Lines 2" })));
+    await fillOpenLine(within(await dialog.findByRole("group", { name: "2" })));
   }
   fireEvent.click(dialog.getByRole("button", { name: "Post" }));
   if (row) {
@@ -535,7 +535,7 @@ it.each([
     }
   } else {
     expect((await dialog.findByRole("alert")).textContent).toContain(field);
-    for (const line of dialog.getAllByRole("group", { name: /^Lines \d+$/ })) {
+    for (const line of dialog.getAllByRole("group", { name: /^\d+$/ })) {
       expect(within(line).queryByText((text) => text.includes(field))).toBeNull();
     }
   }
@@ -682,7 +682,7 @@ it("posts each Adjust target with its loaded record and version and previews zer
   const dialog = await quantityDialog("Adjust");
   await choose(dialog.getByLabelText("Reason"), "Count review");
   for (const [index, { target }] of lines.entries()) {
-    const line = within(dialog.getByRole("group", { name: `Lines ${index + 1}` }));
+    const line = within(dialog.getByRole("group", { name: String(index + 1) }));
     enterQuantity(line, "Target quantity", target);
   }
   const preview = within(dialog.getByRole("table", { name: "Posting preview" }));
@@ -719,7 +719,7 @@ it("allows removing an Adjust line only while more than one remains", async () =
   expect(dialog.queryByRole("button", { name: "Add line" })).toBeNull();
   fireEvent.click(dialog.getByRole("button", { name: "Remove line 2" }));
   flush();
-  expect(dialog.queryByRole("group", { name: "Lines 2" })).toBeNull();
+  expect(dialog.queryByRole("group", { name: "2" })).toBeNull();
   expect(dialog.queryByRole("button", { name: /Remove line/ })).toBeNull();
 });
 
@@ -750,7 +750,7 @@ it("shows each Adjust line's inventory number and current quantity with unit as 
   for (const row of rows) await select(row);
   const dialog = await quantityDialog("Adjust");
   for (const [index, row] of rows.entries()) {
-    const line = within(dialog.getByRole("group", { name: `Lines ${index + 1}` }));
+    const line = within(dialog.getByRole("group", { name: String(index + 1) }));
     const fields = [["Inventory number", row.id], ["Quantity now", `${row.quantity} ${row.uom_code}`]] as const;
     for (const [name, value] of fields) {
       const input = line.queryByRole<HTMLInputElement>("textbox", { name });
@@ -909,7 +909,7 @@ it.each(quantityCommands.flatMap((command) =>
   await fillQuantityDialog(dialog, command, "2.00");
   fireEvent.click(dialog.getByRole("button", { name: "Post" }));
   if (code === "stale_revision" && command.name === "inventory.adjust") {
-    const line = within(dialog.getByRole("group", { name: "Lines 1" }));
+    const line = within(dialog.getByRole("group", { name: "1" }));
     expect(await line.findByText(notice)).toBeDefined();
   } else {
     expect((await dialog.findByRole("alert")).textContent).toMatch(notice);
@@ -939,7 +939,7 @@ it("puts an Adjust line refusal on the submitted row", async () => {
   await choose(dialog.getByLabelText("Reason"), "Count review");
   enterQuantity(dialog, "Target quantity", "24.0100");
   fireEvent.click(dialog.getByRole("button", { name: "Post" }));
-  const line = dialog.getByRole("group", { name: "Lines 1" });
+  const line = dialog.getByRole("group", { name: "1" });
   const matches = (text: string) => text.includes(field);
   await within(line).findByText(matches);
   expect(within(line).getByText(same[1]!.id)).toBeDefined();

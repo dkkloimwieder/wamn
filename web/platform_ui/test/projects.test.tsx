@@ -266,7 +266,7 @@ describe("Projects and Project", () => {
 
     expect(within(members).getByText("alex@example.invalid")).toBeTruthy();
     expect(within(members).getAllByRole("img", { name: "Yes" })).toBeTruthy();
-    expect(within(members).getByTitle(principalId)).toBeTruthy();
+    expect(within(members).getByRole("img", { name: principalId }).getAttribute("title")).toBe(principalId);
     expect(screen.queryByRole("table", { name: "Memberships for alex@example.invalid" })).toBeNull();
     {
       const observed = calls.sort();

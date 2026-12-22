@@ -101,7 +101,7 @@ describe("Users decisions", () => {
 
     const users = within(screen.getByRole("table", { name: "Users" }));
 
-    expect(users.getByTitle(principalId)).toBeTruthy();
+    expect(users.getByRole("img", { name: principalId }).getAttribute("title")).toBe(principalId);
     expect(users.getByRole("cell", { name: invitedUser.email })).toBeTruthy();
     expect(users.getByRole("cell", { name: "active" })).toBeTruthy();
     expect(users.getByRole("img", { name: "No" })).toBeTruthy();
@@ -343,7 +343,7 @@ describe("User decisions", () => {
     const row = within(table.querySelector<HTMLElement>('tr[data-row="gadgets"]')!);
     expect(row.getByRole("cell", { name: invitedUser.display_name })).toBeTruthy();
     expect(row.getByRole("cell", { name: invitedUser.email })).toBeTruthy();
-    expect(row.getByTitle(principalId)).toBeTruthy();
+    expect(row.getByRole("img", { name: principalId }).getAttribute("title")).toBe(principalId);
     expect(row.getAllByRole("img", { name: "No" })).toHaveLength(2);
     expect(calls.slice(before)).toEqual([user.access.route.template]);
     fireEvent.click(within(table).getByRole("link", { name: "widgets" }));
