@@ -1,12 +1,4 @@
-//! The device loop: each frame of the device is one call of one attachment's
-//! operation, one claim and one sample.
-//!
-//! The loop calls as the fixed local principal that the configuration names,
-//! with the permissions of its role in the release grants. Each
-//! frame gets a new sample key, which is the request id and so the caller key
-//! of its one request element. The input is `[{"request_id", "value": {"frame",
-//! "captured_at"}}]`. Calls run one at a time. A completed request element stores its
-//! `value` as the sample, in the transaction that completes its claim.
+//! Each frame calls the attachment once as the configured principal.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +13,6 @@ use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
 use crate::config::DeviceConfig;
 use crate::operation::EdgeOperation;
 use crate::release::EdgeRelease;
-use crate::samples::SampleStore;
 use crate::serial;
 
 /// A running device loop.
@@ -50,12 +41,11 @@ impl DeviceLoop {
 /// the loop until `stopped` turns true.
 ///
 /// Refuses routes outside the role's permissions, read routes, and routes
-/// with an idempotency key. The loop uses each frame's request id as its key.
+/// with an idempotency key.
 pub fn start(
     config: &DeviceConfig,
     release: &EdgeRelease,
     delivery: Arc<EdgeOperation>,
-    samples: SampleStore,
     stopped: watch::Receiver<bool>,
 ) -> anyhow::Result<DeviceLoop> {
     let caller = AuthenticatedCaller::new(
@@ -95,8 +85,7 @@ pub fn start(
     );
     if let Some(field) = &route.idempotency {
         anyhow::bail!(
-            "{} names the idempotency key {field}; the device loop keys each frame by its \
-             request_id",
+            "{} names the idempotency key {field}; device calls do not use claims",
             config.attachment
         );
     }
@@ -107,7 +96,6 @@ pub fn start(
         attachment,
         caller,
         delivery,
-        samples,
         port.frames,
         Arc::clone(&failed),
         stopped,
@@ -123,7 +111,6 @@ async fn run(
     attachment: wamn_package::canonical_name::CanonicalName,
     caller: AuthenticatedCaller,
     delivery: Arc<EdgeOperation>,
-    samples: SampleStore,
     mut frames: mpsc::Receiver<String>,
     failed: Arc<AtomicU64>,
     mut stopped: watch::Receiver<bool>,
@@ -137,24 +124,18 @@ async fn run(
             tracing::warn!(%attachment, "the device port closed; the device loop ends");
             return;
         };
-        let sample_key = uuid::Uuid::new_v4().to_string();
+        let request_id = uuid::Uuid::new_v4().to_string();
         let captured_at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
         let input = json!([{
-            "request_id": sample_key,
+            "request_id": request_id,
             "value": {"frame": frame, "captured_at": captured_at},
         }]);
-        match delivery
-            .sample(caller.clone(), &sample_key, &captured_at, &input)
+        if let Err(error) = delivery
+            .device_call(caller.clone(), &request_id, &input)
             .await
         {
-            Ok(()) => {
-                samples.notify_stored();
-                tracing::debug!(%sample_key, "the device call stored its sample");
-            }
-            Err(error) => {
-                failed.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(%sample_key, %error, "device call failed");
-            }
+            failed.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%request_id, %error, "device call failed");
         }
     }
 }

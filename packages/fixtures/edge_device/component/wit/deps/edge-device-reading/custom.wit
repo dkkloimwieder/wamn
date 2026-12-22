@@ -1,9 +1,9 @@
-interface read {
+interface send {
   use wamn:node/types@0.2.0.{node-context, node-error, json-value};
 
   type timestamp = string;
 
-  record read-request {
+  record send-request {
     captured-at: timestamp,
     frame: string,
   }
@@ -16,26 +16,25 @@ interface read {
     operation: string,
   }
 
-  variant read-error {
+  variant send-error {
     internal-error,
     invalid-input(invalid-input-detail),
     permission-denied(permission-denied-detail),
   }
 
-  record read-item {
+  record send-item {
     request-id: string,
-    input: result<read-request, invalid-input-detail>,
+    input: result<send-request, invalid-input-detail>,
   }
 
-  record read-result {
-    frame: string,
-    captured-at: timestamp,
+  record send-result {
+    status: s32,
   }
 
-  record read-outcome {
+  record send-outcome {
     request-id: string,
-    outcome: result<read-result, read-error>,
+    outcome: result<send-result, send-error>,
   }
 
-  run: async func(ctx: node-context, input: list<read-item>) -> result<list<read-outcome>, node-error>;
+  run: async func(ctx: node-context, input: list<send-item>) -> result<list<send-outcome>, node-error>;
 }

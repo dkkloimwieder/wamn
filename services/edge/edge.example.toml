@@ -12,8 +12,10 @@ dir = "/var/lib/wamn-edge/release"
 digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 [store]
-# The SQLite file of operation claims and samples. One edge process holds it.
+# The SQLite file of operation claims and pending requests. One edge process holds it.
 db = "/var/lib/wamn-edge/edge.db"
+max_bytes = 1073741824
+when_full = "refuse_new"
 
 [http]
 route_host = "edge.localhost"
@@ -23,37 +25,37 @@ listen = "127.0.0.1:8080"
 [device]
 # The attachment whose operation the loop calls once for each frame. Its route
 # must change records and must name no idempotency key.
-attachment = "record-weight"
+attachment = "reading-send-http"
 # The fixed local principal of every device call, and the role in grants.json
 # whose permissions it holds.
 principal = "0b5c7f3e-9a41-4d2e-8f6a-1c2d3e4f5a6b"
 role = "device"
 
-# The scale on the serial port. Set the scale to send one line on print or on
-# stable weight, never as a continuous stream. Each frame is one call, one
-# claim and one sample, so a continuous stream writes the SD card on every
-# frame and wears it out.
 [device.serial]
+# Set the scale to send one line on print or on stable weight, not all
+# the time, because each frame writes to the SD card.
 path = "/dev/ttyUSB0"
 baud = 9600
 # The most bytes in one frame before its newline. The loop drops a longer
 # frame and counts it.
 max_frame = 256
 
-# The forward of each sample to a platform route. Leave out this section to
-# keep the samples on the device.
-[forward]
-# The platform command route that receives the samples. Only https is allowed.
-url = "https://routes.example.test/scale/samples"
-# The device PAT. Only its owner may read the file (mode 0600). The edge reads
-# the file once at start, so you must restart the edge after you replace the PAT.
+[connection.readings]
+type = "http"
+url = "https://routes.example.test/plant/scale/api"
 token_file = "/etc/wamn-edge/device.pat"
-# PEM certificates to trust beside the system roots, for a private platform
-# certificate authority. Leave it out to trust the system roots only.
+store_and_forward = true
 # ca_file = "/etc/wamn-edge/platform-ca.pem"
-# The request element field of the platform route's idempotency key. The forward writes
-# the sample key into it, so a repeated forward is harmless.
-key_field = "value.idempotency_key"
-# The 401 or 403 answers in a row after which the forward stops sending until
-# the edge restarts. The default is 5.
-# credential_bound = 5
+max_attempts = 20
+retry_wait_seconds = 5
+max_retry_wait_seconds = 900
+max_reconnect_wait_seconds = 60
+timeout_seconds = 70
+
+# Direct calls read the device PAT for each request.
+[connection.platform]
+type = "http"
+url = "https://routes.example.test/plant/scale/api"
+token_file = "/etc/wamn-edge/device.pat"
+# ca_file = "/etc/wamn-edge/platform-ca.pem"
+store_and_forward = false

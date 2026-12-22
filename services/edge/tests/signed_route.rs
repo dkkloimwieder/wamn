@@ -360,7 +360,7 @@ async fn device(lines: &mut mpsc::UnboundedReceiver<Value>) -> anyhow::Result<()
     let mut manifest: ServingManifest = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
     manifest
         .attachments
-        .get_mut("sample-read-anonymous")
+        .get_mut("reading-send-anonymous")
         .unwrap()
         .auth_policy = Routes::new().definition.auth_policy;
     let manifest = manifest.canonical_bytes();
@@ -388,6 +388,16 @@ db="{dir}/edge.db"
 [http]
 route_host="{HOST}"
 listen="127.0.0.1:0"
+[connection.platform]
+type="http"
+url="https://127.0.0.1"
+token_file="/missing"
+[connection.readings]
+type="http"
+url="https://127.0.0.1"
+token_file="/missing"
+store_and_forward=true
+
 "#,
             dir = root.display()
         ),
@@ -397,7 +407,7 @@ listen="127.0.0.1:0"
     let fields: Value = serde_json::from_str(start["fields_json"].as_str().unwrap())?;
     let addr = fields["addr"].as_str().unwrap().parse()?;
     response(
-        post(addr, "/sample/read-anonymous", "accepted", "{}").await?,
+        post(addr, "/reading/send-anonymous", "accepted", "{}").await?,
         401,
     )
     .await?;

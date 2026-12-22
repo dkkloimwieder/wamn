@@ -17,6 +17,8 @@ pub const CONFIG_VARIABLE: &str = "WAMN_EDGE_CONFIG";
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeConfig {
+    #[serde(default)]
+    pub(crate) connection: std::collections::HashMap<String, ConnectionConfig>,
     pub(crate) target: TargetConfig,
     pub(crate) release: ReleaseConfig,
     pub store: StoreConfig,
@@ -24,10 +26,6 @@ pub struct EdgeConfig {
     /// The device loop. Without it, the edge serves routes only.
     #[serde(default)]
     pub(crate) device: Option<DeviceConfig>,
-    /// The forward of samples to the platform. Without it, samples stay in
-    /// the store.
-    #[serde(default)]
-    pub(crate) forward: Option<ForwardConfig>,
 }
 
 /// The org, project, and environment that the edge serves.
@@ -64,8 +62,22 @@ pub struct ReleaseConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreConfig {
-    /// The SQLite file of operation claims and samples.
+    /// The SQLite file of operation claims and pending requests.
     pub db: PathBuf,
+    #[serde(default = "default_bytes")]
+    pub(crate) max_bytes: std::num::NonZeroU64,
+    #[serde(default)]
+    pub(crate) when_full: WhenFull,
+}
+fn default_bytes() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(1 << 30).unwrap()
+}
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WhenFull {
+    #[default]
+    RefuseNew,
+    DeleteOldest,
 }
 
 /// The local ingress.
@@ -120,31 +132,84 @@ pub struct SerialConfig {
     pub max_frame: usize,
 }
 
-/// The platform route that receives each sample.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ForwardConfig {
-    /// The `https` URL of the platform route.
-    pub url: String,
-    /// The file of the device PAT. Only its owner may read it.
+#[serde(try_from = "ConnectionSettings")]
+pub(crate) struct ConnectionConfig {
+    pub url: wamn_authority::connection_authority::HttpConnectionAuthority,
     pub token_file: PathBuf,
-    /// PEM certificates that the forward trusts beside the system roots.
-    #[serde(default)]
     pub ca_file: Option<PathBuf>,
-    /// The request element field of the platform route's idempotency key, such as
-    /// `value.idempotency_key`. The forward writes the sample key into it.
-    #[serde(default)]
-    pub key_field: Option<String>,
-    /// The 401 or 403 answers in a row after which the forward stops sending
-    /// until the edge restarts.
-    #[serde(default = "credential_bound")]
-    pub credential_bound: NonZeroU32,
+    pub store_and_forward: Option<StoreAndForward>,
 }
 
-/// The default bound: with the backoff, the fifth failure comes about 75
-/// seconds after the first.
-fn credential_bound() -> NonZeroU32 {
-    NonZeroU32::new(5).expect("5 is not zero")
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoreAndForward {
+    pub max_attempts: u32,
+    pub retry_wait_seconds: u32,
+    pub max_retry_wait_seconds: u32,
+    pub max_reconnect_wait_seconds: u32,
+    pub timeout_seconds: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectionSettings {
+    r#type: String,
+    url: String,
+    token_file: PathBuf,
+    ca_file: Option<PathBuf>,
+    #[serde(default)]
+    store_and_forward: bool,
+    max_attempts: Option<NonZeroU32>,
+    retry_wait_seconds: Option<NonZeroU32>,
+    max_retry_wait_seconds: Option<NonZeroU32>,
+    max_reconnect_wait_seconds: Option<NonZeroU32>,
+    timeout_seconds: Option<NonZeroU32>,
+}
+
+impl TryFrom<ConnectionSettings> for ConnectionConfig {
+    type Error = String;
+
+    fn try_from(settings: ConnectionSettings) -> Result<Self, String> {
+        use wamn_authority::connection_authority::{TlsPolicy, parse_http_connection_authority};
+        if settings.r#type != "http" {
+            return Err("connection type must be http".into());
+        }
+        let url = parse_http_connection_authority(&settings.url, TlsPolicy::VerifyAuthority)
+            .map_err(|_| "url must be a valid HTTPS base URL")?;
+        let setting = |name: &str, value: Option<NonZeroU32>, default| {
+            if value.is_some() && !settings.store_and_forward {
+                return Err(format!("{name} requires store_and_forward"));
+            }
+            Ok(value.map_or(default, NonZeroU32::get))
+        };
+        let retry = StoreAndForward {
+            max_attempts: setting("max_attempts", settings.max_attempts, 20)?,
+            retry_wait_seconds: setting("retry_wait_seconds", settings.retry_wait_seconds, 5)?,
+            max_retry_wait_seconds: setting(
+                "max_retry_wait_seconds",
+                settings.max_retry_wait_seconds,
+                900,
+            )?,
+            max_reconnect_wait_seconds: setting(
+                "max_reconnect_wait_seconds",
+                settings.max_reconnect_wait_seconds,
+                60,
+            )?,
+            timeout_seconds: setting("timeout_seconds", settings.timeout_seconds, 70)?,
+        };
+        if retry.max_retry_wait_seconds < retry.retry_wait_seconds {
+            return Err("max_retry_wait_seconds is below retry_wait_seconds".into());
+        }
+        if retry.max_reconnect_wait_seconds < retry.retry_wait_seconds {
+            return Err("max_reconnect_wait_seconds is below retry_wait_seconds".into());
+        }
+        Ok(Self {
+            url,
+            token_file: settings.token_file,
+            ca_file: settings.ca_file,
+            store_and_forward: settings.store_and_forward.then_some(retry),
+        })
+    }
 }
 
 impl EdgeConfig {
@@ -157,7 +222,13 @@ impl EdgeConfig {
 
     /// Parse the configuration text.
     fn parse(text: &str) -> anyhow::Result<Self> {
-        toml::from_str(text).context("parse the configuration")
+        toml::from_str(text)
+            .map_err(|mut error| {
+                // Report the setting without echoing the configuration line.
+                error.set_input(None);
+                error
+            })
+            .context("parse the configuration")
     }
 }
 
@@ -172,11 +243,77 @@ mod tests {
         let config = EdgeConfig::parse(EXAMPLE).expect("the example parses");
         let device = config.device.expect("the example has a device");
         assert_eq!(device.serial.baud, 9600);
-        let forward = config.forward.expect("the example has a forward");
-        assert_eq!(forward.key_field.as_deref(), Some("value.idempotency_key"));
-        assert_eq!(forward.credential_bound.get(), 5);
+        let store: super::StoreConfig = toml::from_str(r#"db="edge.db""#).unwrap();
+        assert_eq!(store.max_bytes.get(), 1 << 30);
+        assert_eq!(store.when_full, super::WhenFull::RefuseNew);
         assert_eq!(config.http.listen.port(), 8080);
         let non_loopback = EXAMPLE.replace("127.0.0.1:8080", "0.0.0.0:8080");
         assert!(EdgeConfig::parse(&non_loopback).is_err());
+    }
+
+    const CONNECTION: &str = r#"
+[connection.test]
+type = "http"
+url = "https://example.test/project/app/api"
+token_file = "/missing"
+"#;
+
+    #[test]
+    fn connections_default_to_direct_and_supply_retry_defaults_when_enabled() {
+        let config = EdgeConfig::parse(&format!("{EXAMPLE}{CONNECTION}")).unwrap();
+        let direct = &config.connection["test"];
+        assert!(direct.store_and_forward.is_none());
+        assert!(direct.ca_file.is_none());
+        let config =
+            EdgeConfig::parse(&format!("{EXAMPLE}{CONNECTION}store_and_forward = true")).unwrap();
+        assert_eq!(
+            config.connection["test"].store_and_forward,
+            Some(super::StoreAndForward {
+                max_attempts: 20,
+                retry_wait_seconds: 5,
+                max_retry_wait_seconds: 900,
+                max_reconnect_wait_seconds: 60,
+                timeout_seconds: 70,
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_connections_name_the_setting() {
+        let refused = |text: &str, setting: &str| {
+            let error = EdgeConfig::parse(text).unwrap_err();
+            assert!(format!("{error:#}").contains(setting), "{error:#}");
+        };
+        refused(
+            &EXAMPLE.replace("max_bytes = 1073741824", "max_bytes = 0"),
+            "max_bytes",
+        );
+        for name in [
+            "max_attempts",
+            "retry_wait_seconds",
+            "max_retry_wait_seconds",
+            "max_reconnect_wait_seconds",
+            "timeout_seconds",
+        ] {
+            refused(&format!("{EXAMPLE}{CONNECTION}{name} = 10"), name);
+            refused(
+                &format!("{EXAMPLE}{CONNECTION}store_and_forward = true\n{name} = 0"),
+                name,
+            );
+        }
+        for name in ["max_retry_wait_seconds", "max_reconnect_wait_seconds"] {
+            refused(
+                &format!("{EXAMPLE}{CONNECTION}store_and_forward = true\n{name} = 4"),
+                name,
+            );
+        }
+        refused(
+            &format!("{EXAMPLE}{}", CONNECTION.replace("https://", "http://")),
+            "url",
+        );
+        refused(
+            &format!("{EXAMPLE}{}", CONNECTION.replacen("http", "other", 1)),
+            "type",
+        );
     }
 }

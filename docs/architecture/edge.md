@@ -2,25 +2,53 @@
 
 ## Operation storage
 
-HTTP and device calls enter the same operation boundary. The boundary authorizes the caller before it claims a key or runs application code.
-The edge owns its SQLx SQLite file. One connection holds the file exclusively, with WAL and full synchronization. The pool does not retire idle or old connections. The edge adds `.lock` to the database file name for its process lock file. It keeps the process lock until SQLite closes, including while the pool replaces a failed connection. Each replacement takes the SQLite lock before it serves work.
-Claims use the partition, stable operation reference and caller key. The partition holds the organization ID.
-A completed HTTP claim returns its stored result. A changed input under a stored key is a conflict.
+The edge authorizes HTTP and device calls before it runs application code.
+The edge owns one SQLite file through SQLx. One connection holds the file exclusively, with WAL and full synchronization.
+The pool keeps idle connections open and sets no age limit.
+The edge adds `.lock` to the database file name for its process lock.
+It holds that lock until SQLite closes, including while the pool replaces a failed connection.
+Each replacement takes the SQLite lock before it serves work.
+
+HTTP write claims use the organization ID as the partition, the stable operation reference and the caller key.
+A completed claim returns its stored result. A changed input under a stored key is a conflict.
 An unfinished claim returns `in-progress` for 30 seconds, then `outcome-unknown`. Unfinished claims expire after 30 days.
-The device stores each sample body once. In the same transaction, it records the sample key as the claim outcome.
-If a device call fails after it claims a key, the edge releases the claim.
-The edge deletes the sample and its claim together when the platform accepts it or an operator resolves it.
 The HTTP list revision has the form `<id>-<counter>`. The edge creates a new UUID and starts the counter at zero when it opens the store.
 Each claim completion increments the counter after its database commit.
-Sample deletion leaves the revision in place. After a restart, the new store ID makes clients read their lists again.
-Operators resolve refused samples through a local decision type. There is no intent listing or resolution command.
+After a restart, the new store ID makes clients read their lists again.
+
+The device loop calls one operation per frame with a fresh request ID and the configured principal.
+It checks for a matching result with a value. It makes no claim and stores no result.
+
+## HTTPS connections
+
+A component can use only its declared HTTP connections through `wamn:connection/http@0.1.0`.
+The edge checks the declarations against the local settings before it takes work.
+Each request stays under its configured HTTPS base path.
+The edge refuses an application authorization header and reads the bearer token before each send.
+Direct calls return the platform answer or an error. They stop one second before the application deadline and take at most 30 seconds.
+
+A connection with store and forward still sends GET, HEAD and OPTIONS directly.
+For POST, PUT, PATCH and DELETE, the edge commits the request to `pending_request` before returning 202.
+This transaction includes any deletions needed to make space. It stores no bearer token.
+It runs separately from HTTP claim completion. Sending a request leaves the HTTP list revision unchanged.
+
+One sender per configured connection with store and forward selects the earliest next attempt, breaking ties by creation time and then row ID.
+It releases SQLite before it sends the request. It deletes the row after a 2xx answer with a value for every request ID.
+A lost answer, timeout, unavailable token or HTTP 401 delays the whole connection without counting an attempt.
+Other unsuccessful answers delay only that request. The attempt count and failure flag change together.
+Stopping the edge interrupts a send. The next start resumes pending work.
+See [device operations](../operations/edge.md) for retry limits and recovery.
 
 ## Status
 
-A running edge reports its status on a local socket.
+The edge serves `GET /status` on `status.sock` beside the database.
+After it takes the process lock, it removes a stale socket and binds a new one.
+It sets mode `0600` before listening. It removes the socket on shutdown.
+The socket uses its own accept loop and has no TCP port.
 
-- The edge serves `GET /status` on the Unix socket `status.sock` in the directory of the run-state file. It binds the socket before the host takes work and removes it when it stops. At startup, the edge removes any leftover socket after it takes the run-state lock.
-- Only processes on the edge device can reach the socket. The socket has no port or configuration key. It tests no credential, as the host's probe listener tests none. Its own accept loop keeps it apart from the release routes.
-- The JSON answer includes `started_at`, `device.dropped_frames`, `device.failed_calls`, `forward.credential_failures`, `forward.stopped`, `samples.pending`, and `samples.refused`. `device` and `forward` are null when the configuration names no device or no forward. The counters count since `started_at`, because they live in memory.
-- `forward.stopped` is true after a 404 or 405 response or when credential failures reach `credential_bound`. Each refused sample reports its `sample_key`, `captured_at` and `reason`, and no body.
-- `wamn-edge status` prints the answer as text: one name and value per line, separated by a tab, and one `refused` line per refused sample. It finds the socket from the run-state path in the configuration.
+The JSON answer contains `started_at`, `device` and `connections`.
+Without a device, `device` is null. Otherwise it contains `dropped_frames` and `failed_calls`.
+Each connection entry reports `up`, `waiting`, `oldest`, `failed`, `lost`, `last_success` and `last_error`.
+A full store adds each deletion and refusal to `lost` for the affected connection.
+The connection down warning and `last_error` include the cause, limited to 1 KiB.
+Device counts and `lost` start at zero at `started_at`. Waiting and failed counts come from SQLite.

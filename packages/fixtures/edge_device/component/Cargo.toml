@@ -2,14 +2,16 @@
 name = "device"
 version.workspace = true
 edition.workspace = true
-description = "Package-grain edge device operation component, with no SQL"
+description = "Edge device commands over HTTP"
 license = "Apache-2.0"
 
 [package.metadata.cargo-machete]
-# The generated sample operation adapter calls wamn-guest.
+# The generated operation adapters call wamn-guest.
 ignored = ["wamn-guest"]
 
 [dependencies]
+serde_json.workspace = true
+percent-encoding = "2"
 wamn-guest = { workspace = true }
 wit-bindgen = { workspace = true }
 

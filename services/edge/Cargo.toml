@@ -15,6 +15,7 @@ wamn-plugin.workspace = true
 wamn-log-event.workspace = true
 wamn-app.workspace = true
 wamn-authority.workspace = true
+wamn-connection-type.workspace = true
 wamn-edge-document.workspace = true
 wamn-component-policy.workspace = true
 wamn-package.workspace = true
@@ -37,10 +38,10 @@ wash-runtime = { workspace = true, features = ["wasm_component_model_implements"
 rustix = { workspace = true, features = ["termios"] }
 # The configuration file.
 toml = { workspace = true }
-# The sample key and the capture time of each frame.
+# The request ID and the capture time of each frame.
 uuid = { workspace = true, features = ["v4"] }
 chrono = { workspace = true, features = ["clock"] }
-# The sample forwarder uses HTTPS with rustls and aws-lc-rs.
+# Each connection uses HTTPS with rustls and aws-lc-rs.
 bytes = { workspace = true }
 http-body-util = { workspace = true }
 # The status socket serves HTTP/1 over a Unix socket.

@@ -1,0 +1,326 @@
+//! Exercise the sender across process restarts and platform failures.
+#[path = "support/platform.rs"]
+mod platform;
+mod support;
+
+use platform::Platform;
+use serde_json::json;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use support::{Edge, ROLE, copy_bundle, pseudo_terminal, write_config};
+
+fn command(config: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_wamn-edge"))
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn output(config: &Path, args: &[&str]) -> String {
+    let response = command(config, args);
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    String::from_utf8(response.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn offline_writes_survive_restart_and_repeat_the_same_request_after_a_lost_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, _token) = Platform::new(dir.path()).await;
+    let (mut input, device) = pseudo_terminal();
+    let path = write_config(
+        dir.path(),
+        copy_bundle(dir.path()),
+        &device,
+        ROLE,
+        &server.config,
+    );
+    let mut edge = Edge::start(&path).await;
+    input.write_all(b"first\nsecond\n").unwrap();
+    edge.wait_for(|s| {
+        let c = &s["connections"]["readings"];
+        c["waiting"] == 2 && c["last_error"].is_string() && c["up"] == false
+    })
+    .await;
+    edge.kill();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.path().join("edge.db"))
+        .read_only(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let attempts: i64 = sqlx::query_scalar("SELECT sum(attempts) FROM pending_request")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+    pool.close().await;
+    server.start();
+    let edge = Edge::start(&path).await;
+    let first = server.next().await;
+    assert!(first.authorized);
+    assert_eq!(first.path, "/plant/app/api/counter/create");
+    assert_eq!(first.body[0]["label"], "first");
+    assert_eq!(
+        first.body[0]["idempotency_key"],
+        first.body[0]["request_id"]
+    );
+    let mut applied = std::collections::HashSet::new();
+    applied.insert(first.body[0]["request_id"].to_string());
+    edge.kill();
+    let mut edge = Edge::start(&path).await;
+    let repeat = server.next().await;
+    assert_eq!(repeat.body, first.body);
+    assert!(!applied.insert(repeat.body[0]["request_id"].to_string()));
+    repeat.accept();
+    let second = server.next().await;
+    assert_eq!(second.body[0]["label"], "second");
+    assert!(applied.insert(second.body[0]["request_id"].to_string()));
+    second.accept();
+    edge.wait_for(|s| s["connections"]["readings"]["waiting"] == 0)
+        .await;
+    edge.stop().await;
+}
+
+#[tokio::test]
+async fn token_replacement_recovers_and_counted_failures_do_not_block_later_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, token) = Platform::new(dir.path()).await;
+    server.start();
+    std::fs::write(token.path(), "expired").unwrap();
+    let (mut input, device) = pseudo_terminal();
+    let path = write_config(
+        dir.path(),
+        copy_bundle(dir.path()),
+        &device,
+        ROLE,
+        &server.config,
+    );
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let mut edge = Edge::start_with_log(&path, log.reopen().unwrap().into()).await;
+    assert_eq!(
+        std::fs::metadata(dir.path().join("status.sock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(!command(&path, &["requests", "list"]).status.success());
+    input.write_all(b"fails\nrecovers\n").unwrap();
+    let bad = server.next().await;
+    assert!(!bad.authorized);
+    bad.answer(401, json!({}));
+    edge.wait_for(|s| s["connections"]["readings"]["last_error"] == "HTTP 401")
+        .await;
+    std::fs::write(token.path(), "device-test").unwrap();
+    let first = server.next().await;
+    assert!(first.authorized);
+    assert_eq!(first.body[0]["label"], "fails");
+    first.answer(200, json!({"unexpected":true}));
+    let next = server.next().await;
+    assert_eq!(next.body[0]["label"], "recovers");
+    next.answer(503, json!({}));
+    let failed = server.next().await;
+    assert_eq!(failed.body[0]["label"], "fails");
+    let failed_body = failed.body.clone();
+    failed.answer(
+        404,
+        json!({"error":{"code":"missing","detail":{"field":"label"}}}),
+    );
+    let recovered = server.next().await;
+    assert_eq!(recovered.body[0]["label"], "recovers");
+    recovered.accept();
+    edge.wait_for(|s| {
+        let c = &s["connections"]["readings"];
+        c["waiting"] == 0 && c["failed"] == 1 && c["up"] == true && c["last_success"].is_string()
+    })
+    .await;
+    let status = output(&path, &["status"]);
+    assert!(
+        status
+            .lines()
+            .any(|line| line == "connection.readings.last_error\tHTTP 404 missing")
+    );
+    edge.stop().await;
+
+    let events = std::fs::read_to_string(log.path()).unwrap();
+    let mut failures = events
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["severity"] == "error");
+    let event = failures.next().expect("a failed request is logged");
+    let fields: serde_json::Value =
+        serde_json::from_str(event["fields_json"].as_str().unwrap()).unwrap();
+    assert_eq!(fields["attempts"], 2);
+    assert_eq!(fields["code"], "missing");
+    assert_eq!(fields["status"], 404);
+    assert!(failures.next().is_none());
+
+    let mut restarted = Edge::start(&path).await;
+    input.write_all(b"later\n").unwrap();
+    let later = server.next().await;
+    assert_eq!(later.body[0]["label"], "later");
+    later.accept();
+    restarted
+        .wait_for(|s| s["connections"]["readings"]["waiting"] == 0)
+        .await;
+    restarted.stop().await;
+    let list = output(&path, &["requests", "list", "--failed"]);
+    let fields: Vec<_> = list.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(fields[5], "2");
+    assert!(fields[7].contains("missing"));
+    assert!(!list.contains("request_id"));
+    let id = fields[0];
+    output(&path, &["requests", "retry", id]);
+    assert!(!command(&path, &["requests", "retry", id]).status.success());
+    let list = output(&path, &["requests", "list"]);
+    assert_eq!(list.lines().nth(1).unwrap().split('\t').nth(5), Some("0"));
+    let mut restarted = Edge::start(&path).await;
+    let retry = server.next().await;
+    assert_eq!(retry.body, failed_body);
+    retry.accept();
+    restarted
+        .wait_for(|s| s["connections"]["readings"]["waiting"] == 0)
+        .await;
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn all_writes_recover_before_the_attempt_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, _token) = Platform::new(dir.path()).await;
+    server.start();
+    let (mut input, device) = pseudo_terminal();
+    let path = write_config(
+        dir.path(),
+        copy_bundle(dir.path()),
+        &device,
+        ROLE,
+        &server.config,
+    );
+    let mut edge = Edge::start(&path).await;
+    input.write_all(b"first\nsecond\n").unwrap();
+    edge.wait_for(|s| s["connections"]["readings"]["waiting"] == 2)
+        .await;
+    let mut requests = Vec::new();
+    for _ in 0..2 {
+        let call = server.next().await;
+        requests.push(call.body.clone());
+        call.answer(503, json!({}));
+    }
+    for body in requests {
+        let call = server.next().await;
+        assert_eq!(call.body, body);
+        call.accept();
+    }
+    edge.wait_for(|s| {
+        s["connections"]["readings"]["waiting"] == 0 && s["connections"]["readings"]["failed"] == 0
+    })
+    .await;
+    edge.stop().await;
+}
+
+#[tokio::test]
+async fn full_store_still_records_errors_and_drains() {
+    for policy in ["refuse_new", "delete_oldest"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, _token) = Platform::new(dir.path()).await;
+        server.start();
+        let (mut input, device) = pseudo_terminal();
+        let path = write_config(
+            dir.path(),
+            copy_bundle(dir.path()),
+            &device,
+            ROLE,
+            &server.config,
+        );
+        let config = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("max_frame = 16", "max_frame = 40000")
+            .replace(
+                "[store]",
+                &format!("[store]\nmax_bytes=64000\nwhen_full=\"{policy}\""),
+            );
+        std::fs::write(&path, config).unwrap();
+        let mut edge = Edge::start(&path).await;
+        writeln!(input, "{}", "a".repeat(35000)).unwrap();
+        let first = server.next().await;
+        writeln!(input, "{}", "b".repeat(35000)).unwrap();
+        let retained = if policy == "refuse_new" {
+            edge.wait_for(|s| s["device"]["failed_calls"] == 1).await;
+            first
+        } else {
+            edge.wait_for(|s| s["connections"]["readings"]["lost"] == 1)
+                .await;
+            first.accept();
+            let replacement = server.next().await;
+            assert!(
+                replacement.body[0]["label"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with('b')
+            );
+            replacement
+        };
+        let body = retained.body.clone();
+        retained.answer(503, json!({}));
+        let retry = server.next().await;
+        assert_eq!(retry.body, body);
+        retry.accept();
+        edge.wait_for(|s| {
+            s["connections"]["readings"]["waiting"] == 0
+                && s["connections"]["readings"]["last_error"] == "HTTP 503"
+        })
+        .await;
+        edge.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn retry_all_resets_failed_requests_and_delete_removes_one_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, _token) = Platform::new(dir.path()).await;
+    server.start();
+    let (mut input, device) = pseudo_terminal();
+    let path = write_config(
+        dir.path(),
+        copy_bundle(dir.path()),
+        &device,
+        ROLE,
+        &server.config.replace("max_attempts=2", "max_attempts=1"),
+    );
+    let mut edge = Edge::start(&path).await;
+    input.write_all(b"first\nsecond\n").unwrap();
+    for _ in 0..2 {
+        server.next().await.answer(503, json!({}));
+    }
+    edge.wait_for(|s| s["connections"]["readings"]["failed"] == 2)
+        .await;
+    edge.stop().await;
+    output(&path, &["requests", "retry", "--all"]);
+    let failed = output(&path, &["requests", "list", "--failed"]);
+    assert!(failed.lines().nth(1).is_none());
+    let list = output(&path, &["requests", "list"]);
+    let mut rows = list.lines().skip(1);
+    let first = rows.next().unwrap().split('\t').next().unwrap();
+    let second = rows.next().unwrap();
+    assert_eq!(second.split('\t').nth(5), Some("0"));
+    output(&path, &["requests", "delete", first]);
+    assert!(
+        !command(&path, &["requests", "delete", first])
+            .status
+            .success()
+    );
+    assert!(
+        !command(&path, &["requests", "retry", first])
+            .status
+            .success()
+    );
+    let remaining = output(&path, &["requests", "list"]);
+    assert_eq!(remaining.lines().nth(1), Some(second));
+}

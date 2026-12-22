@@ -5,7 +5,6 @@ use crate::native_operation::{OperationCall, invoke_operation};
 use crate::policy::EdgeFacts;
 use crate::release::EdgeRelease;
 use crate::store::{Claim as EdgeClaim, EdgeStore};
-use anyhow::Context as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -155,12 +154,12 @@ impl EdgeOperation {
         .await
     }
 
-    /// The device calls the same admission, claim, typed export and completion as HTTP.
-    pub(crate) async fn sample(
+    /// Admit and call the device operation once without an HTTP claim.
+    pub(crate) async fn device_call(
         &self,
         caller: AuthenticatedCaller,
         key: &str,
-        captured_at: &str,
+
         input: &serde_json::Value,
     ) -> anyhow::Result<()> {
         let route = self
@@ -170,65 +169,34 @@ impl EdgeOperation {
         let authorized = self
             .authorize(Some(caller), operation.clone(), Some(route))
             .map_err(|error| anyhow::anyhow!("device admission refused: {error:?}"))?;
-        let mut body = input[0].clone();
-        body.as_object_mut()
-            .context("device request is not an object")?
-            .remove("request_id");
-        let request = wamn_digest::canonical_json_sha256(&body);
-        let claim = self
-            .store
-            .claim(&self.org, operation, key, request.as_bytes())
-            .await?;
-        let id = match claim {
-            EdgeClaim::New(id) => id,
-            EdgeClaim::Finished(_) => return Ok(()),
-            EdgeClaim::InProgress | EdgeClaim::OutcomeUnknown | EdgeClaim::Conflict => {
-                anyhow::bail!("device claim refused: {claim:?}");
+        let context = node_types::NodeContext {
+            graph_id: String::new(),
+            graph_version: 0,
+            node_id: String::new(),
+            delivery_id: uuid::Uuid::new_v4().to_string(),
+            input_port: None,
+            occurrence: 0,
+            traceparent: None,
+            tracestate: None,
+            deadline_ms: Some(wamn_app::MAX_HOST_CALL_MS),
+            config: "null".into(),
+        };
+        let outcome = self.invoke(authorized, context, input).await?;
+        let emission = match outcome {
+            Ok(emission) => emission,
+            Err(error) => {
+                anyhow::bail!("device operation refused: {error:?}");
             }
         };
-        let result = async {
-            let context = node_types::NodeContext {
-                graph_id: String::new(),
-                graph_version: 0,
-                node_id: String::new(),
-                delivery_id: uuid::Uuid::new_v4().to_string(),
-                input_port: None,
-                occurrence: 0,
-                traceparent: None,
-                tracestate: None,
-                deadline_ms: Some(wamn_app::MAX_HOST_CALL_MS),
-                config: "null".into(),
-            };
-            let outcome = self.invoke(authorized, context, input).await?;
-            let emission = match outcome {
-                Ok(emission) => emission,
-                Err(error) => {
-                    anyhow::bail!("device operation refused: {error:?}");
-                }
-            };
-            let mut results: Vec<serde_json::Value> = serde_json::from_str(&emission.payload)?;
-            anyhow::ensure!(
-                results.len() == 1 && results[0]["request_id"].as_str() == Some(key),
-                "device result does not match its request"
-            );
-            let result = results.remove(0);
-            if result.get("error").is_some() {
-                anyhow::bail!("device operation refused the sample");
-            }
-            let Some(body) = result.get("value") else {
-                anyhow::bail!("device operation returned no sample");
-            };
-            self.store
-                .complete(id, key, Some((captured_at, body)))
-                .await
-        }
-        .await;
-        if result.is_err()
-            && let Err(error) = self.store.release(id).await
-        {
-            tracing::warn!(%key, claim_id = id, %error, "could not release the device claim");
-        }
-        result
+        let results: Vec<serde_json::Value> = serde_json::from_str(&emission.payload)?;
+        anyhow::ensure!(
+            results.len() == 1
+                && results[0]["request_id"].as_str() == Some(key)
+                && results[0].get("value").is_some()
+                && results[0].get("error").is_none(),
+            "device call returned no matching value"
+        );
+        Ok(())
     }
 }
 
@@ -549,7 +517,7 @@ impl LoggedOperation for EdgeLogged<'_> {
             Settlement::Commit(payload) => self
                 .plugin
                 .store
-                .complete(id, &payload, None)
+                .complete(id, &payload)
                 .await
                 .map_err(|error| SettlementError::Completion(storage_error(&error))),
             Settlement::Rollback => self

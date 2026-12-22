@@ -1,4 +1,4 @@
-//! The edge's durable claims and samples in one SQLx SQLite file.
+//! The edge's durable claims and pending requests in one SQLx SQLite file.
 
 use std::fs::File;
 use std::path::Path;
@@ -13,7 +13,7 @@ use sqlx::sqlite::{
 use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
 use tokio::sync::Mutex;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: &str = "
 CREATE TABLE claim (
     id INTEGER PRIMARY KEY,
@@ -25,17 +25,14 @@ CREATE TABLE claim (
     outcome TEXT,
     UNIQUE (partition, operation, idempotency_key)
 ) STRICT;
-CREATE TABLE sample (
-    id INTEGER PRIMARY KEY,
-    sample_key TEXT NOT NULL UNIQUE,
-    claim_id INTEGER NOT NULL UNIQUE REFERENCES claim (id) ON DELETE CASCADE,
-    captured_at TEXT NOT NULL,
-    body TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT,
-    refused_at INTEGER,
-    CHECK (refused_at IS NULL OR last_error IS NOT NULL)
+CREATE TABLE pending_request (
+    id INTEGER PRIMARY KEY, connection TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL,
+    headers TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL, last_error TEXT,
+    failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1))
 ) STRICT;
+CREATE INDEX pending_request_next ON pending_request
+    (failed, connection, next_attempt_at, created_at);
 ";
 
 #[derive(Debug)]
@@ -197,7 +194,7 @@ impl EdgeStore {
     ) -> anyhow::Result<Claim> {
         let mut transaction = self.pool().begin().await?;
         // Retention far exceeds the maximum call duration, so late completion cannot
-        // update a replacement claim. Unfinished claims never hold samples.
+        // update a replacement claim.
         sqlx::query("DELETE FROM claim WHERE outcome IS NULL AND begun_at < ?")
             .bind(now_ms()?.saturating_sub(30 * 24 * 60 * 60 * 1000))
             .execute(&mut *transaction)
@@ -228,13 +225,8 @@ impl EdgeStore {
         Ok(result)
     }
 
-    /// Complete once. A device sample shares this transaction with its outcome.
-    pub(crate) async fn complete(
-        &self,
-        id: i64,
-        outcome: &str,
-        sample: Option<(&str, &serde_json::Value)>,
-    ) -> anyhow::Result<()> {
+    /// Complete once.
+    pub(crate) async fn complete(&self, id: i64, outcome: &str) -> anyhow::Result<()> {
         let mut transaction = self.pool().begin().await?;
         let changed = sqlx::query("UPDATE claim SET outcome = ? WHERE id = ? AND outcome IS NULL")
             .bind(outcome)
@@ -243,10 +235,6 @@ impl EdgeStore {
             .await?
             .rows_affected();
         anyhow::ensure!(changed == 1, "claim {id} is not open");
-        if let Some((captured_at, body)) = sample {
-            sqlx::query("INSERT INTO sample (sample_key, claim_id, captured_at, body) SELECT idempotency_key, id, ?, ? FROM claim WHERE id = ?")
-                .bind(captured_at).bind(serde_json::to_string(body)?).bind(id).execute(&mut *transaction).await?;
-        }
         // Finish the commit and publish its revision even if the caller stops waiting.
         let writer = Arc::clone(&self.writer);
         tokio::spawn(async move {
@@ -283,11 +271,8 @@ pub(crate) fn now_ms() -> anyhow::Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::samples::SampleStore;
-    use serde_json::json;
-
     #[tokio::test]
-    async fn claims_isolate_operations_and_partitions_and_complete_with_samples() {
+    async fn claims_isolate_operations_and_partitions_and_replay_after_restart() {
         let directory = std::env::temp_dir().join(format!("edge-store-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("edge.db");
@@ -338,7 +323,7 @@ mod tests {
                 .unwrap(),
             Claim::Conflict
         ));
-        let Claim::New(other_id) = store
+        let Claim::New(_other_id) = store
             .claim(
                 &"partition".parse().unwrap(),
                 &"sample:device/other@1".parse().unwrap(),
@@ -362,18 +347,7 @@ mod tests {
                 .unwrap(),
             Claim::New(_)
         ));
-        let body = json!({"reading": 12.5});
-        store
-            .complete(id, "key", Some(("capture", &body)))
-            .await
-            .unwrap();
-        // A duplicate sample key must undo the second operation's completed outcome.
-        assert!(
-            store
-                .complete(other_id, "key", Some(("capture", &body)))
-                .await
-                .is_err()
-        );
+        store.complete(id, "key").await.unwrap();
         assert!(matches!(
             store
                 .claim(
@@ -386,12 +360,7 @@ mod tests {
                 .unwrap(),
             Claim::InProgress
         ));
-        assert!(
-            store
-                .complete(id, "key", Some(("capture", &body)))
-                .await
-                .is_err()
-        );
+        assert!(store.complete(id, "key").await.is_err());
         assert_eq!(store.revision().await, format!("{revision_id}-1"));
         drop(store);
         closed.wait().await.unwrap();
@@ -410,18 +379,10 @@ mod tests {
             panic!("durable outcome replays");
         };
         assert_eq!(key, "key");
-        let samples = SampleStore::new(reopened.clone());
-        let pending = samples.pending(10).await.unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].sample_key, key);
-        assert_eq!(pending[0].body["reading"].as_f64(), Some(12.5));
         let revision = reopened.revision().await;
         let (reopened_id, count) = revision.rsplit_once('-').unwrap();
         assert_ne!(reopened_id, revision_id);
         assert_eq!(count, "0");
-        samples.forwarded(&key).await.unwrap();
-        assert_eq!(reopened.revision().await, revision);
-        drop(samples);
         drop(reopened);
         closed.wait().await.unwrap();
         std::fs::remove_dir_all(directory).unwrap();
