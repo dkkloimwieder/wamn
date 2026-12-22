@@ -50,7 +50,7 @@ pub(crate) fn valid_write(body: &str) -> bool {
     })
 }
 
-fn timestamp(time: DateTime<Utc>) -> String {
+pub(crate) fn timestamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
@@ -247,26 +247,30 @@ impl Pending {
         drop(row);
         let answer = match timeout(delay(retry.timeout_seconds), connection.deliver(&saved)).await {
             Ok(result) => result?,
-            Err(error) => Err(format!("request timeout: {error}")),
+            Err(error) => Err(("request timeout", error.to_string())),
         };
         let answer = match answer {
-            Ok((401, _)) => Err("HTTP 401".to_owned()),
+            Ok((401, _)) => Err(("HTTP 401", String::new())),
             other => other,
         };
         let (status, body) = match answer {
             Ok(answer) => answer,
-            Err(reason) => {
-                let reason = bounded(reason);
+            Err((reason, source)) => {
+                let message = if source.is_empty() {
+                    reason.to_owned()
+                } else {
+                    bounded(format!("{reason}: {source}"))
+                };
                 {
                     let mut state = sender.state.lock().await;
                     if state.up || state.last_error.is_none() {
                         tracing::warn!(connection=name,%reason,"connection down");
                     }
                     state.up = false;
-                    state.last_error = Some(reason.clone());
+                    state.last_error = Some(reason.to_owned());
                 }
                 sqlx::query("UPDATE pending_request SET last_error=? WHERE id=? AND created_at=?")
-                    .bind(reason)
+                    .bind(message)
                     .bind(saved.id)
                     .bind(&saved.created)
                     .execute(pool)
@@ -328,7 +332,12 @@ impl Pending {
         .execute(pool)
         .await?
         .rows_affected();
-        state.last_error = Some(message);
+        let mut summary = format!("HTTP {status}");
+        if let Some(code) = &code {
+            summary.push(' ');
+            summary.push_str(code);
+        }
+        state.last_error = Some(summary);
         if changed > 0 {
             let path = saved.path.split('?').next().unwrap_or_default();
             if failed {
@@ -392,7 +401,7 @@ fn failure(status: u16, response: &Value) -> (String, Option<String>) {
     let detail = json!({"code":code,"detail":error["detail"]});
     (
         bounded(format!("HTTP {status} {detail}")),
-        Some(code.chars().take(100).collect()),
+        Some(code.chars().filter(|c| !c.is_control()).take(100).collect()),
     )
 }
 

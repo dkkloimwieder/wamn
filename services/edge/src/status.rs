@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,7 +78,12 @@ pub(crate) fn bind(path: &Path) -> anyhow::Result<UnixListener> {
             return Err(error).with_context(|| format!("remove the old socket {}", path.display()));
         }
     }
-    UnixListener::bind(path).with_context(|| format!("bind the status socket {}", path.display()))
+    let socket = tokio::net::UnixSocket::new_stream()?;
+    socket
+        .bind(path)
+        .with_context(|| format!("bind the status socket {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(socket.listen(1024)?)
 }
 
 /// Serve `listener` until `stopped` turns true.
@@ -206,7 +212,7 @@ pub fn text_of(status: &Value) -> Result<String, std::fmt::Error> {
         for (name, state) in connections {
             if let Some(fields) = state.as_object() {
                 for (field, value) in fields {
-                    writeln!(output, "connections.{name}.{field}\t{}", plain(value))?;
+                    writeln!(output, "connection.{name}.{field}\t{}", plain(value))?;
                 }
             }
         }

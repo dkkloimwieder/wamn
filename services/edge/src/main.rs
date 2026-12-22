@@ -39,7 +39,12 @@ async fn main() -> ExitCode {
 
 async fn run() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = || "usage: wamn-edge [--config <path>] [status]";
+    let usage = || {
+        format!(
+            "usage: wamn-edge [--config <path>] [status]\n{}",
+            wamn_edge::REQUESTS_USAGE
+        )
+    };
     let path = if args.first().map(String::as_str) == Some("--config") {
         let path = args
             .get(1)
@@ -68,6 +73,10 @@ async fn run() -> anyhow::Result<()> {
         }
         Some((command, [])) if command == "status" => {
             print!("{}", format_status(&read_status(&config.store.db).await?)?);
+            Ok(())
+        }
+        Some((command, args)) if command == "requests" => {
+            print!("{}", wamn_edge::run_requests(args, &config.store.db).await?);
             Ok(())
         }
         Some(_) => bail!(usage()),

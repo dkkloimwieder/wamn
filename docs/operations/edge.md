@@ -1,56 +1,123 @@
 # Edge device
 
-Run the `wamn-edge` commands on the edge device. See [building the binary](building.md#the-edge-device-binary) and [edge architecture](../architecture/edge.md).
+Run `wamn-edge` on the device. See [building the binary](building.md#the-edge-device-binary) and [edge architecture](../architecture/edge.md).
 
 ## Serve
 
-Serve the release that the configuration names. The listener must use a loopback address:
+Before upgrading, drain the old database with the old binary. Stop the edge and move the old database aside.
+Schema version 3 refuses older files. Delete an old file only if you can discard all its requests and claims.
+
+Copy [edge.example.toml](../../services/edge/edge.example.toml) and set the release, device and platform addresses.
+Run the edge with a configuration file.
 
 ```bash
-wamn-edge --config <path>
+wamn-edge --config /etc/wamn-edge/edge.toml
 ```
 
-Without `--config`, `WAMN_EDGE_CONFIG` names the file. [`edge.example.toml`](../../services/edge/edge.example.toml) shows every key.
-The `[target]` keys `org`, `project`, and `env` name the environment of the device.
-The release names no environment key.
-The edge derives `project_env_key` as `<org>--<env>--<project>` from that coordinate.
-Send SIGINT or SIGTERM to stop the edge after the current device call finishes.
+Without `--config`, set `WAMN_EDGE_CONFIG` to the file path.
+The edge derives `project_env_key` as `<org>--<env>--<project>`.
+Send SIGINT or SIGTERM to stop after the current device call finishes.
+
+## Settings
+
+Omit both device sections to serve HTTP routes alone.
+Add one `[connection.<name>]` section per connection declared in `wamn.k`.
+Keep settings for a removed connection until its requests drain.
+The edge refuses to start if a declaration lacks settings.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `target.org` | Required | Organization ID |
+| `target.project` | Required | Project ID |
+| `target.env` | Required | Environment name |
+| `release.dir` | Required | Directory of the release bundle |
+| `release.digest` | Required | Pinned SHA-256 digest of `edge-release.json` |
+| `store.db` | Required | SQLite file for HTTP claims and outgoing writes |
+| `store.max_bytes` | `1073741824` | Byte limit when saving a new request |
+| `store.when_full` | `"refuse_new"` | Refuse the write or use `"delete_oldest"` |
+| `http.route_host` | Required | Host name for local HTTP requests |
+| `http.listen` | Required | Loopback address and port |
+| `device.attachment` | Required with device | Write attachment without an idempotency key field |
+| `device.principal` | Required with device | Local caller ID |
+| `device.role` | Required with device | Role in `grants.json` with permission to call the operation |
+| `device.serial.path` | Required with device | Serial device path |
+| `device.serial.baud` | Required with device | Serial speed in baud |
+| `device.serial.max_frame` | Required with device | Maximum bytes before the newline |
+| `connection.<name>.type` | Required | Must be `"http"` |
+| `connection.<name>.url` | Required | HTTPS base URL, including the application path |
+| `connection.<name>.token_file` | Required | Device bearer token file, mode `0600` |
+| `connection.<name>.ca_file` | System roots only | Optional PEM file of additional trusted certificates |
+| `connection.<name>.store_and_forward` | `false` | Save writes and send them in the background |
+| `connection.<name>.max_attempts` | `20` | Counted attempts before a request fails |
+| `connection.<name>.retry_wait_seconds` | `5` | First delay for a retry or reconnect |
+| `connection.<name>.max_retry_wait_seconds` | `900` | Longest delay for one request |
+| `connection.<name>.max_reconnect_wait_seconds` | `60` | Longest delay while the connection is down |
+| `connection.<name>.timeout_seconds` | `30` | Time allowed for one background send |
+
+Use the last five settings only with `store_and_forward = true`.
+They and `max_bytes` must be positive. Neither maximum wait can be shorter than the first delay.
+The edge reads the token before each send. Only the file owner may have access.
+
+## Post a reading and ask a question
+
+See the [device application](../../packages/fixtures/edge_device/README.md) and [its operations](../../packages/fixtures/edge_device/component/src/operations.rs).
+Declare `readings` for writes and `platform` for reads. Set both URLs to `https://<host>/<project>/<app>/api`.
+Enable store and forward on `readings` only.
+
+1. Call `reading.send` once per frame. Send a JSON list to `POST /counter/create` on `readings`.
+   Use the input request ID and the trimmed frame, for example `[{"request_id":"r1","value":{"label":"12.5 kg"}}]`.
+   HTTP 202 confirms a local commit. The platform may still be offline.
+2. Call `counter.ask` with the counter ID. Send `GET /counter/get?id=%22one%22` on `platform` for ID `one`.
+   Read the label from the first result. A direct call returns an error if the platform is down. The edge saves nothing.
+
+Use paths relative to the base URL, starting with one slash. Leave authorization to the edge.
+Read-only connections allow GET, HEAD and OPTIONS. These methods always run directly.
+Store and forward saves POST, PUT, PATCH and DELETE. Each body must be a nonempty JSON list with a string `request_id` per element.
 
 ## Read the status of a running edge
 
-Run this command on the device while the edge runs:
-
 ```bash
-wamn-edge --config <path> status
-```
-
-The command reads `status.sock` in the directory of the run-state file. It prints the start time, dropped frames, and failed device calls. It also prints credential failures and whether the forward stopped. It reports the pending sample count and one line per refused sample.
-
-If the forward stops, read the edge log. After a 404 or 405 response, correct the forward URL. After repeated credential failures, renew the token file. Restart the edge to forward the pending samples.
-
-A process on the device can also read the JSON answer. Use this command with the run-state path in `edge.example.toml`.
-
-```bash
+wamn-edge --config /etc/wamn-edge/edge.toml status
 curl --unix-socket /var/lib/wamn-edge/status.sock http://localhost/status
 ```
 
-## Resolve refused samples
+The command prints one tab-separated name and value per line, such as `connection.readings.waiting` and its count.
+The socket beside the database serves JSON with mode `0600`.
+Device counts and `lost` start at zero at `started_at`. Check serial settings for dropped frames and application errors for failed calls.
 
-The edge counts HTTP 5xx, 408, and 429 statuses even if it cannot read the response body.
-It also counts an HTTP 200 response that omits the sample's request element.
-After 20 such responses, the edge refuses the sample and proceeds to the next one.
-Timeouts and connection errors alone update the sample's last error without increasing its attempt count.
-Credential failures and HTTP 404 or 405 also leave the sample's attempt count unchanged.
+- **Down**. Check `last_error`, the network, URL, CA and token permissions. Replace an expired token without restarting.
+  A new connection shows `up=false` until it receives an answer other than HTTP 401.
+  A missing answer, timeout, unreadable token or HTTP 401 pauses the sender without counting an attempt.
+  The delay doubles up to the reconnect limit. New writes do not shorten it.
+- **Waiting**. Check `waiting`, `oldest` and `last_success` to follow delivery.
+  After an outage, new requests wait behind saved requests. A retry can arrive after later requests.
+  A 2xx response must contain a value for every request ID. Other complete answers except HTTP 401 count as attempts.
+  The delay for that request doubles up to the retry limit.
+- **Failed**. Inspect failed requests below. Correct the cause before retrying. If a connection has no sender, restore its settings and restart.
+- **Lost**. Check the log for the first deletion. Increase `max_bytes` or restore connectivity. Recover deleted readings from the source if possible.
 
-Stop the edge first, because a running edge holds the run-state file.
-After opening the store, the command waits up to 30 seconds for its SQLite connection to close.
+The edge checks used SQLite pages times page size plus the new request size only when saving a write.
+With `refuse_new`, the application gets an error. With `delete_oldest`, the edge deletes failed requests first, oldest first, then other requests in age order.
+If the new request still cannot fit, the edge refuses it and rolls back the deletions.
+
+## Manage stored requests
+
+Stop the edge first. Set `WAMN_EDGE_CONFIG` or use `--config` before `requests`.
 
 ```bash
-wamn-edge --config <path> samples list
-wamn-edge --config <path> samples resolve <sample_key>
+wamn-edge requests list
+wamn-edge requests list --failed
+wamn-edge requests retry 42
+wamn-edge requests retry --all
+wamn-edge requests delete 42
 ```
 
-The resolve command deletes the sample and its claim.
+Use the row ID from the list. The columns show ID, connection, method, path, creation time, attempts, next attempt and last error.
+Retry resets the attempt count for one failed request or all failed requests. Restart the edge to send them.
+Delete permanently removes one waiting or failed request.
+
+The platform remembers a request key for 30 days.
+If the platform stored a write but its answer was lost, delivery after 30 days offline can store the write twice.
 
 ## Serve the cluster web edge
 

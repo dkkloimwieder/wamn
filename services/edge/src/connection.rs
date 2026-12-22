@@ -324,29 +324,35 @@ impl ComponentHttp {
     }
 }
 
+type Failure = (&'static str, String);
+
 impl Connection {
     async fn dispatch(
         self: &Arc<Self>,
         mut outbound: hyper::Request<Vec<u8>>,
-    ) -> Result<hyper::Response<hyper::body::Incoming>, (Error, String)> {
+    ) -> Result<hyper::Response<hyper::body::Incoming>, (Error, Failure)> {
         let source = Arc::clone(self);
         let token = tokio::task::spawn_blocking(move || authorization(&source.config.token_file))
             .await
             .map_err(|_| {
                 (
                     Error::CredentialUnavailable,
-                    "token reader unavailable".into(),
+                    ("token reader unavailable", String::new()),
                 )
             })?
             .map_err(|error| {
                 (
                     Error::CredentialUnavailable,
-                    format!("token unavailable: {}", error.root_cause()),
+                    ("token unavailable", error.root_cause().to_string()),
                 )
             })?;
         outbound.headers_mut().insert(AUTHORIZATION, token);
-        check_headers(outbound.headers(), (0, 0))
-            .ok_or_else(|| (Error::Incompatible, "header limit exceeded".into()))?;
+        check_headers(outbound.headers(), (0, 0)).ok_or_else(|| {
+            (
+                Error::Incompatible,
+                ("header limit exceeded", String::new()),
+            )
+        })?;
         self.client
             .request(outbound.map(|body| Full::new(Bytes::from(body))))
             .await
@@ -358,17 +364,14 @@ impl Connection {
                 };
                 let source = std::error::Error::source(&error)
                     .map_or_else(|| error.to_string(), ToString::to_string);
-                (
-                    Error::Transport(detail.into()),
-                    format!("{detail}: {source}"),
-                )
+                (Error::Transport(detail.into()), (detail, source))
             })
     }
 
     pub(crate) async fn deliver(
         self: &Arc<Self>,
         row: &Saved,
-    ) -> anyhow::Result<Result<(u16, Vec<u8>), String>> {
+    ) -> anyhow::Result<Result<(u16, Vec<u8>), Failure>> {
         let mut request = self
             .prepare(&row.method, &row.path, row.body.as_bytes().to_vec())
             .map_err(|_| anyhow::anyhow!("invalid saved request"))?;
@@ -395,7 +398,7 @@ impl Connection {
             Err(error) if error.is::<http_body_util::LengthLimitError>() => {
                 Ok(Ok((status, Vec::new())))
             }
-            Err(error) => Ok(Err(format!("response lost: {error}"))),
+            Err(error) => Ok(Err(("response lost", error.to_string()))),
         }
     }
 
@@ -564,4 +567,38 @@ pub(super) fn connector(ca_file: Option<&Path>) -> anyhow::Result<HttpsConnector
         Schemes::HttpsOnly,
         Protocols::Http1,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::EdgeStore;
+
+    #[tokio::test]
+    async fn undeclared_connection_is_unbound_even_with_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings =
+            toml::from_str::<crate::EdgeConfig>(include_str!("../edge.example.toml")).unwrap();
+        let store = EdgeStore::open(directory.path().join("edge.db"))
+            .await
+            .unwrap();
+        let pending = Pending::new(store, &settings.store, &settings.connection)
+            .await
+            .unwrap();
+        let component = ComponentHttp {
+            bindings: HashMap::new(),
+            pending,
+        };
+        let result = component
+            .send(Request {
+                requirement: "readings".into(),
+                method: "GET".into(),
+                path_and_query: "/counter/get".into(),
+                headers: vec![],
+                body: None,
+                idempotency_key: None,
+            })
+            .await;
+        assert!(matches!(result, Err(Error::Unbound)));
+    }
 }

@@ -343,9 +343,9 @@ SQL claims share the transaction of their work. Operations without a host transa
 In the cloud the store is the [write log](data-access.md#the-write-log).
 The edge owns one SQLx SQLite file with one writer.
 Its claims are unique by partition, stable operation reference and caller key. The partition holds the edge organization ID.
-The device and HTTP paths use the same admission, claim, dispatch and completion functions.
-Device completion stores the sample body and records its key as the claim outcome in one transaction.
-A platform acceptance or an operator resolution deletes the device sample and its claim together.
+The device and HTTP paths share admission and dispatch. Only HTTP writes use claims.
+The device loop checks the result of each frame without storing it.
+A connection with store and forward saves outgoing writes independently. The sender deletes each request after the platform accepts it.
 A changed request under the same key is a conflict. A finished key returns its stored outcome.
 
 <a id="unknown-http-outcome"></a>

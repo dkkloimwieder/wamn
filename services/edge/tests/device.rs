@@ -88,3 +88,19 @@ async fn the_device_stores_one_request_per_accepted_frame() {
         .expect("read claims without requests");
     assert!(!has_other_claims, "device calls must not create claims");
 }
+
+#[tokio::test]
+async fn a_missing_connection_refuses_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_input, device) = pseudo_terminal();
+    let path = write_config(
+        dir.path(),
+        copy_bundle(dir.path()),
+        &device,
+        ROLE,
+        &OFFLINE.replace("connection.readings", "connection.other"),
+    );
+    let config = wamn_edge::EdgeConfig::load(&path).unwrap();
+    let error = wamn_edge::serve(config).await.unwrap_err();
+    assert!(error.to_string().contains("readings"), "{error:#}");
+}

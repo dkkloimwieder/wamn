@@ -14,6 +14,8 @@ digest = "sha256:000000000000000000000000000000000000000000000000000000000000000
 [store]
 # The SQLite file of operation claims and pending requests. One edge process holds it.
 db = "/var/lib/wamn-edge/edge.db"
+max_bytes = 1073741824
+when_full = "refuse_new"
 
 [http]
 route_host = "edge.localhost"
@@ -41,6 +43,12 @@ type = "http"
 url = "https://routes.example.test/plant/scale/api"
 token_file = "/etc/wamn-edge/device.pat"
 store_and_forward = true
+# ca_file = "/etc/wamn-edge/platform-ca.pem"
+max_attempts = 20
+retry_wait_seconds = 5
+max_retry_wait_seconds = 900
+max_reconnect_wait_seconds = 60
+timeout_seconds = 30
 
 # Direct calls read the device PAT for each request.
 [connection.platform]
@@ -48,3 +56,4 @@ type = "http"
 url = "https://routes.example.test/plant/scale/api"
 token_file = "/etc/wamn-edge/device.pat"
 # ca_file = "/etc/wamn-edge/platform-ca.pem"
+store_and_forward = false

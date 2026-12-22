@@ -15,5 +15,5 @@ These pages contain current commands and their prerequisites. Start with the dev
 - [collector-check-2026-12-17.md](collector-check-2026-12-17.md): the stock Fluent Bit archive check, Parquet and gzip JSON lines.
 - [log-reader-check-2026-12-18.md](log-reader-check-2026-12-18.md): the DuckDB log reader binary check and its time and memory measurements.
 - [db-recovery-2026-12-19.md](db-recovery-2026-12-19.md): a project database that cannot start, the recovery that works today, and the possible corrections.
-- Serve the edge device, read its status, and resolve refused samples. [Edge device](edge.md)
+- Serve the edge device, read its status, and manage stored requests. [Edge device](edge.md)
 - [queued-automation.md](queued-automation.md): start, park, release, and list queued workflow runs.
