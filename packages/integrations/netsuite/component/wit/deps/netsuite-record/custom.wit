@@ -14,7 +14,7 @@ interface get {
     operation: string,
   }
 
-  record upstream-error-detail {
+  record http-error-detail {
     observed: string,
   }
 
@@ -24,7 +24,7 @@ interface get {
     permission-denied(permission-denied-detail),
     retry,
     timeout,
-    upstream-error(upstream-error-detail),
+    http-error(http-error-detail),
   }
 
   record get-item {
@@ -63,7 +63,7 @@ interface create {
     operation: string,
   }
 
-  record upstream-error-detail {
+  record http-error-detail {
     observed: string,
   }
 
@@ -73,7 +73,7 @@ interface create {
     permission-denied(permission-denied-detail),
     retry,
     timeout,
-    upstream-error(upstream-error-detail),
+    http-error(http-error-detail),
   }
 
   record create-item {
@@ -112,7 +112,7 @@ interface update {
     operation: string,
   }
 
-  record upstream-error-detail {
+  record http-error-detail {
     observed: string,
   }
 
@@ -122,7 +122,7 @@ interface update {
     permission-denied(permission-denied-detail),
     retry,
     timeout,
-    upstream-error(upstream-error-detail),
+    http-error(http-error-detail),
   }
 
   record update-item {

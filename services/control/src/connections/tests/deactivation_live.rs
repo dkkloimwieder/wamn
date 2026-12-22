@@ -398,7 +398,7 @@ async fn connection_write_refuses_while_deployment_holds_env_lock() -> anyhow::R
     let mut system = system.admin().await?;
     let org = "acme".parse()?;
     let env = "dev".parse()?;
-    let name = "upstream";
+    let name = "server";
     let old_header = "X-Original-Key";
     let new_header = "X-Updated-Key";
     let envelope = Arc::new(wamn_key::from_secret(&[7; 32])?);
@@ -558,7 +558,7 @@ async fn connection_copy_keeps_the_destination_credential() -> anyhow::Result<()
     let mut destination = destination.admin().await?;
     let mut system = system.admin().await?;
     let envelope = Arc::new(wamn_key::from_secret(&[7; 32])?);
-    let name = "upstream";
+    let name = "server";
     api_key_connection(
         &mut source,
         &mut system,
@@ -693,7 +693,7 @@ async fn logging_control(
 }
 
 fn logging_target() -> Value {
-    json!({"project":"billing","env":"dev","name":"upstream"})
+    json!({"project":"billing","env":"dev","name":"server"})
 }
 
 fn logging_write() -> Value {

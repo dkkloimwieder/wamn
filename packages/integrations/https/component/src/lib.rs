@@ -1,4 +1,4 @@
-//! Send HTTPS requests through the upstream connection.
+//! Send HTTPS requests through the server connection.
 #![expect(
     clippy::same_length_and_capacity,
     reason = "wit-bindgen emits equal length and capacity"
@@ -19,7 +19,7 @@ wit_bindgen::generate!({
     async: true,
 });
 
-use contract::{SendError, SendRequest, SendResult, UpstreamErrorDetail};
+use contract::{HttpErrorDetail, SendError, SendRequest, SendResult};
 use exports::https::request::send as contract;
 use http::header::{CONTENT_TYPE, HeaderName};
 use serde_json::Value;
@@ -116,7 +116,7 @@ fn prepare(input: SendRequest) -> Result<Request, SendError> {
         });
     }
     Ok(Request {
-        requirement: "upstream".into(),
+        requirement: "server".into(),
         method: input.method,
         path_and_query: input.path,
         headers,
@@ -135,7 +135,7 @@ fn connection_error(error: &ConnectionError) -> SendError {
 
 fn response_parts(response: Response) -> Result<SendResult, SendError> {
     if !(200..300).contains(&response.status) {
-        return Err(SendError::UpstreamError(UpstreamErrorDetail {
+        return Err(SendError::HttpError(HttpErrorDetail {
             observed: response.status.to_string(),
         }));
     }

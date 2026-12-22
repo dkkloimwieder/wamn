@@ -17,12 +17,12 @@ A null body omits the body and content type. Other values go as JSON with
 
 A successful result looks like `{"status":200,"headers":{"content-type":"application/json"},"body":[{"id":1}]}`.
 Header names are lowercase. Empty bodies return null and non-JSON bodies return strings.
-For a status outside 200–299, `upstream_error` carries the status in `detail.observed`.
+For a status outside 200–299, `http_error` carries the status in `detail.observed`.
 
 ## Connection
 
 As a project administrator, save this `connection.write` request in `connection.json`.
-Replace the example authority with the upstream origin.
+Replace the example authority with the server's origin.
 
 ```json
 {
@@ -51,7 +51,7 @@ To replace the credential, update the private file and save
 wamn connection set-credential --file target.json --credential-file /private/credential.json
 ```
 
-Pin the connection version and bind `upstream` in `env.yaml`.
+Pin the connection version and bind `server` in `env.yaml`.
 
 ```yaml
 connections:
@@ -62,11 +62,11 @@ projects:
     apps:
       https:
         connections:
-          upstream: items-api
+          server: items-api
 ```
 
 If the app is already deployed, run `wamn deploy` again after `wamn env apply`.
-Deployment fixes the connection that `upstream` uses.
+Deployment fixes the connection that `server` uses.
 
 ### OAuth2 client credentials
 

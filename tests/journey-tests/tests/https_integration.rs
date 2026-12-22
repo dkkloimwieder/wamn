@@ -109,7 +109,7 @@ async fn exercise(
     tokens: &Tokens,
     failures: &mut Vec<String>,
 ) -> Result<()> {
-    use Outcome::{Disabled, Inactive, Quiet, Success, Timeout, Upstream};
+    use Outcome::{Disabled, HttpError, Inactive, Quiet, Success, Timeout};
     let env = Org::create().await?.apply(APP).await?;
     let org = &env.org;
     let (admin, session) = host::member(org, &format!("admin-{}@example.com", org.name)).await?;
@@ -178,7 +178,7 @@ async fn exercise(
     change(CONNECTION, "connection.write", right, Some(("info", true))).await?;
     host::reapply(&env, |file| {
         file["connections"] = json!({(CONNECTION):{"version":1}});
-        file["projects"][0]["apps"][APP]["connections"] = json!({"upstream":CONNECTION});
+        file["projects"][0]["apps"][APP]["connections"] = json!({"server":CONNECTION});
     })
     .await?;
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -274,8 +274,8 @@ async fn exercise(
                 let value = &answer["value"];
                 value["status"] == 200 && value["body"] == part_body(method, part)
             }
-            Outcome::Upstream(status) => {
-                error["code"] == "upstream_error" && error["detail"]["observed"] == status
+            Outcome::HttpError(status) => {
+                error["code"] == "http_error" && error["detail"]["observed"] == status
             }
             Outcome::Timeout => error["code"] == "timeout",
             Outcome::Retry => {
@@ -309,11 +309,11 @@ async fn exercise(
     call("GET", "7", Success).await?;
     call("PUT", "7", Success).await?;
     change(CONNECTION, "connection.set_credential", Some(&wrong), None).await?;
-    call("GET", "8", Upstream("401")).await?;
+    call("GET", "8", HttpError("401")).await?;
     change(CONNECTION, "connection.set_credential", right, None).await?;
     call("GET", "9", Success).await?;
-    call("GET", "missing", Upstream("404")).await?;
-    call("GET", "fail", Upstream("500")).await?;
+    call("GET", "missing", HttpError("404")).await?;
+    call("GET", "fail", HttpError("500")).await?;
     call("GET", "slow", Timeout).await?;
     change(CONNECTION, "connection.deactivate", None, None).await?;
     call("GET", "10", Inactive).await?;
@@ -342,7 +342,7 @@ async fn exercise(
         .await?;
         host::reapply(&env, |file| {
             file["connections"][name] = json!({"version":1});
-            file["projects"][0]["apps"][APP]["connections"]["upstream"] = name.into();
+            file["projects"][0]["apps"][APP]["connections"]["server"] = name.into();
         })
         .await?;
         // Deployment resolves the alias to a connection id (crates/env/src/env/operation.rs).
@@ -408,7 +408,7 @@ async fn exercise(
 enum Outcome {
     Retry,
     Success,
-    Upstream(&'static str),
+    HttpError(&'static str),
     Timeout,
     Inactive,
     Disabled,
@@ -601,8 +601,8 @@ fn check_call(
     outcome: &Outcome,
 ) -> Result<()> {
     let level = match outcome {
-        Outcome::Upstream("500") | Outcome::Timeout => "error",
-        Outcome::Upstream(_) => "warn",
+        Outcome::HttpError("500") | Outcome::Timeout => "error",
+        Outcome::HttpError(_) => "warn",
         Outcome::Inactive => "critical",
         _ => "info",
     };

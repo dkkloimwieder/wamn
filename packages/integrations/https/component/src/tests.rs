@@ -20,7 +20,7 @@ fn accepts_supported_methods_and_preserves_path_and_query() {
         let request = prepare(input(method, "/part?a=1", "X-Part", "null")).unwrap();
         assert_eq!(request.method, method);
         assert_eq!(request.path_and_query, "/part?a=1");
-        assert_eq!(request.requirement, "upstream");
+        assert_eq!(request.requirement, "server");
         assert!(request.body.is_none());
         assert!(
             matches!(request.headers.as_slice(), [header] if header.name == "X-Part" && header.value == b"custom")
@@ -103,10 +103,10 @@ fn response(status: u16, body: &[u8]) -> Response {
 }
 
 #[test]
-fn reports_upstream_status() {
+fn reports_http_status() {
     for status in [199, 300, 503] {
         assert!(
-            matches!(response_parts(response(status, &[])), Err(SendError::UpstreamError(detail)) if detail.observed == status.to_string())
+            matches!(response_parts(response(status, &[])), Err(SendError::HttpError(detail)) if detail.observed == status.to_string())
         );
     }
 }

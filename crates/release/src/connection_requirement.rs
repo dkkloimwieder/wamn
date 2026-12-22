@@ -96,7 +96,7 @@ mod tests {
             )
             .is_err()
         );
-        super::plan::require_import(&resolve, world, "upstream", "wamn:connection/http@0.1.0")
+        super::plan::require_import(&resolve, world, "server", "wamn:connection/http@0.1.0")
             .unwrap();
     }
 }

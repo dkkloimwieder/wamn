@@ -78,7 +78,7 @@ pub(super) fn classify_status(response: &Response) -> Result<(), NodeError> {
 
 fn response_error(response: &Response) -> ErrorDetail {
     ErrorDetail {
-        message: format!("upstream answered HTTP {}", response.status),
+        message: format!("the server answered HTTP {}", response.status),
         code: Some(format!("HTTP_{}", response.status)),
     }
 }

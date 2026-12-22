@@ -1,4 +1,4 @@
-//! Store fixture items under their stable upstream keys.
+//! Store fixture items under stable keys from the external system.
 #![expect(
     clippy::same_length_and_capacity,
     reason = "wit-bindgen emits equal length and capacity"

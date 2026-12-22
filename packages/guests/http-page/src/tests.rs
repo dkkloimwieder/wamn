@@ -25,7 +25,7 @@ fn run(config: &Value, pages: Vec<Response>) -> (Result<Vec<Value>, NodeError>, 
     (result.map(|pages| pages.items), paths)
 }
 fn config(page: &Value) -> Value {
-    json!({"requirement":"upstream", "path-and-query":"/items?limit=2", "headers":{}, "page":page,"items":"/items"})
+    json!({"requirement":"server", "path-and-query":"/items?limit=2", "headers":{}, "page":page,"items":"/items"})
 }
 fn response(body: &Value) -> Response {
     Response {

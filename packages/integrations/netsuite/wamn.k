@@ -1,6 +1,6 @@
 import manifest
 
-_upstream_operations = [
+_http_operations = [
     "record.get", "record.create", "record.update", "suiteql.query",
     "restlet.call", "sync.pull", "sync.push",
 ]
@@ -31,7 +31,7 @@ manifest.Package {
             automatic_retry = None
             idempotent_by = "stateless"
             input: {request_id = "request_id"}
-        } for name in _upstream_operations
+        } for name in _http_operations
     } | {
         "sync.finish" = manifest.Command("sync.finish") {
             visibility = "private"
@@ -43,12 +43,12 @@ manifest.Package {
             }
         }
     }
-    connections = {upstream = {interface = "wamn:connection/http@0.1.0", mode = "write"}}
-    components = {netsuite = {connections = ["upstream"]}}
+    connections = {netsuite = {interface = "wamn:connection/http@0.1.0", mode = "write"}}
+    components = {netsuite = {connections = ["netsuite"]}}
     routes = {
         operations = {
             name = {id = "netsuite-" + name.replace(".", "-"), path = "/" + name.replace(".", "/")}
-            for name in _upstream_operations
+            for name in _http_operations
         }
     }
 }

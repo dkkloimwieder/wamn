@@ -650,7 +650,7 @@ async fn cancelled_dns_keeps_the_authority_failure_without_a_destination_effect(
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn https_request_uses_upstream() -> anyhow::Result<()> {
+async fn https_request_uses_server() -> anyhow::Result<()> {
     use anyhow::Context as _;
     use wamn_authentication::authorization::Authorization;
     use wamn_engine::{
@@ -688,23 +688,23 @@ async fn https_request_uses_upstream() -> anyhow::Result<()> {
         .get_mut(wamn_app::app_config::APP_CONFIG)
         .context("route app")?;
     let mut app: AppConfig = serde_json::from_str(config)?;
-    let upstream = app
+    let server = app
         .components
         .iter_mut()
         .flat_map(|component| &mut component.connections)
-        .find(|connection| connection.name.as_str() == "upstream")
-        .context("upstream connection")?;
+        .find(|connection| connection.name.as_str() == "server")
+        .context("server connection")?;
     let database = wamn_test_infrastructure::database::project().await?;
     let mut project = database.admin().await?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut project).await?;
-    let id = super::inactive::fixture_connection(&mut tx, "upstream", "http", json!({})).await?;
+    let id = super::inactive::fixture_connection(&mut tx, "server", "http", json!({})).await?;
     sqlx::query("UPDATE platform.connection SET log_level = 'info' WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    upstream.connection_id = id.to_string();
+    server.connection_id = id.to_string();
     *config = serde_json::to_string(&app)?;
     let guest = Component {
         name: serde_json::from_value(values["components"][0]["name"].clone())?,
