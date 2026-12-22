@@ -9,6 +9,7 @@ use wamn_connection::connection_facts::{
     ConnectionAnswer, ConnectionDefinition, ConnectionFacts, ConnectionSource,
 };
 use wamn_connection::invocation::ReleaseContext;
+use wamn_connection_type::google::GcsLogin;
 use wamn_connection_type::{
     BlobstoreDefinition, BlobstoreProvider, ConnectionDefinitionError, RuntimeType,
 };
@@ -159,18 +160,12 @@ impl ObjectStorage {
         if let Some(client) = self.stores.get(&key) {
             return Ok(client);
         }
+        let mut read_secret = async |id| facts.secret_from(id, None, source).await;
+        let credential_id = answer.fact.credential_id;
         let client = match &bound.provider {
             BlobstoreProvider::S3(s3) => {
-                let secret = facts
-                    .secret_from(
-                        answer
-                            .fact
-                            .credential_id
-                            .context("storage credential unavailable")?,
-                        None,
-                        source,
-                    )
-                    .await?;
+                let secret =
+                    read_secret(credential_id.context("storage credential unavailable")?).await?;
                 self.stores.try_get_with(key, || {
                     client::s3(
                         s3,
@@ -185,9 +180,22 @@ impl ObjectStorage {
                     .map(Arc::new)
                 })
             }
-            BlobstoreProvider::Gcs => self.stores.try_get_with(key, || {
-                client::gcs(&bound.container, MAX_HOST_CALL_DURATION).map(Arc::new)
-            }),
+            BlobstoreProvider::Gcs => {
+                let login = GcsLogin::parse(&answer.generation.auth_type, credential_id)
+                    .map_err(anyhow::Error::msg)?;
+                let secret;
+                let login = match login {
+                    GcsLogin::Host => GcsLogin::Host,
+                    GcsLogin::Client(id) => {
+                        secret = read_secret(id).await?;
+                        GcsLogin::Client(secret.expose())
+                    }
+                };
+                self.stores.try_get_with(key, || {
+                    client::gcs_with_login(&bound.container, MAX_HOST_CALL_DURATION, login)
+                        .map(Arc::new)
+                })
+            }
         };
         client.map_err(|error| anyhow::anyhow!("storage client construction failed: {error}"))
     }

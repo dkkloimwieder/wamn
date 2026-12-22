@@ -1360,6 +1360,37 @@ For a Google service account, give `--google-key-file /private/google-key.json` 
 The CLI then fills the `oauth2_jwt_bearer` fields and the credential from the key file.
 The [HTTPS package](../../packages/integrations/https/README.md#oauth2-jwt-bearer-and-google) shows the request.
 
+A `gcs` connection opens a Google Cloud Storage bucket. It has two authentication types.
+To use a bucket with a service account of the client, save this request in `/private/bucket.json`:
+
+```json
+{
+  "project":"fixture",
+  "env":"dev",
+  "name":"files",
+  "integration_type":"gcs",
+  "parameters":{
+    "provider":"gcs",
+    "container":"<bucket>",
+    "prefix":"app"
+  }
+}
+```
+
+Give the service account the role Storage Object User on the bucket. Then write the connection with its key file:
+
+```bash
+wamn connection write --file /private/bucket.json --google-key-file /private/google-key.json
+```
+
+The CLI sets `auth_type` to `google_service_account` and sends three fields of the key file as the credential.
+These fields are `client_email`, `private_key_id` and `private_key`. A `gcs` request takes no `parameters.auth`.
+To replace the key, run the same command with the new key file.
+
+To use the Google account of the host, add `"auth_type":"none"` to the request and give no key file.
+The Kubernetes service account of the host then needs access to the bucket.
+The authentication type of a connection cannot change. Create a connection with a new name to change it.
+
 For authentication types other than `oauth2_authorization_code`, test the connection after the first write.
 Copy the project, environment, name, and parameters into `/private/connection-test.json`.
 
@@ -1382,8 +1413,10 @@ An HTTP candidate needs an HTTPS authority and `tls-verification` set to `verify
 Responses 401, 403 and 5xx fail with their status as the error. Other HTTP responses are healthy.
 An `oauth2_authorization_code` candidate returns `needs an authorized token`.
 The control host needs its existing component registry configuration for wasm and native candidates.
-Registry, GCS and KMS share the pod metadata token service.
+Registry, KMS and `gcs` connections with `auth_type` `none` share the pod metadata token service.
 The service refreshes tokens thirty seconds before expiry. It reads no local Google credential file.
+The test of a `gcs` connection lists at most one object under the prefix.
+With `none`, the test uses the account of the control host, not the account of the application host.
 
 For later credential changes, create `/private/target.json` with the project, `env`, and connection name:
 
@@ -1838,7 +1871,8 @@ The platform chart allows specific callers of its shared services.
 `wamn platform deploy` discovers Kubernetes API addresses for the CloudNativePG webhook and for edge egress on kind.
 On kind, edge egress allows org and env host groups, org control, identity, DNS, and the Kubernetes API.
 If `objectStore` is set, edge egress also allows its listed CIDR blocks and TCP ports.
-Application deploy adds a public IPv4 egress policy for the TCP ports of that release's wasm integration authorities.
+Application deploy adds a public IPv4 egress policy for the TCP ports of that release's wasm integration authorities and HTTP connections.
+A bound `gcs` connection adds port 443.
 The rule excludes the platform's fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
 
 ## Connection credentials
