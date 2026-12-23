@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::session_token;
 
+pub(crate) use claims::ConnectionType;
 pub(crate) use claims::{AccountRevision, account_revision};
 pub use claims::{
     Permissions, ResponsePermission, SubjectPermission, credentials, is_user_public_key,
@@ -294,6 +295,7 @@ pub fn bootstrap(
     let issued_at = session_token::unix_seconds()
         .map_err(|source| Error::new("read NATS signing time", source))?;
     let jwt = claims::user(
+        ConnectionType::Standard,
         &system.pair,
         &resolver_user_id,
         "wamn-identity-resolver",
@@ -305,6 +307,7 @@ pub fn bootstrap(
     )?;
     let system_creds = claims::credentials(&jwt, &resolver_user)?;
     let jwt = claims::user(
+        ConnectionType::Standard,
         &platform.pair,
         &runtime_operator.pair.public_key(),
         "wasmcloud-operator",
@@ -367,7 +370,7 @@ impl Authority {
     pub fn platform_user(&self, user: &User<'_>) -> Result<String, Error> {
         let issued_at = session_token::unix_seconds()
             .map_err(|source| Error::new("read NATS signing time", source))?;
-        sign_user(&self.platform, user, issued_at)
+        sign_user(ConnectionType::Standard, &self.platform, user, issued_at)
     }
 }
 /// A user public key and the permissions derived by identity.
@@ -380,11 +383,13 @@ pub struct User<'a> {
 }
 
 pub(crate) fn sign_user(
+    connection: ConnectionType,
     account: &KeyPair,
     user: &User<'_>,
     issued_at: i64,
 ) -> Result<String, Error> {
     claims::user(
+        connection,
         account,
         user.public_key,
         user.name,

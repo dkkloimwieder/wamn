@@ -74,6 +74,11 @@ nats:
       tls:
         enabled: true
         secretName: wasmcloud-nats-route-tls
+    websocket:
+      enabled: true
+      port: 8080
+      tls:
+        enabled: false
     jetstream:
       enabled: true
       fileStore:

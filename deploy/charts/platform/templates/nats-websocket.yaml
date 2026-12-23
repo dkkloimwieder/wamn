@@ -1,0 +1,83 @@
+{{- $name := .Values.nats.fullnameOverride -}}
+{{- $host := printf "%s.%s" $name .Values.platformDomain -}}
+{{- $port := .Values.nats.config.websocket.port -}}
+{{- if eq .Values.provider "kind" }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}
+  namespace: hosts
+spec:
+  secretName: {{ $name }}
+  dnsNames: [{{ $host | quote }}]
+  issuerRef:
+    kind: Issuer
+    name: wamn-edge-ca
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: hosts
+spec:
+  type: ExternalName
+  externalName: {{ $name }}.platform.svc.cluster.local
+  ports:
+    - port: {{ $port }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  namespace: hosts
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+spec:
+  tls:
+    - secretName: {{ $name }}
+      hosts: [{{ $host | quote }}]
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $name }}
+                port:
+                  number: {{ $port }}
+{{- else }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}
+  namespace: platform
+spec:
+  parentRefs:
+    - name: {{ include "wamn-platform.edgeServiceName" . }}
+      namespace: hosts
+  hostnames: [{{ $host | quote }}]
+  rules:
+    - backendRefs:
+        - name: {{ $name }}
+          port: {{ $port }}
+---
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: {{ $name }}
+  namespace: platform
+spec:
+  default:
+    config:
+      type: TCP
+      tcpHealthCheck:
+        portSpecification: USE_FIXED_PORT
+        port: {{ $port }}
+  targetRef:
+    group: ""
+    kind: Service
+    name: {{ $name }}
+{{- end }}

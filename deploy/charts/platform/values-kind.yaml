@@ -8,6 +8,9 @@ registry: localhost:5001
 envDefaultCpuMillicores: 10
 traefik:
   enabled: true
+  providers:
+    kubernetesIngress:
+      allowExternalNameServices: true
 identity:
   localMail: /var/run/wamn-identity/mail/outbox.jsonl
 nats:

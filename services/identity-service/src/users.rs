@@ -17,7 +17,8 @@ use wamn_identity::password_requests::{self, Attempt, DeliveryFailure};
 use wamn_identity::workload_identity;
 use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::nats::{
-    ENSURE_ACCOUNT_PATH, REFRESH_ACCOUNT_PATH, SIGN_HOST_USER_PATH, SIGN_USER_PATH,
+    ENSURE_ACCOUNT_PATH, REFRESH_ACCOUNT_PATH, REVOKE_DEVICE_PATH, SIGN_DEVICE_PATH,
+    SIGN_HOST_USER_PATH, SIGN_USER_PATH,
 };
 use wamn_identity_protocol::wire::{
     IdentityRefusalCode, PrincipalRequest, UserRequest, UserResponse,
@@ -181,17 +182,18 @@ async fn handle(
         }
         Err(_) => return unavailable!("read identity org activity failed"),
     }
-    if route != REFRESH_ACCOUNT_PATH
-        && let Some(reply) = admission_reply(
-            &password_requests::admit(
-                &mut Issuer(&mut db.client),
-                &inner.issuer,
-                Attempt::Control(&org),
-            )
-            .await,
-            event.as_mut(),
+    if !matches!(
+        route,
+        REFRESH_ACCOUNT_PATH | SIGN_DEVICE_PATH | REVOKE_DEVICE_PATH
+    ) && let Some(reply) = admission_reply(
+        &password_requests::admit(
+            &mut Issuer(&mut db.client),
+            &inner.issuer,
+            Attempt::Control(&org),
         )
-    {
+        .await,
+        event.as_mut(),
+    ) {
         return reply;
     }
     let Some(bytes) = json_body(&parts.headers, body).await else {
@@ -199,6 +201,9 @@ async fn handle(
         return invalid();
     };
 
+    if matches!(route, SIGN_DEVICE_PATH | REVOKE_DEVICE_PATH) {
+        return nats::change_device(inner, db.client, &org, route, &bytes).await;
+    }
     if route == REFRESH_ACCOUNT_PATH {
         return nats::refresh_account(inner, db.client, &org, &bytes).await;
     }

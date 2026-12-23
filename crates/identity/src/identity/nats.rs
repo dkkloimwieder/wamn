@@ -9,7 +9,7 @@ use crate::nats::{
 use nkeys::KeyPairType;
 use sqlx::PgConnection;
 use wamn_envelope::encryption::Envelope;
-use wamn_identity_protocol::nats::{SignUser, UserPurpose};
+use wamn_identity_protocol::nats::{RevokeDevice, SignDevice, SignUser, UserPurpose};
 use wamn_registry::{EnvName, OrgId};
 
 use crate::{session_token, workload_identity};
@@ -135,29 +135,145 @@ where
     E: error::Error + Send + Sync + 'static,
 {
     nats_store::with_env_lock(client, issuer, (org, env), async |client| {
-        nats_store::stage_revocations(client, issuer, org, env).await?;
-        let Some((public_key, issued_at, limits, revocations)) = nats_store::ensure_env(
+        publish_locked(
+            authority,
             client,
             envelope,
-            issuer,
-            (org, env),
+            (issuer, org, env),
             project_count,
-            authority,
-            async |subject, desired, stored, revocations_pending| {
-                observe_account(subject, desired, stored, revocations_pending, &request).await
-            },
+            request,
+            publish,
         )
-        .await?
-        else {
-            return Ok(None);
+        .await
+    })
+    .await
+}
+
+async fn publish_locked<B, E, F>(
+    authority: &Authority,
+    client: &mut PgConnection,
+    envelope: &Envelope,
+    (issuer, org, env): (&str, &OrgId, &EnvName),
+    project_count: Option<i32>,
+    request: impl Fn(String, &'static [u8], nats::Replies) -> F + Sync,
+    publish: impl AsyncFnOnce(&str, i64, String) -> Result<(), E>,
+) -> Result<Option<String>, Error>
+where
+    B: AsRef<[u8]>,
+    F: Future<Output = Result<Vec<B>, E>> + Send,
+    E: error::Error + Send + Sync + 'static,
+{
+    nats_store::stage_revocations(client, issuer, org, env).await?;
+    // Keep the resolver lookup and usage checks off the request future's stack.
+    let Some((public_key, issued_at, limits, revocations)) = Box::pin(nats_store::ensure_env(
+        client,
+        envelope,
+        issuer,
+        (org, env),
+        project_count,
+        authority,
+        async |subject, desired, stored, revocations_pending| {
+            observe_account(subject, desired, stored, revocations_pending, &request).await
+        },
+    ))
+    .await?
+    else {
+        return Ok(None);
+    };
+    let jwt = authority.env_account(org, env, &public_key, issued_at, limits, &revocations)?;
+    publish(&public_key, issued_at, jwt)
+        .await
+        .map_err(|source| Error::new("publish NATS environment account", source))?;
+    let disk_bytes = per_member_disk_bytes(limits.disk_storage, authority.nats_members());
+    nats_store::acknowledge(client, issuer, (org, env), issued_at, limits, disk_bytes).await?;
+    Ok(Some(public_key))
+}
+
+/// A control request within the authenticated org.
+#[derive(Debug)]
+pub enum DeviceChange {
+    Sign(SignDevice),
+    Revoke(RevokeDevice),
+}
+
+/// Commit the device change and publish pending revocations under one account lock.
+/// Signing returns no JWT if the environment account is absent.
+pub async fn change_device<B, E, F>(
+    authority: &Authority,
+    client: PgConnection,
+    envelope: &Envelope,
+    (issuer, org): (&str, &OrgId),
+    change: DeviceChange,
+    request: impl Fn(String, &'static [u8], nats::Replies) -> F + Sync,
+    publish: impl AsyncFnOnce(&str, i64, String) -> Result<(), E>,
+) -> Result<Option<String>, Error>
+where
+    B: AsRef<[u8]>,
+    F: Future<Output = Result<Vec<B>, E>> + Send,
+    E: error::Error + Send + Sync + 'static,
+{
+    let (env, project, device, login) = match change {
+        DeviceChange::Sign(request) => (
+            request.env,
+            request.project,
+            request.device,
+            Some((request.public_key, request.expires_at)),
+        ),
+        DeviceChange::Revoke(request) => (request.env, request.project, request.device, None),
+    };
+    if !wamn_registry::identifiers::api_service_name_is_valid(&device) {
+        return Err(Error::scope_refused());
+    }
+    nats_store::with_env_lock(client, issuer, (org, &env), async |client| {
+        let (jwt, replacement) = if let Some((public_key, expires_at)) = &login {
+            let Some(key) = nats_store::env_key(client, envelope, issuer, org, &env).await? else {
+                return Ok(None);
+            };
+            let issued_at = session_token::unix_seconds()
+                .map_err(|source| Error::new("read NATS signing time", source))?;
+            if *expires_at <= issued_at {
+                return Err(Error::scope_refused());
+            }
+            let permissions = nats::Permissions {
+                pub_: nats::SubjectPermission {
+                    allow: vec![],
+                    deny: vec![">".into()],
+                },
+                sub: nats::SubjectPermission {
+                    allow: vec![wamn_registry::name::edge_device_subject(
+                        org, &project, &env, &device,
+                    )],
+                    deny: vec![],
+                },
+                resp: Some(nats::ResponsePermission {
+                    max: 1,
+                    ttl: 60_000_000_000,
+                }),
+            };
+            let user = User {
+                public_key,
+                name: &device,
+                permissions: &permissions,
+                expires_at: Some(*expires_at),
+            };
+            let jwt = nats::sign_user(nats::ConnectionType::WebSocket, &key, &user, issued_at)?;
+            (Some(jwt), Some((public_key.as_str(), issued_at)))
+        } else {
+            (None, None)
         };
-        let jwt = authority.env_account(org, env, &public_key, issued_at, limits, &revocations)?;
-        publish(&public_key, issued_at, jwt)
-            .await
-            .map_err(|source| Error::new("publish NATS environment account", source))?;
-        let disk_bytes = per_member_disk_bytes(limits.disk_storage, authority.nats_members());
-        nats_store::acknowledge(client, issuer, (org, env), issued_at, limits, disk_bytes).await?;
-        Ok(Some(public_key))
+        nats_store::stage_device(client, issuer, (org, &env, &project), &device, replacement)
+            .await?;
+        publish_locked(
+            authority,
+            client,
+            envelope,
+            (issuer, org, &env),
+            None,
+            request,
+            publish,
+        )
+        .await?;
+        Ok(jwt)
     })
     .await
 }
@@ -247,12 +363,13 @@ pub async fn env_user(
         {
             return Err(Error::scope_refused());
         }
-        let jwt = nats::sign_user(&key, user, issued_at)?;
+        let jwt = nats::sign_user(nats::ConnectionType::Standard, &key, user, issued_at)?;
         if (!job_user || project.is_some())
             && !nats_store::record_user(
                 client,
                 issuer,
                 (org, env, project),
+                None,
                 user.public_key,
                 issued_at,
             )

@@ -629,44 +629,69 @@ async fn receive(
     })
 }
 
-/// Read the PAT, and refuse a file that anyone but its owner can read.
+/// Check permissions on the open file before reading either credential.
 #[expect(
     clippy::verbose_bit_mask,
     reason = "a mode reads as octal permission bits"
 )]
-pub(super) fn authorization(path: &Path) -> anyhow::Result<HeaderValue> {
-    let file = std::fs::File::open(path).context("open token_file")?;
+pub(crate) fn read_private_file(path: &Path, limit: u64) -> anyhow::Result<String> {
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mode = file
         .metadata()
-        .with_context(|| format!("read the token file {}", path.display()))?
+        .with_context(|| format!("inspect {}", path.display()))?
         .permissions()
         .mode();
     anyhow::ensure!(
         mode & 0o077 == 0,
-        "the token file {} has mode {:o}; only its owner may read it (mode 0600)",
+        "{} has mode {:o}; only its owner may have access (mode 0400 or 0600)",
         path.display(),
         mode & 0o777
     );
-    let token = std::io::read_to_string(file.take((MAX_HEADER_BYTES + 1) as u64))
-        .with_context(|| format!("read the token file {}", path.display()))?;
-    anyhow::ensure!(token.len() <= MAX_HEADER_BYTES, "token_file too large");
+    std::io::read_to_string(file.take(limit)).with_context(|| format!("read {}", path.display()))
+}
+
+pub(super) fn authorization(path: &Path) -> anyhow::Result<HeaderValue> {
+    let token = read_private_file(path, (MAX_HEADER_BYTES + 1) as u64).context("token_file")?;
+    anyhow::ensure!(
+        token.len() <= MAX_HEADER_BYTES,
+        "token_file {} too large",
+        path.display()
+    );
     let token = token.trim();
     anyhow::ensure!(
         !token.is_empty(),
         "the token file {} is empty",
         path.display()
     );
-    let mut value =
-        HeaderValue::from_str(&format!("Bearer {token}")).context("invalid token_file")?;
+    let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+        .with_context(|| format!("invalid token_file {}", path.display()))?;
     value.set_sensitive(true);
     Ok(value)
 }
 
 /// Allow plain HTTP only for an HTTP URL. HTTPS requires system roots or `ca_file`.
 fn connector(config: &HttpConnectionConfig) -> anyhow::Result<HttpsConnector<HttpConnector>> {
+    let roots = roots(config.ca_file.as_deref())?;
+    let schemes = match config.url.authority().scheme() {
+        HttpScheme::Http => Schemes::HttpAndHttps,
+        HttpScheme::Https => {
+            anyhow::ensure!(!roots.is_empty(), "the HTTPS client trusts no certificate");
+            Schemes::HttpsOnly
+        }
+    };
+    let tls = client_tls(roots)?;
+    Ok(http_transport::tls_connector(
+        tls,
+        HttpConnector::new(),
+        schemes,
+        Protocols::Http1,
+    ))
+}
+
+pub(crate) fn roots(ca_file: Option<&Path>) -> anyhow::Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    if let Some(ca_file) = &config.ca_file {
+    if let Some(ca_file) = ca_file {
         for certificate in CertificateDer::pem_file_iter(ca_file)
             .with_context(|| format!("read the ca file {}", ca_file.display()))?
         {
@@ -675,13 +700,10 @@ fn connector(config: &HttpConnectionConfig) -> anyhow::Result<HttpsConnector<Htt
                 .context("trust the ca file")?;
         }
     }
-    let schemes = match config.url.authority().scheme() {
-        HttpScheme::Http => Schemes::HttpAndHttps,
-        HttpScheme::Https => {
-            anyhow::ensure!(!roots.is_empty(), "the HTTPS client trusts no certificate");
-            Schemes::HttpsOnly
-        }
-    };
+    Ok(roots)
+}
+
+pub(crate) fn client_tls(roots: rustls::RootCertStore) -> anyhow::Result<rustls::ClientConfig> {
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -689,12 +711,7 @@ fn connector(config: &HttpConnectionConfig) -> anyhow::Result<HttpsConnector<Htt
     .context("select the TLS versions")?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    Ok(http_transport::tls_connector(
-        tls,
-        HttpConnector::new(),
-        schemes,
-        Protocols::Http1,
-    ))
+    Ok(tls)
 }
 
 #[cfg(test)]

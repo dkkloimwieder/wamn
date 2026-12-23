@@ -1302,6 +1302,16 @@ The GCP values file sets `edge.replicas: 3`, one edge pod for each of the three 
 An existing install keeps its own copy of the values in `platform-gcp.yaml`. Add `replicas: 3` under the `edge` key in that file.
 Then run `wamn platform deploy platform-gcp.yaml --only platform`.
 
+The NATS WebSocket route is untested on GCP.
+Point the DNS record for `wamn-nats.<platform domain>` to the Gateway address.
+Make sure that the certificate in the map covers this name.
+The `wamn-nats` HTTPRoute in `platform` uses the same HTTPS listener on port 443.
+It sends requests to the `wamn-nats` Service on port 8080. Its HealthCheckPolicy probes that port over TCP.
+
+By default, the load balancer closes an idle WebSocket after 30 seconds.
+It closes even an active WebSocket after 24 hours. See [Google Cloud timeouts](https://docs.cloud.google.com/load-balancing/docs/https/request-distribution#timeouts_and_retries).
+The [edge](edge.md#connect-to-the-platform) sends a ping every 20 seconds and connects again after a disconnect.
+
 The GKE Gateway controller creates the load balancer resources and the health-check firewall rule.
 It generates prefixes and suffixes for resource names. Read the current names from these Gateway annotations.
 

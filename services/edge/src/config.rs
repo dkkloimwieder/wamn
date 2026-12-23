@@ -22,6 +22,7 @@ pub struct EdgeConfig {
     pub(crate) release: ReleaseConfig,
     pub store: StoreConfig,
     pub(crate) http: HttpConfig,
+    pub(crate) platform: Option<crate::platform::Settings>,
     /// The device loop. Without it, the edge serves routes only.
     #[serde(default)]
     pub(crate) device: Option<DeviceConfig>,

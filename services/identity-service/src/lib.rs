@@ -46,7 +46,7 @@ use wamn_identity::identity::session_keys::{
 };
 use wamn_identity::session_exchange::DEFAULT_KEY_ROTATION;
 use wamn_identity_protocol::issuer::JWKS_PATH;
-use wamn_identity_protocol::nats::REFRESH_ACCOUNT_PATH;
+use wamn_identity_protocol::nats::{REFRESH_ACCOUNT_PATH, REVOKE_DEVICE_PATH, SIGN_DEVICE_PATH};
 use wamn_kubernetes_client::client::KubernetesApi;
 
 // Match the public-key client's total fetch bound. No retry or stale response
@@ -297,7 +297,10 @@ impl IdentityService {
         let probe = path == "/readyz";
         let route = (probe
             || matches!(path, JWKS_PATH | "/users" | "/users/disable")
-            || path == REFRESH_ACCOUNT_PATH
+            || matches!(
+                path,
+                REFRESH_ACCOUNT_PATH | SIGN_DEVICE_PATH | REVOKE_DEVICE_PATH
+            )
             || authentication_event::workload_event(path).is_some()
             || authentication_event::password_event(path).is_some())
         .then(|| path.to_owned());
@@ -361,7 +364,9 @@ impl IdentityService {
                     | "/invitations"
                     | "/users/disable"
                     | wamn_identity_protocol::nats::ENSURE_ACCOUNT_PATH
-                    | wamn_identity_protocol::nats::REFRESH_ACCOUNT_PATH
+                    | REFRESH_ACCOUNT_PATH
+                    | SIGN_DEVICE_PATH
+                    | REVOKE_DEVICE_PATH
                     | wamn_identity_protocol::nats::SIGN_USER_PATH
                     | wamn_identity_protocol::nats::SIGN_HOST_USER_PATH
             )

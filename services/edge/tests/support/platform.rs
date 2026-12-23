@@ -12,8 +12,8 @@ use tempfile::NamedTempFile;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
-/// A certificate authority, and a TLS acceptor for 127.0.0.1 that it signs.
-fn tls(directory: &Path) -> (PathBuf, TlsAcceptor) {
+/// A certificate authority and a server certificate for 127.0.0.1.
+pub fn certificates() -> (rcgen::Certificate, rcgen::Certificate, KeyPair) {
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -25,6 +25,11 @@ fn tls(directory: &Path) -> (PathBuf, TlsAcceptor) {
         .expect("server parameters")
         .signed_by(&server_key, &issuer)
         .expect("server certificate");
+    (ca, server, server_key)
+}
+
+fn tls(directory: &Path) -> (PathBuf, TlsAcceptor) {
+    let (ca, server, server_key) = certificates();
     let ca_file = directory.join("platform-ca.pem");
     std::fs::write(&ca_file, ca.pem()).expect("write the CA file");
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(

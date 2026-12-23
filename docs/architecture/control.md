@@ -100,6 +100,18 @@ It gives the write log up to two seconds first. It resumes history pruning from 
 Control reuses the project connection and binds `wamn:audit-retention` for each pruning transaction.
 The [PostgreSQL test](../../crates/env/src/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
 
+Project admins manage [edge devices](../operations/edge.md#connect-to-the-platform) in their project and environment.
+`edge_device.create` takes the device public key. The private key stays on the computer that runs the CLI.
+In one project transaction, control creates or reuses the service user, grants roles, revokes earlier tokens and issues a token.
+Control commits and closes the connection before it asks identity to sign a NATS login with the same expiry.
+It checks the service user again before it returns the token and login.
+If a concurrent revoke disables the user, control revokes the key and refuses the request.
+
+`edge_device.revoke` disables the service user by name.
+Control commits and closes the connection before it asks identity to revoke the key.
+A repeat calls identity again. Control refuses an unknown name.
+If identity fails after either commit, run the same command again.
+
 `api_service.create` returns its PAT through the authenticated response.
 `wamn create-api-service` saves that response to the selected private file and prints only its principal id.
 The response carries the raw token once. The database stores only its hash.

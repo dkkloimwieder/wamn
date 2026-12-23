@@ -7,8 +7,8 @@ use hyper::StatusCode;
 use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
 use wamn_identity_protocol::nats::{
-    Account, ENSURE_ACCOUNT_PATH, EnsureAccount, SIGN_HOST_USER_PATH, SIGN_USER_PATH, SignHostUser,
-    SignUser, SignedUser, UserRefusal,
+    Account, ENSURE_ACCOUNT_PATH, EnsureAccount, REVOKE_DEVICE_PATH, SIGN_DEVICE_PATH,
+    SIGN_HOST_USER_PATH, SIGN_USER_PATH, SignHostUser, SignUser, SignedUser, UserRefusal,
 };
 use wamn_identity_protocol::wire::{IdentityRefusalCode, RefusalBody};
 
@@ -73,14 +73,17 @@ pub async fn host_user_credentials(
     Ok((signed, key))
 }
 
-async fn post<T: DeserializeOwned>(
+pub(super) async fn post<T: DeserializeOwned>(
     http: &IdentityHttp,
     endpoint: &Url,
     request: &impl Serialize,
 ) -> anyhow::Result<T> {
     let mut response = http.post(endpoint, serde_json::to_vec(request)?).await?;
     let status = response.status();
-    if endpoint.path().ends_with(SIGN_USER_PATH) {
+    if [SIGN_USER_PATH, SIGN_DEVICE_PATH, REVOKE_DEVICE_PATH]
+        .iter()
+        .any(|path| endpoint.path().ends_with(path))
+    {
         match status {
             StatusCode::FORBIDDEN => return Err(UserRefusal::Scope.into()),
             StatusCode::NOT_FOUND => return Err(UserRefusal::AccountMissing.into()),

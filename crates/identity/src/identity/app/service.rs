@@ -103,6 +103,26 @@ pub async fn write_service(
     }
 }
 
+/// Disable a device by subject, including retries after identity was unavailable.
+pub async fn disable_by_subject(
+    project: &mut sqlx::PgConnection,
+    subject: &str,
+) -> Result<(), ServiceError> {
+    let (id, active) = sqlx::query_as::<_, (Uuid, bool)>(
+        r#"SELECT id, active FROM platform."user"
+           WHERE issuer='wamn' AND sub=$1 AND type='service' FOR UPDATE"#,
+    )
+    .bind(subject)
+    .fetch_optional(&mut *project)
+    .await
+    .map_err(|source| ServiceError::database("resolve project service", source))?
+    .ok_or_else(|| ServiceError::refusal(ServiceErrorType::NotFound("name"), "unknown device"))?;
+    if active {
+        disable(project, &id.into()).await?;
+    }
+    Ok(())
+}
+
 /// Disable a project service, retaining its PAT metadata.
 pub async fn disable(
     project: &mut sqlx::PgConnection,
@@ -156,7 +176,11 @@ pub async fn issue(
         ));
     }
     let token = PatToken::generate().map_err(|source| {
-        ServiceError::with_source(ServiceErrorType::Entropy, "mint the project PAT", source)
+        ServiceError::with_source(
+            ServiceErrorType::Entropy,
+            "generate the project PAT",
+            source,
+        )
     })?;
     let (created_at, expires_at) = sqlx::query_as(
         r#"INSERT INTO platform.pat (user_id, prefix, hash, label, expires_at)
@@ -247,6 +271,19 @@ pub async fn list(
     .fetch_all(project)
     .await
     .map_err(|source| ServiceError::database("list the project's service PATs", source))
+}
+
+/// Retire earlier tokens before issuing the replacement in the same transaction.
+pub(crate) async fn revoke_all(
+    project: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    principal: &PrincipalId,
+) -> Result<(), ServiceError> {
+    sqlx::query("UPDATE platform.pat SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL")
+        .bind(Uuid::from(*principal))
+        .execute(&mut **project)
+        .await
+        .map_err(|source| ServiceError::database("revoke earlier project PATs", source))?;
+    Ok(())
 }
 
 /// Revoke a token in this project database, retaining the first revocation stamp.

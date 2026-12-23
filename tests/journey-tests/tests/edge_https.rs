@@ -4,6 +4,7 @@ mod common;
 use anyhow::{Context as _, Result, ensure};
 use common::{
     Org,
+    cluster_support::NATS,
     host::{self, FIXTURE},
 };
 use http_body_util::{BodyExt as _, Empty, Full};
@@ -15,16 +16,18 @@ use hyper_util::{
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File, OpenOptions, Permissions},
+    fs::{self, File, Permissions},
     io::{ErrorKind, Write as _},
     net::{SocketAddr, TcpListener},
-    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    os::unix::fs::PermissionsExt as _,
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
-    net::UnixStream,
+    net::{TcpStream, UnixStream},
     process::Command,
+    task::JoinSet,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -39,26 +42,42 @@ const HOST: &str = "edge.localhost";
 common::journey! {
     async fn edge_https() -> anyhow::Result<()> {
         let source = host::fixture();
-        let env = Org::create().await?.apply(FIXTURE).await?;
+        let env = Org::create().await?.apply_without_grant_cache(FIXTURE).await?;
         env.deploy(&source, FIXTURE).await?;
         let org = &env.org;
         let api = env.app_api_url(FIXTURE)?;
-        let (_, token) = common::prepare_caller(org, &env.triple, &env.file, &source, &api).await?;
+        common::prepare_caller_role(org, &source, &api).await?;
         let mut observer = env.observe().await?;
         let db = &mut observer.connection;
         let private = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/tmp")?;
         let dir = private.path();
-        let pat = dir.join("token");
-        OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&pat)?
-            .write_all(token.as_bytes())?;
+        let device_command = |command: &mut std::process::Command, action: &str| {
+            command.args(["edge-device", action, "--project", env.triple.project.as_str()])
+                .arg("--env").arg(&env.file).args(["--name", "scale"]);
+        };
+        let mut create = org.command().await?;
+        device_command(&mut create, "create");
+        create.args(["--display-name", "Scale", "--role", common::CALLER_ROLE])
+            .args(["--lifetime-seconds", "900", "--output-dir"]).arg(dir);
+        common::run(create).await?;
+        let pat = dir.join("scale.pat");
+        let outputs = &org.cluster.outputs;
+        let mut gateway = outputs.web_address;
+        gateway.set_port(443);
+        let nats_host = format!("{NATS}.{}", outputs.base_domain);
+        // The WebSocket client dials only the first address of the name.
+        let mut relay_address = tokio::net::lookup_host((nats_host.as_str(), 0)).await?
+            .next().context("the NATS host name has no address")?;
+        ensure!(relay_address.ip().is_loopback(), "{nats_host} is not a loopback name");
+        relay_address.set_port(0);
+        let listener = Arc::new(tokio::net::TcpListener::bind(relay_address).await?);
+        let nats_url = format!("wss://{nats_host}:{}", listener.local_addr()?.port());
+        let mut relay = JoinSet::new();
+        relay.spawn(forward(Arc::clone(&listener), gateway));
         let ca = common::secret_key(&org.cluster.client, "hosts", "wamn-edge-ca", "tls.crt").await?;
-        fs::write(dir.join("ca.pem"), ca)?;
+        fs::write(dir.join("ca.pem"), &ca)?;
         let digest = copy_bundle(dir)?;
         let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
         grantpt(&controller)?;
@@ -84,6 +103,11 @@ db = "{root}/edge.db"
 [http]
 route_host = "{HOST}"
 listen = "{addr}"
+[platform]
+url = "{nats_url}"
+creds_file = "{root}/scale.creds"
+ca_file = "{root}/ca.pem"
+max_reconnect_wait_seconds = 2
 [device]
 connection = "scale"
 attachment = "reading-send-http"
@@ -105,7 +129,7 @@ max_frame = 256
 [connection.readings]
 type = "http"
 url = "{url}"
-token_file = "{root}/token"
+token_file = "{root}/scale.pat"
 ca_file = "{root}/ca.pem"
 store_and_forward = true
 retry_wait_seconds = 1
@@ -115,7 +139,7 @@ timeout_seconds = 5
 [connection.platform]
 type = "http"
 url = "{url}"
-token_file = "{root}/token"
+token_file = "{root}/scale.pat"
 ca_file = "{root}/ca.pem"
 "#,
                 root = dir.display(),
@@ -123,59 +147,125 @@ ca_file = "{root}/ca.pem"
             ),
         )?;
         let program = org.cluster.outputs.wamn.with_file_name("wamn-edge");
-        let mut edge = Command::new(program)
+        let mut edge = Command::new(&program)
             .kill_on_drop(true)
             .arg("--config")
-            .arg(config)
+            .arg(&config)
             .spawn()?;
         let socket = dir.join("status.sock");
-        let mut wait = async |up: Option<bool>, waiting: usize| -> Result<()> {
-            timeout(Duration::from_secs(45), async {
-                loop {
-                    ensure!(
-                        edge.try_wait()?.is_none(),
-                        "edge exited before reporting status"
-                    );
-                    match UnixStream::connect(&socket).await {
-                        Ok(stream) => {
-                            let status = read_status(stream).await?;
-                            let readings = &status["connections"]["readings"];
-                            if readings["waiting"] == waiting && up.is_none_or(|v| readings["up"] == v) {
-                                return Ok(());
-                            }
-                        }
-                        Err(error) if up.is_none() && matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                    sleep(Duration::from_millis(200)).await;
-                }
-            })
-            .await
-            .context("waiting for readings status")?
-        };
-        wait(None, 0).await?;
+        let initial = wait(&mut edge, &socket, |s| s["platform"]["up"] == true).await?;
+        let connected = initial["platform"]["last_success"].as_str().context("first connection")?;
+        let mut status = std::process::Command::new(&program);
+        status.arg("--config").arg(&config).arg("status");
+        ensure!(common::run(status).await?.lines().any(|line| line == "platform.up\ttrue"),
+            "edge status did not report a platform connection");
+
+        relay.shutdown().await;
+        wait(&mut edge, &socket, |s| s["platform"]["up"] == false).await?;
         let first = Uuid::new_v4().to_string();
         writeln!(serial, "{first}")?;
         let id = delivered(db, &first).await?;
-        wait(Some(true), 0).await?;
+        wait(&mut edge, &socket, |s| readings(s, true, 0)).await?;
         ensure!(question(addr, &id).await? == first, "counter label differs");
+        relay.spawn(forward(listener, gateway));
+        wait(&mut edge, &socket, |s| {
+            let platform = &s["platform"];
+            platform["up"] == true && platform["last_success"].as_str().is_some_and(|t| t > connected)
+        }).await?;
+        let token = fs::read_to_string(&pat)?;
         fs::write(&pat, "bad-token")?;
         let second = Uuid::new_v4().to_string();
         writeln!(serial, "{second}")?;
-        wait(Some(false), 1).await?;
+        wait(&mut edge, &socket, |s| readings(s, false, 1)).await?;
         ensure!(
             rows(db, &second).await?.is_empty(),
             "bad token created a counter"
         );
-        fs::write(pat, token)?;
-        wait(Some(true), 0).await?;
+        fs::write(pat, &token)?;
+        wait(&mut edge, &socket, |s| readings(s, true, 0)).await?;
         delivered(db, &second).await?;
         for label in [&first, &second] {
             ensure!(rows(db, label).await?.len() == 1, "expected one counter for {label}");
         }
+        let mut revoke = org.command().await?;
+        device_command(&mut revoke, "revoke");
+        common::run(revoke).await?;
+        let refused = Uuid::new_v4().to_string();
+        writeln!(serial, "{refused}")?;
+        wait(&mut edge, &socket, |s| {
+            let platform = &s["platform"];
+            readings(s, false, 1) && platform["up"] == false
+                && platform["last_error"].as_str().is_some_and(|e| !e.is_empty())
+        }).await?;
+        let request = Request::get(format!("{url}/widget/list?selector=%7B%7D"))
+            .header("authorization", format!("Bearer {token}")).body(Bytes::new())?;
+        let response = common::https_client(&ca, gateway)?.send(request).await?;
+        ensure!(response.status == hyper::StatusCode::UNAUTHORIZED, "revoked device returned {}", response.status);
+        ensure!(rows(db, &refused).await?.is_empty(), "revoked device created a counter");
+        let refusal = async_nats::ConnectOptions::new()
+            .add_root_certificates(dir.join("ca.pem"))
+            .credentials_file(dir.join("scale.creds")).await?
+            .connect(&nats_url).await
+            .err().context("NATS accepted the login of a revoked device")?;
+        ensure!(refusal.kind() == async_nats::ConnectErrorKind::AuthorizationViolation,
+            "NATS did not refuse the login: {}", refusal.kind());
+        if let Some(result) = relay.try_join_next() {
+            result??;
+        }
         edge.kill().await?;
         Ok(())
     }
+}
+
+// Forward opaque TLS bytes so only this device loses its WebSocket.
+async fn forward(listener: Arc<tokio::net::TcpListener>, gateway: SocketAddr) -> Result<()> {
+    let mut copies = JoinSet::new();
+    loop {
+        let (mut edge, _) = listener.accept().await?;
+        let mut server = TcpStream::connect(gateway).await?;
+        while copies.try_join_next().is_some() {}
+        copies.spawn(async move {
+            // Either endpoint can reset the stream during reconnect or revocation.
+            let _ = tokio::io::copy_bidirectional(&mut edge, &mut server).await;
+        });
+    }
+}
+
+fn readings(status: &Value, up: bool, waiting: usize) -> bool {
+    let state = &status["connections"]["readings"];
+    state["up"] == up && state["waiting"] == waiting
+}
+
+async fn wait(
+    edge: &mut tokio::process::Child,
+    socket: &Path,
+    ready: impl Fn(&Value) -> bool,
+) -> Result<Value> {
+    timeout(Duration::from_secs(45), async {
+        loop {
+            ensure!(
+                edge.try_wait()?.is_none(),
+                "edge exited before reporting status"
+            );
+            match UnixStream::connect(socket).await {
+                Ok(stream) => {
+                    let status = read_status(stream).await?;
+                    if ready(&status) {
+                        return Ok(status);
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .context("waiting for edge status")?
 }
 
 async fn read_status(stream: UnixStream) -> Result<Value> {

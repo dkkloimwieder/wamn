@@ -301,6 +301,14 @@ impl Org {
         Ok(env)
     }
 
+    /// Apply an environment in which a revoked token or grant stops at the next call.
+    pub async fn apply_without_grant_cache(self, app: &str) -> anyhow::Result<Env> {
+        let env = self.prepare_env(app).await?;
+        env.org.create_env(&env.file).await?;
+        host::reapply(&env, |file| file["revocation_seconds"] = json!(0)).await?;
+        Ok(env)
+    }
+
     /// Create the project and write the production environment file.
     pub async fn prepare_env(self, app: &str) -> anyhow::Result<Env> {
         host::control(&self, "project.create", json!({"project": PROJECT})).await?;
@@ -442,9 +450,7 @@ impl App {
 
     /// Deploy a fixture with fresh grant reads for tests that change grants between calls.
     pub async fn prepare_without_grant_cache(source: &Path, app: &str) -> anyhow::Result<Self> {
-        let env = Org::create().await?.prepare_env(app).await?;
-        env.org.create_env(&env.file).await?;
-        host::reapply(&env, |file| file["revocation_seconds"] = json!(0)).await?;
+        let env = Org::create().await?.apply_without_grant_cache(app).await?;
         Self::deploy(env, source, app).await
     }
 
@@ -499,6 +505,15 @@ pub(super) async fn prepare_caller(
     source: &Path,
     app_url: &str,
 ) -> anyhow::Result<(PrincipalId, String)> {
+    prepare_caller_role(org, source, app_url).await?;
+    request::caller(org, triple, env_file, triple.env.as_str(), "Route fixture").await
+}
+
+pub(super) async fn prepare_caller_role(
+    org: &Org,
+    source: &Path,
+    app_url: &str,
+) -> anyhow::Result<()> {
     let manifest = compiled_manifest(source)?;
     let owners = wamn_package::manifest::OperationOwners::from_slice(&manifest)?;
     let document: Value = serde_json::from_slice(&manifest)?;
@@ -535,7 +550,7 @@ pub(super) async fn prepare_caller(
             .args(["--role", CALLER_ROLE, "--operation", operation]);
         run(command).await?;
     }
-    request::caller(org, triple, env_file, triple.env.as_str(), "Route fixture").await
+    Ok(())
 }
 
 pub(super) fn postgres_clusters(client: &kube::Client, namespace: &str) -> Api<DynamicObject> {

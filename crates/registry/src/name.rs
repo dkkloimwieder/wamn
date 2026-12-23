@@ -331,6 +331,16 @@ pub fn event_subject(
     format!("{}{tail}", event_prefix(org, project, env))
 }
 
+/// The request subject for one edge device in a project deployment.
+pub fn edge_device_subject(
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+    device: &str,
+) -> String {
+    format!("edge.{org}.{env}.{project}.{device}")
+}
+
 /// The ServiceAccount used for environment-wide Jobs.
 pub const ENV_WORKER_ACCOUNT: &str = "wamn-env";
 

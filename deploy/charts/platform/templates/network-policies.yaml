@@ -28,6 +28,15 @@ spec:
           podSelector:
             matchLabels: {app.kubernetes.io/name: wamn-cdc-reader}
       ports: [{port: 4222, protocol: TCP}]
+    - from:
+        {{- if eq .Values.provider "kind" }}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: traefik}
+        {{- else }}
+        - ipBlock: {cidr: 130.211.0.0/22}
+        - ipBlock: {cidr: 35.191.0.0/16}
+        {{- end }}
+      ports: [{port: {{ .Values.nats.config.websocket.port }}, protocol: TCP}]
     {{- if .Values.nats.config.cluster.enabled }}
     - from:
         - podSelector:
