@@ -46,6 +46,7 @@ pub(crate) fn run_state_dir(db: &Path) -> anyhow::Result<PathBuf> {
 /// What the status reads, shared with the device loop and senders.
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
+    pub(crate) platform: Option<watch::Receiver<crate::platform::State>>,
     pub(crate) started_at: String,
     pub(crate) device: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
     pub(crate) pending: Arc<Pending>,
@@ -54,7 +55,9 @@ pub(crate) struct Facts {
 impl Facts {
     /// The status answer.
     async fn read(&self) -> anyhow::Result<Value> {
+        let connections = self.pending.status().await?;
         Ok(json!({
+            "platform": self.platform.as_ref().map(|state| json!(&*state.borrow())),
             "started_at": self.started_at,
             "device": self.device.as_ref().map(|(dropped, failed)| {
                 json!({
@@ -62,7 +65,7 @@ impl Facts {
                     "failed_calls": failed.load(Ordering::Relaxed),
                 })
             }),
-            "connections": self.pending.status().await?,
+            "connections": connections,
         }))
     }
 }
@@ -203,9 +206,11 @@ pub async fn read(db: &Path) -> anyhow::Result<Value> {
 pub fn text_of(status: &Value) -> Result<String, std::fmt::Error> {
     let mut output = String::new();
     writeln!(output, "started_at\t{}", plain(&status["started_at"]))?;
-    if let Some(device) = status["device"].as_object() {
-        for (field, value) in device {
-            writeln!(output, "device.{field}\t{}", plain(value))?;
+    for name in ["device", "platform"] {
+        if let Some(fields) = status[name].as_object() {
+            for (field, value) in fields {
+                writeln!(output, "{name}.{field}\t{}", plain(value))?;
+            }
         }
     }
     if let Some(connections) = status["connections"].as_object() {

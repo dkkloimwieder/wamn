@@ -74,3 +74,10 @@ type = "serial"
 path = "/dev/ttyUSB1"
 baud = 9600
 max_frame = 256
+
+# Optional outbound connection. Restart the edge after replacing the credentials.
+# [platform]
+# url = "wss://wamn-nats.example.org"
+# creds_file = "/etc/wamn-edge/device.creds" # regular file, mode 0600
+# ca_file = "/etc/wamn-edge/platform-ca.pem" # optional, in addition to system roots
+# max_reconnect_wait_seconds = 60

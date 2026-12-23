@@ -11,6 +11,7 @@ mod grants;
 mod native_operation;
 mod operation;
 mod pending;
+mod platform;
 mod policy;
 mod release;
 mod release_manifest;

@@ -664,9 +664,27 @@ pub(super) fn authorization(path: &Path) -> anyhow::Result<HeaderValue> {
 
 /// Allow plain HTTP only for an HTTP URL. HTTPS requires system roots or `ca_file`.
 fn connector(config: &HttpConnectionConfig) -> anyhow::Result<HttpsConnector<HttpConnector>> {
+    let roots = roots(config.ca_file.as_deref())?;
+    let schemes = match config.url.authority().scheme() {
+        HttpScheme::Http => Schemes::HttpAndHttps,
+        HttpScheme::Https => {
+            anyhow::ensure!(!roots.is_empty(), "the HTTPS client trusts no certificate");
+            Schemes::HttpsOnly
+        }
+    };
+    let tls = client_tls(roots)?;
+    Ok(http_transport::tls_connector(
+        tls,
+        HttpConnector::new(),
+        schemes,
+        Protocols::Http1,
+    ))
+}
+
+pub(crate) fn roots(ca_file: Option<&Path>) -> anyhow::Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    if let Some(ca_file) = &config.ca_file {
+    if let Some(ca_file) = ca_file {
         for certificate in CertificateDer::pem_file_iter(ca_file)
             .with_context(|| format!("read the ca file {}", ca_file.display()))?
         {
@@ -675,13 +693,10 @@ fn connector(config: &HttpConnectionConfig) -> anyhow::Result<HttpsConnector<Htt
                 .context("trust the ca file")?;
         }
     }
-    let schemes = match config.url.authority().scheme() {
-        HttpScheme::Http => Schemes::HttpAndHttps,
-        HttpScheme::Https => {
-            anyhow::ensure!(!roots.is_empty(), "the HTTPS client trusts no certificate");
-            Schemes::HttpsOnly
-        }
-    };
+    Ok(roots)
+}
+
+pub(crate) fn client_tls(roots: rustls::RootCertStore) -> anyhow::Result<rustls::ClientConfig> {
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -689,12 +704,7 @@ fn connector(config: &HttpConnectionConfig) -> anyhow::Result<HttpsConnector<Htt
     .context("select the TLS versions")?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    Ok(http_transport::tls_connector(
-        tls,
-        HttpConnector::new(),
-        schemes,
-        Protocols::Http1,
-    ))
+    Ok(tls)
 }
 
 #[cfg(test)]

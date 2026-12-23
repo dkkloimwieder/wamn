@@ -129,6 +129,11 @@ fn edge_engine(release: &EdgeRelease, db: &Path) -> anyhow::Result<wash_runtime:
 /// Load the pinned release, serve its routes, and run the device loop when
 /// the configuration names a device.
 pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
+    let platform = config
+        .platform
+        .take()
+        .map(crate::platform::Settings::prepare)
+        .transpose()?;
     let mut release = EdgeRelease::load(
         &config.release.dir,
         &config.release.digest,
@@ -239,10 +244,16 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         }
         None => None,
     };
-    let senders = connections.start(&stopped);
+    let mut senders = connections.start(&stopped);
+    let platform = platform.map(|connection| {
+        let (state, task) = connection.start(stopped);
+        senders.push(task);
+        state
+    });
     let status = status::start(
         status_listener,
         Facts {
+            platform,
             started_at,
             device: device.as_ref().map(DeviceLoop::status_counters),
             pending,
