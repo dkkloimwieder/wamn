@@ -1,6 +1,7 @@
 //! Package artifacts contain the published `wamn.json` and a migrations tar.
 //! Publication admits the build's components and pins the stock OCI images.
 
+pub mod edge_bundle;
 pub(super) mod plan;
 use plan::{package_coordinate, tar_layer, validate_append};
 use wamn_package::PackageCoordinate;

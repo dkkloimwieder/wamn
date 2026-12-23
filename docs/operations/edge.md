@@ -2,6 +2,32 @@
 
 Run `wamn-edge` on the device. See [building the binary](building.md#the-edge-device-binary) and [edge architecture](../architecture/edge.md).
 
+## Build and install a bundle
+
+Run this command from the repository root with the [package build tools](building.md#wamn-build).
+
+```bash
+wamn edge-bundle packages/fixtures/edge_device \
+  --grants packages/fixtures/edge_device/grants.yaml --output ./edge-device
+```
+
+The [grants file](../../packages/fixtures/edge_device/grants.yaml) maps each device role to public operations in the package.
+For example, to allow a printer operator to print labels, use this YAML.
+
+```yaml
+operator:
+  - label.print
+```
+
+A package declares no roles, so the command accepts every canonical role name. It cannot know which role the device configuration uses.
+If the bundle does not have the role of `platform.role`, the edge logs one error at start. If it does not have the role of `device.role`, the edge refuses the operation of the serial loop.
+Use canonical role names and local operation names. The command writes the full versioned references to `grants.json`.
+It builds and checks the package offline without a registry or database. The edge cannot run SQL, base packages or components that import interfaces it does not provide.
+Choose a new directory under an existing parent. The command prints the directory on the first line and the SHA-256 digest of `edge-release.json` on the second.
+
+Copy the whole directory to the device, including `manifest.json`, `grants.json`, `edge-release.json` and every `.wasm` file.
+Set `release.dir` to the installed directory and `release.digest` to the second line, including `sha256:`. Restart the edge to load the bundle.
+
 ## Serve
 
 The edge accepts [bundle format 4](../architecture/components.md#edge-bundle) and SQLite schema 4. Neither has an in-place upgrade.

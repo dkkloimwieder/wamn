@@ -263,6 +263,9 @@ Each deployed component has one choice for all its code.
 
 ## wamn build
 
+For an edge device, [build and install a bundle](edge.md#build-and-install-a-bundle) with `wamn edge-bundle <package> --grants <file> --output <dir>`.
+It runs the package build and packages the admitted components, routes and local permissions together.
+
 `wamn build` compiles each authored `wamn.k` once and uses committed evidence in `.wamn/describe/`.
 The evidence contains SQLx statement descriptions and catalog facts.
 An ordinary build needs no database. It refuses missing or stale evidence.

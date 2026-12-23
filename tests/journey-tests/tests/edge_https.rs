@@ -80,8 +80,8 @@ common::journey! {
         let ca = common::secret_key(&org.cluster.client, "hosts", "wamn-edge-ca", "tls.crt").await?;
         fs::write(dir.join("ca.pem"), &ca)?;
         let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../services/edge/tests/fixtures/edge-device");
-        let digest = bytes_sha256(&fs::read(bundle.join(BUNDLE_FILE_NAME))?);
+            .join("../../packages/target/wamn/edge-device");
+        let digest = bytes_sha256(&fs::read(bundle.join(BUNDLE_FILE_NAME)).context("Run `cargo xtask prepare-tests` first.")?);
         let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
         grantpt(&controller)?;
         unlockpt(&controller)?;

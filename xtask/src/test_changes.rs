@@ -89,9 +89,13 @@ fn select_rows(root: &Path, mut paths: BTreeSet<PathBuf>) -> Result<Vec<String>>
         }
     }
     add_dependents(root, &workspaces, &mut selected)?;
-    // The edge digest test reads the prepared guest outside Cargo's dependency graph.
+    // Edge tests load a bundle prepared outside Cargo's dependency graph.
     let device = root.join("packages/fixtures/edge_device/component/Cargo.toml");
-    if selected.contains_key(device.as_path()) {
+    let xtask = root.join("xtask/Cargo.toml");
+    if let Some(input) = [device, xtask]
+        .iter()
+        .find(|path| selected.contains_key(path.as_path()))
+    {
         let edge = members
             .iter()
             .flatten()
@@ -99,7 +103,7 @@ fn select_rows(root: &Path, mut paths: BTreeSet<PathBuf>) -> Result<Vec<String>>
             .context("missing wamn-edge package")?;
         selected
             .entry(edge.manifest_path.as_std_path())
-            .or_insert_with(|| reason("test input", root, &device));
+            .or_insert_with(|| reason("test input", root, input));
     }
     let mut rows = Vec::new();
     for (manifest, mut packages) in MANIFESTS.into_iter().zip(members) {

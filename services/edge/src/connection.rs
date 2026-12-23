@@ -22,7 +22,7 @@ use wamn_authority::normalize_portable_http_target;
 use wamn_connection_type::http_auth::reserved_header;
 use wamn_engine::invocation_scope::{INVOCATION_SCOPES_ID, InvocationExecution, InvocationScopes};
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
-use wamn_package::{ComponentConnectionAlias, ComponentConnectionType};
+use wamn_package::ComponentConnectionType;
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
 use wash_runtime::engine::workload::WorkloadItem;
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
@@ -114,23 +114,12 @@ impl Connections {
             let mut bindings = HashMap::new();
             let mut devices = HashMap::new();
             for requirement in &declared.descriptor.connections {
-                let name = match &requirement.store_alias {
-                    ComponentConnectionAlias::Name(name) => name,
-                    ComponentConnectionAlias::Configuration { parameter } => {
-                        anyhow::bail!("configured connection {parameter} is unsupported")
-                    }
-                };
-                anyhow::ensure!(
-                    loop_connection != Some(name.as_str()),
-                    "connection {name} is reserved for the device loop"
-                );
-                let read_only = requirement
-                    .mode
-                    .read_only(&declared.package_id, name)
-                    .with_context(|| format!("invalid mode for connection {name}"))?;
-                if requirement.requirement_type == ComponentConnectionType::Device {
-                    anyhow::ensure!(!read_only, "device connection {name} requires mode write");
-                }
+                let (name, read_only) = wamn_edge_document::edge_bundle::connection_binding(
+                    &declared.package_id,
+                    requirement,
+                    loop_connection,
+                )
+                .map_err(anyhow::Error::msg)?;
                 let connection = connections
                     .get(name.as_str())
                     .with_context(|| format!("missing settings for connection {name}"))?;
