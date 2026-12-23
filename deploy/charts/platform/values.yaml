@@ -79,8 +79,6 @@ nats:
       port: 8080
       tls:
         enabled: false
-      merge:
-        advertise: << $WEBSOCKET_ADVERTISE >>
     jetstream:
       enabled: true
       fileStore:
@@ -156,12 +154,6 @@ nats:
             volumeMounts:
               - {name: operator-claims, mountPath: /etc/wamn-nats-operator, readOnly: true}
   container:
-    env:
-      WEBSOCKET_ADVERTISE:
-        valueFrom:
-          configMapKeyRef:
-            name: wamn-nats-websocket
-            key: advertise
     merge:
       securityContext:
         allowPrivilegeEscalation: false

@@ -1,15 +1,6 @@
 {{- $name := .Values.nats.fullnameOverride -}}
 {{- $host := printf "%s.%s" $name .Values.platformDomain -}}
 {{- $port := .Values.nats.config.websocket.port -}}
-{{- $ref := .Values.nats.container.env.WEBSOCKET_ADVERTISE.valueFrom.configMapKeyRef -}}
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ $ref.name }}
-  namespace: platform
-data:
-  {{ $ref.key }}: {{ printf "%s:443" $host | quote }}
----
 {{- if eq .Values.provider "kind" }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
