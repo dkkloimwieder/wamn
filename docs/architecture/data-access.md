@@ -432,9 +432,14 @@ Generated application exports contain no claim implementation.
 The operation boundary invokes each new item alone and returns stored results for completed keys.
 For an operation with SQL, the host opens one transaction per item.
 
-1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert through `platform.claim_write_log` in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
+1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, the `wamn.transaction` message, and the claim insert through `platform.claim_write_log` in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
 2. If the insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
 3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim through `platform.finish_write_log`, and it commits with the work. A refusal rolls back, and the claim goes with it.
+
+Before guest SQL, the host emits one transactional `wamn.transaction` message in each host-managed write transaction.
+It carries `depth` and, when available, `user`, `traceparent` and `tracestate`.
+The reader uses the first such message before the rows. Without valid metadata it omits `actor` and sets `depth` to zero.
+Any database role can emit this record. Never use it to authorize a call.
 
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
 The host runs both batches and the work on the same connection.
@@ -500,7 +505,7 @@ It captures `pg_current_wal_lsn()::text` before the operation snapshot in the sa
 It opens the read transaction and claims no write-log key.
 `wal-position` returns the saved value without a database call.
 `finish-read` commits the transaction and records its delivery outcome.
-A read writes no causation message.
+A read emits no transaction message.
 `invoke-write` on a read operation returns `reads-claim-nothing`.
 
 PostgreSQL failures carry `postgres(pg-error)`.
@@ -910,7 +915,6 @@ Entry contents:
 
 The event envelope `txid` holds the low 32 bits of the entry transaction id.
 The join from an event to its entries is therefore exact within one transaction id epoch.
-Causation stays on the event, and the entry does not record it.
 
 `wamn_history.row_image(record)` renders full rows for entries and [history reads](#history-read).
 The first argument of the shared log trigger sets retention. Each later argument names a column to omit from stored images.
@@ -1417,7 +1421,7 @@ A Data change workflow cannot use a model that its source package excludes.
 
 Each package commits its relation maps and reader grants with its installed digest.
 WAMN updates the publication once for all committed packages, even if a later package fails.
-Each published table needs a replica identity for UPDATE and DELETE.
+Each published table must be permanent and have a primary key and [DEFAULT or FULL replica identity](../application-schema-changes.md#capture-previous-values).
 Removing a model or package leaves its published table in capture until a migration drops the table.
 Project apply and refresh rebuild the table list from installed package manifests. An empty list keeps the publication, position and reader.
 

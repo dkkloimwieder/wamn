@@ -10,6 +10,14 @@ If earlier code must keep serving, make the first migration compatible with both
 
 Rows that a migration writes into a table it creates in the same deploy are not Data change events. To get events for seed rows, seed the table after the deploy, through the application's routes or in a later deploy.
 
+## Capture previous values
+
+To include `old` in update and delete [events](architecture/platform-services.md#events), add a numbered SQL migration to the package and deploy it.
+For example, use `ALTER TABLE shop.orders REPLICA IDENTITY FULL;`.
+PostgreSQL writes the previous row to its write-ahead log, increasing log volume and event size.
+Use `REPLICA IDENTITY DEFAULT` to return to key-only identification.
+Both settings require a primary key for capture. Deployment refuses `USING INDEX` and `NOTHING`.
+
 ## Mark the package version
 
 Use a new `package.version` to mark a breaking schema change. If you use semantic versions, increase the major version, for example from `1.4.2` to `2.0.0`. WAMN treats the version as tag text. The package digest identifies the exact published content.

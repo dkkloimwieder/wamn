@@ -1528,11 +1528,9 @@ wamn deploy --env env.yaml --app platform-fixture --release "$RELEASE_DIGEST"
 The operation worker holds the environment lock through SQL and the application rollout.
 A CI completion order does not set deployment precedence.
 
-The deployment worker rejects a package if a published table lacks a usable replica identity.
-After a failure, the worker keeps all published tables and skips invalid additions.
-The deployment error names each published table that lacks a usable replica identity.
-A table can use its primary key, a replica identity index or REPLICA IDENTITY FULL.
-Only FULL includes the entire old row.
+Published tables must be permanent and have a primary key, even with [REPLICA IDENTITY FULL](../application-schema-changes.md#capture-previous-values).
+The deployment worker accepts only DEFAULT and FULL. It names invalid tables, keeps published tables and skips invalid additions after a failure.
+When upgrading, [recreate existing Data change consumers](queued-automation.md#upgrade-data-change-workflows).
 
 The configure Job sets the stream replica count to the number of NATS members (three by default in the platform chart).
 It uses a 120-second duplicate detection window.

@@ -324,24 +324,41 @@ The [components page](components.md#shared-label-renderer) describes its composi
 
 PostgreSQL change capture publishes the [event contract](../../crates/event/src/lib.rs).
 `wamn-event` decodes records and verifies the source identity of CDC records.
-CDC records carry `"type": "cdc"` and use underscore field names.
-The `old` and `new` objects hold the row values before and after the change. The record omits any absent image.
-The `unavailable` list names each omitted value by `image` (`old` or `new`) and `column`. The record omits an empty list.
-PostgreSQL can omit unchanged TOAST values, which are large values stored outside the row. SQL NULL appears as `null`.
+An update on a table with `REPLICA IDENTITY FULL` looks like this.
 
-When an event exceeds the NATS limit of 1 MiB, the reader removes the largest encoded values from `old`, then from `new`.
-It keeps primary keys, replica identity columns, generated identity columns, and `project_id`.
-The reader logs the event subject, message ID, table, removed columns, and original body size.
-If the remaining event still exceeds the limit, the reader reports it and stops without advancing the slot.
-If a handler needs an unavailable value, it reads the current row.
+```json
+{
+  "type": "cdc", "op": "update", "package_id": "shop", "entity": "order", "table": "orders",
+  "key": {"id": "7"},
+  "old": {"id": "7", "status": "open"},
+  "new": {"id": "7", "status": "paid"},
+  "identity": {"system_id": 42, "timeline": 1, "commit_lsn": 8192, "row_ordinal": 0},
+  "txid": 17, "commit_ts": "2026-07-18T12:00:00Z",
+  "actor": "00000000-0000-4000-8000-000000000001", "depth": 0
+}
+```
+
+`key` contains only the primary key columns. Inserts use the new key. Updates and deletes use the previous key, even when the update changes it.
+The reader stops and names the table if it cannot obtain the key.
+Inserts and updates include `new`. Only updates and deletes on [FULL tables](../application-schema-changes.md#capture-previous-values) include `old`.
+`actor` identifies the transaction user when known. Writes outside an event chain have [depth](execution.md#workflows) zero.
+
+`"__wamn_nope"` means the reader did not send the value. PostgreSQL may omit an unchanged large value, or the reader may trim the event to fit the broker limit.
+The marker says nothing about whether the value changed. SQL NULL appears as `null`. Real text equal to the marker looks identical.
+A handler that needs the value reads the current row by its primary key.
+
+The reader protects only primary key columns. It considers values from both images together, largest encoded value first.
+It replaces a value only if the marker saves space. It logs the subject, message ID, table, replaced columns and original size.
+If the event still exceeds the limit, the reader stops the session without confirming the commit and retries from the last confirmed position.
 
 The stream provides at-least-once delivery within its retention limits. It does not guarantee order.
 Handlers must tolerate duplicates of any age. Use the full event position to identify a repeated change.
-The position contains the PostgreSQL system ID, timeline, commit position and zero-based row number.
+The `identity` object contains the PostgreSQL system ID, timeline, commit position and zero-based row number.
+`txid` identifies the transaction and `commit_ts` gives its commit time.
 If a handler needs order, use the position. A later event can arrive before an earlier one.
 
 Workflow admission rejects invalid envelopes.
-Subjects use `evt.<org>.<env>.<project>.<entity>.<op>`.
+Subjects use `evt.<org>.<env>.<project>.<package>.<model>.<op>`.
 Each project has its own source stream. Length-prefixed stream names distinguish the full org, environment, and project coordinates.
 The stream keeps messages for up to seven days and holds up to 256 MiB. It discards the oldest messages first.
 
@@ -409,7 +426,7 @@ The worker writes each project's credential to `<project>.creds` before it start
 During environment apply, the worker stores the latest signed CDC JWT with the existing key before it applies the project chart.
 ### Change capture permissions
 
-The reader can publish to `evt.<org>.<env>.<project>.*.*` and receive replies under its own `_INBOX_<key>.>` prefix.
+The reader can publish to `evt.<org>.<env>.<project>.*.*.*` and receive replies under its own `_INBOX_<key>.>` prefix.
 It cannot read stream information or stored events. It has no Kubernetes API permissions.
 Recovery users cannot publish or subscribe to any NATS subject.
 

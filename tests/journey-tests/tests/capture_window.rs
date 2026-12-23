@@ -229,13 +229,10 @@ async fn read_event(
         .stream_sequence;
     let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)
         .map_err(|_| anyhow::anyhow!("invalid capture event"))?;
-    if event.op == Op::Insert
-        && let Some(id) = event
-            .new
-            .as_ref()
-            .and_then(|row| row.get("id"))
-            .and_then(Value::as_str)
-    {
+    if event.op == Op::Insert && matches!(event.entity.as_str(), "widget" | "digest_entry") {
+        let id = event.key["id"].as_str().context("insert key")?;
+        let image = event.new.context("insert image")?;
+        ensure!(image["id"] == id, "insert key mismatch");
         if event.entity == "widget" && id == marker {
             return Ok((sequence, Some(event.identity.commit_lsn)));
         }

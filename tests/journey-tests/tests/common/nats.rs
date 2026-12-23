@@ -85,8 +85,8 @@ pub async fn capture_stream(
 
 pub async fn capture_messages(env: &Env) -> anyhow::Result<(Forward, pull::Stream)> {
     let triple = &env.triple;
-    // CDC subjects have an entity and operation after the project prefix.
-    let filter = name::event_subject(&triple.org, &triple.project, &triple.env, "*.*");
+    // CDC subjects have a package, model and operation after the project prefix.
+    let filter = name::event_subject(&triple.org, &triple.project, &triple.env, "*.*.*");
     let (forward, _, messages) = Box::pin(capture_stream(env, filter)).await?;
     Ok((forward, messages))
 }
