@@ -126,7 +126,17 @@ pub(super) fn identity_refusal(error: IdentityError) -> Refusal {
 
 pub(crate) fn operation_refusal(error: anyhow::Error) -> Refusal {
     use wamn_identity::service::{ServiceError, ServiceErrorType};
+    use wamn_identity_protocol::nats::UserRefusal;
 
+    if let Some(refusal) = error.downcast_ref::<UserRefusal>() {
+        return match refusal {
+            UserRefusal::Scope => invalid_input("name"),
+            UserRefusal::AccountMissing => DeclaredRefusal::NotFound {
+                field: json!("env"),
+            }
+            .into(),
+        };
+    }
     if let Some(service) = error.downcast_ref::<ServiceError>() {
         return match service.type_ {
             ServiceErrorType::InvalidInput(field) => Refusal::from(DeclaredRefusal::InvalidInput {
@@ -258,6 +268,8 @@ impl ControlRoutes<'_> {
                 | HostOperation::PatList
                 | HostOperation::PatRevoke
                 | HostOperation::ApiServiceCreate
+                | HostOperation::EdgeDeviceCreate
+                | HostOperation::EdgeDeviceRevoke
         ) {
             self.execution
                 .execute(

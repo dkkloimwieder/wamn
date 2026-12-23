@@ -378,7 +378,7 @@ pub struct ApiServiceCreateRequest {
     pub lifetime_seconds: u64,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApiServiceCreateResult {
     pub principal_id: String,
@@ -386,6 +386,51 @@ pub struct ApiServiceCreateResult {
     pub token_prefix: String,
     pub created_at: String,
     pub expires_at: String,
+}
+
+impl std::fmt::Debug for ApiServiceCreateResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiServiceCreateResult")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeDeviceCreateRequest {
+    #[serde(flatten)]
+    pub service: ApiServiceCreateRequest,
+    pub public_key: String,
+}
+
+impl std::fmt::Debug for EdgeDeviceCreateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeDeviceCreateRequest")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeDeviceCreateResult {
+    #[serde(flatten)]
+    pub service: ApiServiceCreateResult,
+    pub jwt: String,
+}
+
+impl std::fmt::Debug for EdgeDeviceCreateResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeDeviceCreateResult")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeDeviceRevokeRequest {
+    pub project: String,
+    pub env: String,
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

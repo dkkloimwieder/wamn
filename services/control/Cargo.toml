@@ -55,6 +55,7 @@ wamn-http = { workspace = true }
 wamn-authentication = { workspace = true }
 
 [dev-dependencies]
+nkeys.workspace = true
 testcontainers.workspace = true
 object_store.workspace = true
 hyper = { workspace = true, features = ["client"] }

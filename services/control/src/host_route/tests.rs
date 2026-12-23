@@ -231,6 +231,35 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
     let (address, mut server) =
         serve_control_http(database, org.clone(), identity_issuer, authenticator).await?;
 
+    let invalid_key = json!([{"request_id":"invalid-key","value":{
+        "project":"alpha","env":"dev","name":"printer","display_name":"Printer",
+        "roles":["reader"],"lifetime_seconds":3600,"public_key":""
+    }}]);
+    let (_, body) = request(
+        address,
+        &tokens[2],
+        "POST /wamn_control/edge_device/create",
+        &invalid_key.to_string(),
+    )
+    .await?;
+    assert_eq!(body[0]["error"]["code"], "invalid_input");
+    assert_eq!(body[0]["error"]["detail"]["field"], "public_key");
+
+    // Only alpha grants this caller project administration.
+    for action in ["create", "revoke"] {
+        let mut value = json!({"project":"beta","env":"dev","name":"printer"});
+        if action == "create" {
+            value["display_name"] = json!("Printer");
+            value["roles"] = json!(["reader"]);
+            value["lifetime_seconds"] = json!(3600);
+            value["public_key"] = nkeys::KeyPair::new_user().public_key().into();
+        }
+        let line = format!("POST /wamn_control/edge_device/{action}");
+        let body = json!([{"request_id":"device","value":value}]);
+        let (status, _) = request(address, &tokens[2], &line, &body.to_string()).await?;
+        assert_eq!(status, 403);
+    }
+
     let cases = [
         (
             0,

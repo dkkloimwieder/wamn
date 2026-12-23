@@ -30,6 +30,9 @@ enum Command {
     Role(wamn_cli::role_verbs::RoleCommand),
     /// Create an API service and save its private PAT.
     CreateApiService(wamn_cli::identity_verbs::ApiServiceArgs),
+    /// Create or revoke an edge device.
+    #[command(subcommand)]
+    EdgeDevice(wamn_cli::identity_verbs::edge_device::Command),
     /// Read archived application logs.
     #[command(subcommand)]
     Logs(wamn_cli::component_verbs::LogsCommand),
@@ -127,6 +130,7 @@ async fn main() -> anyhow::Result<()> {
         Command::RevokeProjectEnvMembership(args) => wamn_cli::identity_verbs::revoke(args).await,
         Command::Role(command) => wamn_cli::role_verbs::run(command).await,
 
+        Command::EdgeDevice(command) => command.run().await,
         Command::CreateApiService(args) => wamn_cli::identity_verbs::create_api_service(args).await,
         Command::Logs(args) => wamn_cli::component_verbs::logs(args).await,
         Command::Connection(args) => wamn_cli::component_verbs::connection(args).await,

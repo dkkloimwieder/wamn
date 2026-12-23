@@ -119,7 +119,20 @@ impl Execution<'_> {
                 parse_route(&routes::ENV_OPERATION_STATUS, payload).map(Request::EnvStatus)
             }
             HostOperation::ApiServiceCreate => parse_route(&routes::API_SERVICE_CREATE, payload)
-                .map(Service::CreateApiService)
+                .map(|request| Service::CreateApiService(request, None))
+                .map(Request::Service),
+            HostOperation::EdgeDeviceCreate => parse_route(&routes::EDGE_DEVICE_CREATE, payload)
+                .and_then(|request| {
+                    if !wamn_identity::nats::is_user_public_key(&request.public_key) {
+                        return Err(invalid_input("public_key"));
+                    }
+                    Ok(Request::Service(Service::CreateApiService(
+                        request.service,
+                        Some(request.public_key),
+                    )))
+                }),
+            HostOperation::EdgeDeviceRevoke => parse_route(&routes::EDGE_DEVICE_REVOKE, payload)
+                .map(Service::RevokeDevice)
                 .map(Request::Service),
             HostOperation::ServicePrincipalCreate => {
                 parse_route(&routes::SERVICE_PRINCIPAL_CREATE, payload)

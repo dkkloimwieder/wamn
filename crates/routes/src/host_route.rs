@@ -16,25 +16,25 @@ use crate::host_wire::{
     ConnectionCopyRequest, ConnectionGetResult, ConnectionListResult,
     ConnectionSetCredentialRequest, ConnectionStatusResult, ConnectionSummary, ConnectionTest,
     ConnectionTestRequest, ConnectionWriteRequest, ControlMineRequest, ControlMineResult,
-    DeclaredRefusal, Empty, EnvConfigureRequest, EnvDocumentRequest, EnvDocumentResult,
-    EnvListRequest, EnvListResult,
-    EnvOperationStatusRequest, EnvOperationStatusResult, EnvRequest, EnvStatus, EnvStatusResult,
-    ExternalSystemDeleteResult, ExternalSystemListResult, FileDeleteRequest, FileDeleteResult,
-    FileExposeRequest, FileExposeResult, FileGetRequest, FilePutRequest, FilePutResult,
-    IntegrationTypeListRequest, IntegrationTypeListResult, MemberGrantRequest, MemberGrantResult,
-    MemberListRequest, MemberListResult, NumberCounterSetRequest, NumberCounterSetResult,
-    NumberSequenceSetRequest, NumberSequenceSetResult, OrgAdminGrantRequest, OrgAdminGrantResult,
-    PatIssueRequest, PatListRequest, PatListResult, PatRevokeRequest, PermissionGrantRequest,
-    PermissionGrantResult, PermissionListRequest, PermissionListResult, PermissionMineResult,
-    PermissionRevokeResult, ProjectAdminGrantRequest, ProjectAdminGrantResult,
-    ProjectCreateRequest, ProjectCreated, ProjectEnvDeactivateRequest, ProjectListResult,
-    ProjectRequest, ProjectStatus, RoleActivateResult, RoleCreateResult, RoleDeactivateResult,
-    RoleListResult, SchemaDiffRequest, ServicePrincipalCreateRequest, ServicePrincipalCreateResult,
-    ServicePrincipalDisableResult, UserAccessRequest, UserAccessResult, UserActivateResult,
-    UserCreateRequest, UserCreateResult, UserInviteRequest, UserInviteResult, UserListResult,
-    UserRoleGrantRequest, UserRoleGrantResult, UserRoleRevokeResult, WorkflowAuthorRequest,
-    WorkflowAuthorResult, WorkflowDisableRequest, WorkflowRunRequest, WorkflowRunResult,
-    env_file_components, schema, schemas,
+    DeclaredRefusal, EdgeDeviceCreateRequest, EdgeDeviceCreateResult, EdgeDeviceRevokeRequest,
+    Empty, EnvConfigureRequest, EnvDocumentRequest, EnvDocumentResult, EnvListRequest,
+    EnvListResult, EnvOperationStatusRequest, EnvOperationStatusResult, EnvRequest, EnvStatus,
+    EnvStatusResult, ExternalSystemDeleteResult, ExternalSystemListResult, FileDeleteRequest,
+    FileDeleteResult, FileExposeRequest, FileExposeResult, FileGetRequest, FilePutRequest,
+    FilePutResult, IntegrationTypeListRequest, IntegrationTypeListResult, MemberGrantRequest,
+    MemberGrantResult, MemberListRequest, MemberListResult, NumberCounterSetRequest,
+    NumberCounterSetResult, NumberSequenceSetRequest, NumberSequenceSetResult,
+    OrgAdminGrantRequest, OrgAdminGrantResult, PatIssueRequest, PatListRequest, PatListResult,
+    PatRevokeRequest, PermissionGrantRequest, PermissionGrantResult, PermissionListRequest,
+    PermissionListResult, PermissionMineResult, PermissionRevokeResult, ProjectAdminGrantRequest,
+    ProjectAdminGrantResult, ProjectCreateRequest, ProjectCreated, ProjectEnvDeactivateRequest,
+    ProjectListResult, ProjectRequest, ProjectStatus, RoleActivateResult, RoleCreateResult,
+    RoleDeactivateResult, RoleListResult, SchemaDiffRequest, ServicePrincipalCreateRequest,
+    ServicePrincipalCreateResult, ServicePrincipalDisableResult, UserAccessRequest,
+    UserAccessResult, UserActivateResult, UserCreateRequest, UserCreateResult, UserInviteRequest,
+    UserInviteResult, UserListResult, UserRoleGrantRequest, UserRoleGrantResult,
+    UserRoleRevokeResult, WorkflowAuthorRequest, WorkflowAuthorResult, WorkflowDisableRequest,
+    WorkflowRunRequest, WorkflowRunResult, env_file_components, schema, schemas,
 };
 use crate::host_wire::{
     AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, FileLookupRequest,
@@ -392,6 +392,12 @@ host_routes! {
         JOB_REFUSALS;
     ApiServiceCreate(API_SERVICE_CREATE, ApiServiceCreateRequest, ApiServiceCreateResult):
         Control, "api_service.create", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    EdgeDeviceCreate(EDGE_DEVICE_CREATE, EdgeDeviceCreateRequest, EdgeDeviceCreateResult):
+        Control, "edge_device.create", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    EdgeDeviceRevoke(EDGE_DEVICE_REVOKE, EdgeDeviceRevokeRequest, UserRoleRevokeResult):
+        Control, "edge_device.revoke", Command, "POST", ProjectAdmin,
         JOB_REFUSALS;
     AppStop(APP_STOP, AppStopRequest, AppDeployResult):
         Control, "app.stop", Command, "POST", ProjectAdmin,

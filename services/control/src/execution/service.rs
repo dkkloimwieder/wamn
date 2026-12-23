@@ -6,20 +6,25 @@ use sqlx::Connection as _;
 use std::time::Duration;
 use wamn_identity::api_service;
 use wamn_identity::identity::app::service;
+use wamn_identity::service::{ServiceError, ServiceErrorType};
+use wamn_identity_protocol::nats::{RevokeDevice, SignDevice, SignedDevice};
 use wamn_identity_protocol::wire::PatResponse;
 use wamn_identity_protocol::{PrincipalId, pat_prefix::PatPrefix};
+use wamn_registry::platform_domain::PlatformDomain;
 use wamn_registry::{EnvName, ProjectId, Triple};
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    ApiServiceCreateRequest, ApiServiceCreateResult, PatIssueRequest, PatListRequest,
-    PatListResult, ServicePrincipalCreateRequest, ServicePrincipalCreateResult,
-    ServicePrincipalDisableResult, UserRoleRevokeResult,
+    ApiServiceCreateRequest, ApiServiceCreateResult, EdgeDeviceCreateResult,
+    EdgeDeviceRevokeRequest, PatIssueRequest, PatListRequest, PatListResult,
+    ServicePrincipalCreateRequest, ServicePrincipalCreateResult, ServicePrincipalDisableResult,
+    UserRoleRevokeResult,
 };
 
 use super::Execution;
 
 pub(super) enum Request {
-    CreateApiService(ApiServiceCreateRequest),
+    CreateApiService(ApiServiceCreateRequest, Option<String>),
+    RevokeDevice(EdgeDeviceRevokeRequest),
     CreatePrincipal(ServicePrincipalCreateRequest),
     DisablePrincipal(PatListRequest),
     IssuePat(PatIssueRequest),
@@ -34,7 +39,8 @@ pub(super) enum Request {
 impl Request {
     pub(super) fn target(&self) -> (&str, &str) {
         match self {
-            Self::CreateApiService(request) => (&request.project, &request.env),
+            Self::RevokeDevice(request) => (&request.project, &request.env),
+            Self::CreateApiService(request, _) => (&request.project, &request.env),
             Self::CreatePrincipal(request) => (&request.project, &request.env),
             Self::DisablePrincipal(request) | Self::ListPats(request) => {
                 (&request.project, &request.env)
@@ -64,22 +70,129 @@ impl Execution<'_> {
             .context("the project deployment does not exist")?;
         let domain = if matches!(
             request,
-            Request::CreateApiService(_) | Request::CreatePrincipal(_)
+            Request::CreateApiService(..) | Request::CreatePrincipal(_)
         ) {
             Some(service::platform_domain(&mut system).await?)
         } else {
             None
         };
         system.commit().await?;
-        let login = self
-            .handlers
-            .logins
-            .login(&triple, &instance)
-            .await
-            .context("read the project's administration login")?;
-        let mut project = wamn_postgres::connect(login)
-            .await
-            .context("connect the project's administration login")?;
+        let identity = &self.handlers.identity;
+        ProjectService {
+            triple: &triple,
+            operation,
+            caller,
+            domain: domain.as_ref(),
+        }
+        .run(
+            request,
+            || async {
+                let login = self
+                    .handlers
+                    .logins
+                    .login(&triple, &instance)
+                    .await
+                    .context("read the project's administration login")?;
+                wamn_postgres::connect(login)
+                    .await
+                    .context("connect the project's administration login")
+            },
+            |request| async move { identity.sign_device(&request).await },
+            |request| async move { identity.revoke_device(&request).await },
+        )
+        .await
+    }
+}
+
+struct ProjectService<'a> {
+    triple: &'a Triple,
+    operation: &'a str,
+    caller: &'a PrincipalId,
+    domain: Option<&'a PlatformDomain>,
+}
+
+enum Committed {
+    Answer(Value),
+    Sign(PatResponse, SignDevice),
+    Revoke(RevokeDevice),
+}
+
+impl ProjectService<'_> {
+    async fn run<C, S, R>(
+        &self,
+        request: Request,
+        connect: impl Fn() -> C,
+        sign: impl FnOnce(SignDevice) -> S,
+        revoke: impl FnOnce(RevokeDevice) -> R,
+    ) -> anyhow::Result<Value>
+    where
+        C: Future<Output = anyhow::Result<sqlx::PgConnection>>,
+        S: Future<Output = anyhow::Result<SignedDevice>>,
+        R: Future<Output = anyhow::Result<()>>,
+    {
+        let committed = self.commit(request, connect().await?).await?;
+        self.finish(committed, connect, sign, revoke).await
+    }
+
+    async fn finish<C, S, R>(
+        &self,
+        committed: Committed,
+        connect: impl FnOnce() -> C,
+        sign: impl FnOnce(SignDevice) -> S,
+        revoke: impl FnOnce(RevokeDevice) -> R,
+    ) -> anyhow::Result<Value>
+    where
+        C: Future<Output = anyhow::Result<sqlx::PgConnection>>,
+        S: Future<Output = anyhow::Result<SignedDevice>>,
+        R: Future<Output = anyhow::Result<()>>,
+    {
+        let triple = self.triple;
+        match committed {
+            Committed::Answer(value) => Ok(value),
+            Committed::Revoke(target) => {
+                revoke(target).await?;
+                Ok(routes::EDGE_DEVICE_REVOKE.answer(UserRoleRevokeResult { revoked: true })?)
+            }
+            Committed::Sign(token, request) => {
+                let name = request.device.clone();
+                let signed = sign(request).await?;
+                // A revoke can commit while identity is publishing the account.
+                let subject = api_service::subject(
+                    api_service::Purpose::EdgeDevice,
+                    &triple.org,
+                    &triple.project,
+                    &name,
+                )?;
+                let mut check = connect().await?;
+                let active = service::active_service(&mut check, &subject).await?;
+                check.close().await?;
+                if active != Some(token.principal_id) {
+                    revoke(device_target(triple, name)).await?;
+                    return Err(ServiceError::refusal(
+                        ServiceErrorType::NotFound("name"),
+                        "device was disabled",
+                    )
+                    .into());
+                }
+                Ok(routes::EDGE_DEVICE_CREATE.answer(EdgeDeviceCreateResult {
+                    service: token_result(token),
+                    jwt: signed.jwt,
+                })?)
+            }
+        }
+    }
+
+    async fn commit(
+        &self,
+        request: Request,
+        mut project: sqlx::PgConnection,
+    ) -> anyhow::Result<Committed> {
+        let Self {
+            triple,
+            operation,
+            caller,
+            domain,
+        } = *self;
         let mut transaction = project.begin().await?;
         if !matches!(request, Request::ListPats(_)) {
             wamn_postgres::bind_transaction_identity(
@@ -93,19 +206,20 @@ impl Execution<'_> {
             .await?;
         }
         let result = match request {
-            Request::CreateApiService(request) => {
-                let domain = domain.as_ref().expect("service creation read the domain");
-                let key = wamn_registry::project_env_key(
-                    &self.handlers.org,
-                    &triple.project,
-                    &triple.env,
-                );
+            Request::CreateApiService(request, public_key) => {
+                let domain = domain.expect("service creation read the domain");
+                let key = wamn_registry::project_env_key(&triple.org, &triple.project, &triple.env);
                 let token = api_service::create(
                     &mut transaction,
                     &key,
                     domain,
                     &api_service::Request {
-                        org: &self.handlers.org,
+                        purpose: if public_key.is_some() {
+                            api_service::Purpose::EdgeDevice
+                        } else {
+                            api_service::Purpose::Api
+                        },
+                        org: &triple.org,
                         project: &triple.project,
                         name: &request.name,
                         display_name: &request.display_name,
@@ -114,10 +228,38 @@ impl Execution<'_> {
                     },
                 )
                 .await?;
+                if let Some(public_key) = public_key {
+                    transaction.commit().await?;
+                    project.close().await?;
+                    let expires_at =
+                        chrono::DateTime::parse_from_rfc3339(&token.expires_at)?.timestamp();
+                    return Ok(Committed::Sign(
+                        token,
+                        SignDevice {
+                            env: triple.env.clone(),
+                            project: triple.project.clone(),
+                            device: request.name,
+                            public_key,
+                            expires_at,
+                        },
+                    ));
+                }
                 routes::API_SERVICE_CREATE.answer(token_result(token))?
             }
+            Request::RevokeDevice(request) => {
+                let subject = api_service::subject(
+                    api_service::Purpose::EdgeDevice,
+                    &triple.org,
+                    &triple.project,
+                    &request.name,
+                )?;
+                service::disable_by_subject(&mut transaction, &subject).await?;
+                transaction.commit().await?;
+                project.close().await?;
+                return Ok(Committed::Revoke(device_target(triple, request.name)));
+            }
             Request::CreatePrincipal(request) => {
-                let domain = domain.as_ref().expect("service creation read the domain");
+                let domain = domain.expect("service creation read the domain");
                 let principal = service::write_service(
                     &mut transaction,
                     domain,
@@ -158,7 +300,15 @@ impl Execution<'_> {
             }
         };
         transaction.commit().await?;
-        Ok(result)
+        Ok(Committed::Answer(result))
+    }
+}
+
+fn device_target(triple: &Triple, device: String) -> RevokeDevice {
+    RevokeDevice {
+        project: triple.project.clone(),
+        env: triple.env.clone(),
+        device,
     }
 }
 
@@ -171,3 +321,6 @@ fn token_result(token: PatResponse) -> ApiServiceCreateResult {
         expires_at: token.expires_at,
     }
 }
+
+#[cfg(test)]
+mod tests;
