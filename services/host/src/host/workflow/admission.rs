@@ -687,7 +687,7 @@ mod tests {
     use super::*;
     use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
     use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider};
-    use wamn_test_infrastructure::database;
+    use wamn_test_infrastructure::{database, identity};
 
     fn admission_pool(
         database: &database::Project,
@@ -783,10 +783,10 @@ mod tests {
         let database = database::project().await?;
         let app = event_app()?;
         let pools = admission_pool(&database, &app.project)?;
-        let mut admin = database.admin().await?;
-        let actor =
-            wamn_test_infrastructure::identity::platform_principal_id(&mut admin, "wamn:executor")
-                .await?;
+        let (mut platform, _) = pools.checkout_platform(&app.project).await?;
+        let actor = identity::platform_principal_id(&mut platform, "wamn:executor").await?;
+        let mut transaction =
+            identity::transaction(&mut platform, &actor, "admin:seed-workflow").await?;
         sqlx::query(
             "INSERT INTO catalog.workflow
             (env, app, workflow_id, version, graph_json, graph_hash, trigger, source_package,
@@ -796,8 +796,10 @@ mod tests {
         )
         .bind(wamn_digest::bytes_sha256(b"{}").to_string())
         .bind(uuid::Uuid::from(actor))
-        .execute(&mut admin)
+        .execute(&mut *transaction)
         .await?;
+        transaction.commit().await?;
+        drop(platform);
         let mut event = serde_json::json!({
             "type":"cdc", "op":"insert", "key":{"id":7}, "new":{"id":7},
             "package_id":"shop", "entity":"orders", "table":"orders",
