@@ -60,6 +60,18 @@ Other unsuccessful answers delay only that request. The attempt count and failur
 Stopping the edge interrupts a send. The next start resumes pending work.
 See [device operations](../operations/edge.md) for retry limits and recovery.
 
+## Platform connection
+
+With `[platform]`, the edge opens a secure WebSocket to NATS at startup.
+Startup, HTTPS requests and the device loop do not wait for NATS.
+The edge uses only the configured address and sends a ping every 20 seconds.
+It logs one warning with the cause when the connection goes down.
+It keeps trying to connect and logs each successful connection.
+
+The device login permits a subscription only to `edge.<org>.<env>.<project>.<device>`.
+It permits one reply within 60 seconds of each call and no other publication.
+The edge does not yet listen for calls.
+
 ## Status
 
 The edge serves `GET /status` on `status.sock` beside the database.
@@ -67,7 +79,8 @@ After it takes the process lock, it removes a stale socket and binds a new one.
 It sets mode `0600` before listening. It removes the socket on shutdown.
 The socket uses its own accept loop and has no TCP port.
 
-The JSON answer contains `started_at`, `device` and `connections`.
+The JSON answer contains `started_at`, `device`, `platform` and `connections`.
+Without `[platform]`, `platform` is null. Otherwise it contains `up`, `last_success` and `last_error`.
 Without a device, `device` is null. Otherwise it contains `dropped_frames` and `failed_calls`.
 Each connection entry reports `up`, `waiting`, `oldest`, `failed`, `lost`, `last_success` and `last_error`.
 A full store adds each deletion and refusal to `lost` for the affected connection.

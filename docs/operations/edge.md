@@ -44,6 +44,10 @@ The edge refuses to start if a declaration lacks settings.
 | `device.principal` | Required with device | Local caller ID |
 | `device.role` | Required with device | Role in `grants.json` with permission to call the operation |
 | `device.connection` | Required with device | Name of the serial connection reserved for the loop |
+| `platform.url` | Required with platform | `wss://wamn-nats.<platform domain>:443`. Use only `wss`, a host and an optional port |
+| `platform.creds_file` | Required with platform | Regular NATS credentials file with mode `0600` |
+| `platform.ca_file` | System roots only | Optional PEM file of additional trusted certificates |
+| `platform.max_reconnect_wait_seconds` | `60` | Maximum delay between attempts to connect to NATS. Use a positive number |
 | `connection.<name>.type` | Required | `"http"`, `"tcp"` or `"serial"`. The loop requires `"serial"` |
 | `connection.<name>.address` | Required for TCP | Host name or IP address and nonzero port. Enclose IPv6 addresses in brackets |
 | `connection.<name>.path` | Required for serial | Serial device path |
@@ -69,6 +73,47 @@ Plain HTTP allows only direct calls. Omit `token_file` and leave `store_and_forw
 Without a token file the edge sends no authorization header. The application cannot supply one.
 
 When configured, the edge reads the token before each send. Only the file owner may have access.
+
+## Connect to the platform
+
+As a project admin, select the environment file and an existing private output directory.
+Use the device name from your installation. Repeat `--role` for each application role.
+
+```bash
+wamn edge-device create --project "$PROJECT" --env "$ENV_FILE" --name device \
+  --display-name "Plant scale" --role "$ROLE" --lifetime-seconds 86400 \
+  --output-dir "$OUTPUT_DIR"
+```
+
+The CLI generates the key locally. It prints only the principal ID and the two file paths.
+Neither command replaces a file. If either file exists, `create` stops before it contacts control.
+Install both files on the device with mode `0600`, the mode that the CLI sets.
+
+- Set `token_file` on each HTTPS connection to the path of `<name>.pat`.
+- Set `creds_file` in `[platform]` to the path of `<name>.creds`. This file contains the NATS login and private key.
+
+The NATS login expires with the token. The example gives both a lifetime of one day.
+Before they expire, run `create` again with the same name and a new output directory.
+A second successful `create` invalidates the previous token and key.
+Install both new files and restart the edge. The edge reads the credentials file only at startup.
+
+To disable the device permanently, run this command.
+
+```bash
+wamn edge-device revoke --project "$PROJECT" --env "$ENV_FILE" --name device
+```
+
+You cannot reuse a revoked name in that project and environment.
+If identity fails during either command, run that command again.
+The old token may already be invalid.
+
+### NATS connection
+
+Omit `[platform]` to run without a NATS connection.
+The `[connection.platform]` section in the example configures HTTP separately.
+The edge tries to connect to NATS immediately. After a failure it waits one second.
+The delay doubles up to `platform.max_reconnect_wait_seconds`. The edge keeps trying without a limit.
+The edge does not yet listen for calls from the platform.
 
 ## Print a label, ask a scale and call a local container
 
@@ -121,6 +166,12 @@ curl --unix-socket /var/lib/wamn-edge/status.sock http://localhost/status
 The command prints one tab-separated name and value per line, such as `connection.readings.waiting` and its count.
 The socket beside the database serves JSON with mode `0600`.
 Device counts and `lost` start at zero at `started_at`. Check serial settings for dropped frames and application errors for failed calls.
+
+With `[platform]`, check `platform.up` for the current NATS connection state.
+`platform.last_success` gives the time when the connection last came up.
+`platform.last_error` gives the latest cause of failure. The edge clears it when it connects.
+
+For HTTP connections, check these fields.
 
 - **Down**. The connection down warning and `last_error` include the cause, up to 1 KiB. Check the network, URL, CA and token permissions. Replace an expired token without restarting.
   A new connection shows `up=false` until it receives an answer other than HTTP 401.

@@ -344,7 +344,15 @@ The stream keeps messages for up to seven days and holds up to 256 MiB. It disca
 
 The platform runs three NATS members in operator mode. Each member runs JetStream, and each source stream uses three replicas.
 Consumers inherit the three replicas from their source stream.
-TLS protects client connections and traffic between members. NATS user JWTs authenticate clients.
+TLS protects standard client connections and traffic between members. NATS user JWTs authenticate clients.
+Identity signs internal logins for `STANDARD` connections only.
+At the next environment apply, the worker asks identity to sign the stored keys again.
+The worker saves each new login in its Secret and keeps the key.
+
+Device logins allow only `WEBSOCKET` connections at `wss://wamn-nats.<platform domain>:443`.
+Traefik on kind or the Google load balancer on GCP terminates TLS.
+The network policy allows only that provider's proxy and its health checks to reach the NATS WebSocket listener on port 8080.
+Traffic from the proxy to this listener uses no TLS. Standard clients still use port 4222.
 Ordinary clients reconnect through the NATS Service.
 [NATS cluster timings and known failure](../operations/deployment.md#nats-cluster-timings-and-known-failure)
 
@@ -376,7 +384,8 @@ An absent org or env uses JSON null.
 The `PLATFORM` account contains a user for the runtime operator and a separate scheduler user for each host pod.
 The scheduler user subscribes to `runtime.host.<pod-name>.>` and publishes its ready marker and heartbeat.
 It can publish and subscribe under its own key-based inbox prefix. It publishes operator replies to `_INBOX_wasmcloud-operator.>`.
-Each environment has its own account for project events and for the host group's data user.
+Each environment has one account for project events, the host group's data user and [edge devices](edge.md#platform-connection).
+Devices and internal clients share the environment connection limit.
 The system database stores the environment's limits. The defaults are 64 connections, 2,000 consumers per stream, and 10,000 subscriptions per connection.
 The account and server both default to a 1 MiB message limit. The account allows unlimited total data.
 Each project adds capacity for two streams and 512 MiB of file storage per member. Identity multiplies the disk limit in the account JWT by the NATS member count.
@@ -408,7 +417,11 @@ It continues to read while PostgreSQL processes feedback.
 A replacement resumes at the position that PostgreSQL confirmed. It needs no records from the prior reader.
 If PostgreSQL loses that position, the reader stays live but unready until [recovery](../operations/backup-and-recovery.md#recover-a-lost-cdc-slot).
 
-Identity records the public keys of shared host users and project users in `identity.nats_user`.
+Only control can ask identity to sign or revoke a device login.
+Identity records the public keys of shared host users, project users and devices in `identity.nats_user`.
+Each device name in a project and environment has at most one active key.
+Identity revokes the previous key and records the new key in one transaction.
+It publishes the account claim before it answers control.
 Plain project deletion keeps the registered reader key. Data deletion revokes it.
 Both operations revoke the other project user keys. Each Secret keeps its revoked credential until the next apply replaces it.
 The account key and shared host credentials stay when the last project deactivates.
