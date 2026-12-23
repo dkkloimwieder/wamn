@@ -134,7 +134,7 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
                 &request.org,
                 project,
                 &request.env,
-                "*.*",
+                "*.*.*",
             )],
         ),
         UserPurpose::Recovery { project } => (format!("recovery-{project}"), Vec::new()),
@@ -269,7 +269,7 @@ mod tests {
     fn cdc_permissions_allow_only_project_event_publish_and_own_replies() {
         let mapping = mapping();
         let project = "billing".parse().unwrap();
-        let subjects = name::event_subject(&mapping.org, &project, &mapping.env, "*.*");
+        let subjects = name::event_subject(&mapping.org, &project, &mapping.env, "*.*.*");
         let request = SignUser {
             org: mapping.org,
             env: mapping.env,

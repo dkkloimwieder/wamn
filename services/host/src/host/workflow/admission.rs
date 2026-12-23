@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
-use wamn_event::{Causation, SourceEvent, matching};
+use wamn_event::{MAX_DEPTH, SourceEvent};
 use wamn_identity_protocol::PrincipalId;
 use wamn_plugin::operation_sql::executor_write;
 use wamn_plugin::run_store::{
@@ -40,7 +40,7 @@ pub(super) struct Delivery<'a> {
     pub invoker: Option<&'a PrincipalId>,
     pub key: &'a str,
     pub input: &'a Value,
-    pub parent: Option<&'a Causation>,
+    pub depth: Option<u32>,
 }
 
 pub(super) struct Admitted {
@@ -83,70 +83,60 @@ impl Admission {
     }
 }
 
-impl Workload {
-    pub(super) async fn admit(
-        &self,
-        connection: &mut sqlx::PgConnection,
-        definition: Definition,
-        delivery: Delivery<'_>,
-    ) -> Result<Admission, LeaseError> {
-        let depth = delivery.parent.map(|parent| parent.depth.saturating_add(1));
-        let stored_depth = depth
-            .map(i32::try_from)
-            .transpose()
-            .map_err(|error| LeaseError::invalid("convert workflow depth", error))?;
-        let run = PostgresRunStore::new(connection)
-            .admit_run(
-                &RunAdmission {
-                    app: &self.app.app,
-                    env: &self.app.env,
-                    workflow_id: &definition.id,
-                    workflow_version: definition.version,
-                    graph_hash: &definition.hash,
-                    execution_principal_id: &delivery.principal,
-                    execution_role: delivery.role,
-                    trigger: delivery.trigger,
-                    invoked_by: delivery.invoked_by,
-                    invoked_by_user_id: delivery.invoker,
-                    idempotency_key: delivery.key,
-                    input: delivery.input,
-                    source_run: delivery.parent.map(|parent| parent.run.as_str()),
-                    root_run: delivery.parent.map(|parent| parent.root.as_str()),
-                    depth: stored_depth,
-                },
-                &self.runner,
-                LEASE_MS,
-            )
-            .await?;
-        match run {
-            RunAdmitted::Existing { run_id } => Ok(Admission::Existing(run_id)),
-            RunAdmitted::Conflict => Ok(Admission::Conflict),
-            RunAdmitted::Leased { run_id, generation } => {
-                let causation = delivery.parent.zip(depth).map(|(parent, depth)| Causation {
-                    run: run_id.clone(),
-                    root: parent.root.clone(),
-                    depth,
-                });
-                Ok(Admission::Leased(Box::new(Admitted {
-                    authority: Authority {
-                        delivery: run_id,
-                        workflow_id: definition.id.clone(),
-                        version: definition.version.unsigned_abs(),
-                        hash: definition.hash,
-                        principal: delivery.principal,
-                        is_workflow_user: delivery.is_workflow_user,
-                        role: String::from(delivery.role),
-                        generation: Some(generation),
-                        request_deadline: None,
-                        responded: AtomicBool::new(false),
-                        causation,
-                    },
-                    definition,
-                    input_json: delivery.input.to_string(),
-                    checkpoint_json: None,
-                })))
-            }
-        }
+pub(super) async fn admit(
+    app: &wamn_app::app_config::AppConfig,
+    runner: &str,
+    connection: &mut sqlx::PgConnection,
+    definition: Definition,
+    delivery: Delivery<'_>,
+) -> Result<Admission, LeaseError> {
+    let depth = delivery.depth;
+    let stored_depth = depth
+        .map(i32::try_from)
+        .transpose()
+        .map_err(|error| LeaseError::invalid("convert workflow depth", error))?;
+    let run = PostgresRunStore::new(connection)
+        .admit_run(
+            &RunAdmission {
+                app: &app.app,
+                env: &app.env,
+                workflow_id: &definition.id,
+                workflow_version: definition.version,
+                graph_hash: &definition.hash,
+                execution_principal_id: &delivery.principal,
+                execution_role: delivery.role,
+                trigger: delivery.trigger,
+                invoked_by: delivery.invoked_by,
+                invoked_by_user_id: delivery.invoker,
+                idempotency_key: delivery.key,
+                input: delivery.input,
+                depth: stored_depth,
+            },
+            runner,
+            LEASE_MS,
+        )
+        .await?;
+    match run {
+        RunAdmitted::Existing { run_id } => Ok(Admission::Existing(run_id)),
+        RunAdmitted::Conflict => Ok(Admission::Conflict),
+        RunAdmitted::Leased { run_id, generation } => Ok(Admission::Leased(Box::new(Admitted {
+            authority: Authority {
+                delivery: run_id,
+                workflow_id: definition.id.clone(),
+                version: definition.version.unsigned_abs(),
+                hash: definition.hash,
+                principal: delivery.principal,
+                is_workflow_user: delivery.is_workflow_user,
+                role: String::from(delivery.role),
+                generation: Some(generation),
+                request_deadline: None,
+                responded: AtomicBool::new(false),
+                depth: depth.unwrap_or_default(),
+            },
+            definition,
+            input_json: delivery.input.to_string(),
+            checkpoint_json: None,
+        }))),
     }
 }
 
@@ -226,6 +216,111 @@ async fn admission_write<'a, T>(
     })
 }
 
+async fn data_change(
+    database: &WamnPostgres,
+    drain: &WorkloadDrain,
+    app: &wamn_app::app_config::AppConfig,
+    runner: &str,
+    message: &wit_run::DataChange,
+) -> Result<Option<Admitted>, Refusal> {
+    // Package and model names have no length limit. Allow a full NATS control line.
+    const MAX_SUBJECT: usize = 4096;
+    // cdc, six separators, project, environment, three u64s and one u32 in decimal.
+    const MAX_MESSAGE_ID: usize =
+        3 + 6 + 2 * wamn_registry::identifiers::MAX_PROJECT_ID_LEN + 3 * 20 + 10;
+
+    let refuse = |refusal, reason: &str| {
+        let subject = message
+            .subject
+            .chars()
+            .take(MAX_SUBJECT)
+            .collect::<String>();
+        let message_id = message
+            .message_ids
+            .first()
+            .map(|id| id.chars().take(MAX_MESSAGE_ID).collect::<String>());
+        tracing::error!(?subject, ?message_id, reason, "refused data-change event");
+        refusal
+    };
+    let invalid = |reason: &str| refuse(Refusal::InvalidInput(reason.into()), reason);
+    if message.stream_sequence == 0 {
+        return Err(invalid("invalid stream sequence"));
+    }
+    let event = SourceEvent::decode(&message.body).map_err(|error| {
+        invalid(&format!(
+            "JSON {:?} at line {}, column {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        ))
+    })?;
+    let SourceEvent::Cdc(envelope) = &event;
+    if envelope.depth >= MAX_DEPTH {
+        return Err(invalid("event depth limit reached"));
+    }
+    let [header] = message.message_ids.as_slice() else {
+        return Err(invalid("expected one Nats-Msg-Id"));
+    };
+    let source_id =
+        wamn_event::verified_source_event_id(&app.project, &app.env, envelope, &[header])
+            .ok_or_else(|| invalid("invalid Nats-Msg-Id"))?;
+    if wamn_event::subject(
+        &app.org,
+        &app.project,
+        &app.env,
+        &envelope.package_id,
+        &envelope.entity,
+        envelope.op,
+    ) != message.subject
+    {
+        return Err(invalid("data-change subject disagrees with the envelope"));
+    }
+    let write = async |connection: &mut sqlx::PgConnection| {
+        let row = stored::data_change(connection, app, &message.workflow_id, envelope).await?;
+        let Some(row) = row else { return Ok(None) };
+        let (definition, principal) = row.definition()?;
+        let role = row.role()?;
+        admit(
+            app,
+            runner,
+            connection,
+            definition,
+            Delivery {
+                trigger: RunTrigger::DataChange,
+                invoked_by: &format!("event:{}", source_id.as_str()),
+                principal,
+                is_workflow_user: true,
+                role,
+                invoker: envelope.actor.as_ref(),
+                key: source_id.as_str(),
+                input: &serde_json::to_value(&event).map_err(|_| {
+                    LeaseError::contract("encode data change", "invalid JSON value")
+                })?,
+                depth: Some(envelope.depth + 1),
+            },
+        )
+        .await
+        .map(Some)
+    };
+    let result = admission_write(database, drain, &app.project, "admit data change", write)
+        .await
+        .map_err(|error| match &error.failure {
+            AdmissionFailure::Storage(source)
+                if source.type_ == wamn_plugin::run_store::LeaseErrorType::Contract =>
+            {
+                invalid(&source.to_string())
+            }
+            _ => Refusal::from(error),
+        })?;
+    match result {
+        Some(Admission::Leased(run)) => Ok(Some(*run)),
+        Some(Admission::Conflict) => {
+            Err(refuse(Refusal::IdempotencyConflict, "idempotency conflict"))
+        }
+        Some(Admission::Existing(_)) | None => Ok(None),
+    }
+}
+
 impl Workflow {
     async fn schedules(
         &self,
@@ -247,24 +342,25 @@ impl Workflow {
                 }
                 let (definition, principal) = row.definition()?;
                 let role = row.role()?;
-                if let Some(run) = workload
-                    .admit(
-                        connection,
-                        definition,
-                        Delivery {
-                            trigger: RunTrigger::Schedule,
-                            invoked_by: "schedule",
-                            principal,
-                            is_workflow_user: true,
-                            role,
-                            invoker: None,
-                            key: &key,
-                            input: &input,
-                            parent: None,
-                        },
-                    )
-                    .await?
-                    .winner()?
+                if let Some(run) = admit(
+                    app,
+                    &workload.runner,
+                    connection,
+                    definition,
+                    Delivery {
+                        trigger: RunTrigger::Schedule,
+                        invoked_by: "schedule",
+                        principal,
+                        is_workflow_user: true,
+                        role,
+                        invoker: None,
+                        key: &key,
+                        input: &input,
+                        depth: None,
+                    },
+                )
+                .await?
+                .winner()?
                 {
                     admitted.push(run);
                 }
@@ -300,7 +396,6 @@ impl Workflow {
                 tracing::warn!(%error, "read enabled data-change consumers");
                 Refusal::Unavailable
             })?;
-        workload.conditions.retain_enabled(&workflows);
         let stream = wamn_registry::name::stream_name(&app.org, &app.project, &app.env);
         Ok(workflows
             .into_iter()
@@ -310,87 +405,6 @@ impl Workflow {
                 stream: stream.clone(),
             })
             .collect())
-    }
-
-    async fn data_change(
-        &self,
-        workload: &Workload,
-        message: wit_run::DataChange,
-    ) -> Result<Option<wit_run::LeasedRun>, Refusal> {
-        let app = &workload.app;
-        let invalid = |message: &str| Refusal::InvalidInput(message.into());
-        if message.stream_sequence == 0 {
-            return Err(invalid("invalid stream sequence"));
-        }
-        let SourceEvent::Cdc(envelope) = SourceEvent::decode(&message.body)
-            .map_err(|_| invalid("invalid data-change envelope"))?;
-        let headers: Vec<_> = message.message_ids.iter().map(String::as_str).collect();
-        let source_id =
-            wamn_event::verified_source_event_id(&app.project, &app.env, &envelope, &headers)
-                .ok_or_else(|| invalid("invalid Nats-Msg-Id"))?;
-        if wamn_event::subject(
-            &app.org,
-            &app.project,
-            &app.env,
-            &envelope.entity,
-            envelope.op,
-        ) != message.subject
-        {
-            return Err(invalid("data-change subject disagrees with the envelope"));
-        }
-        let write = async |connection: &mut sqlx::PgConnection| {
-            let row = stored::data_change(connection, app, &message.workflow_id, &envelope).await?;
-            let Some(row) = row else { return Ok(None) };
-            let condition = row.condition()?;
-            if !workload
-                .conditions
-                .matches(
-                    &envelope,
-                    &workload.project_key,
-                    &message.workflow_id,
-                    condition,
-                )
-                .map_err(event_error)?
-            {
-                return Ok(None);
-            }
-            let actor = PostgresRunStore::new(connection)
-                .history_actor(&envelope)
-                .await?;
-            let (definition, principal) = row.definition()?;
-            let role = row.role()?;
-            workload
-                .admit(
-                    connection,
-                    definition,
-                    Delivery {
-                        trigger: RunTrigger::DataChange,
-                        invoked_by: &format!("event:{}", source_id.as_str()),
-                        principal,
-                        is_workflow_user: true,
-                        role,
-                        invoker: actor.as_ref(),
-                        key: source_id.as_str(),
-                        input: &matching::event_input(&envelope),
-                        parent: envelope.causation.as_ref(),
-                    },
-                )
-                .await
-                .map(Some)
-        };
-        let result = admission_write(
-            &self.database,
-            &self.drain,
-            &app.project,
-            "admit data change",
-            write,
-        )
-        .await?;
-        match result {
-            Some(Admission::Leased(run)) => Ok(Some(run.issue(workload))),
-            Some(Admission::Conflict) => Err(Refusal::IdempotencyConflict),
-            Some(Admission::Existing(_)) | None => Ok(None),
-        }
     }
 
     async fn take(&self, workload: &Workload) -> Result<Option<wit_run::LeasedRun>, Refusal> {
@@ -445,7 +459,7 @@ impl Workflow {
                     generation: Some(lease_generation),
                     request_deadline: None,
                     responded: AtomicBool::new(false),
-                    causation: workflow.causation,
+                    depth: workflow.depth,
                 },
                 input_json,
                 checkpoint_json,
@@ -461,15 +475,6 @@ impl Workflow {
         .await?
         .map_err(|error| storage_error(&error))?;
         Ok(result.map(|run| run.issue(workload)))
-    }
-}
-
-fn event_error(error: matching::MatchError) -> LeaseError {
-    let operation = error.operation();
-    if std::error::Error::source(&error).is_some() {
-        LeaseError::invalid(operation, error)
-    } else {
-        LeaseError::contract(operation, error.to_string())
     }
 }
 
@@ -542,7 +547,15 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             // The consumer leaves a temporary refusal unacknowledged for redelivery.
             return Ok(Err(Refusal::Unavailable));
         }
-        Ok(plugin.data_change(&workload, message).await)
+        Ok(data_change(
+            &plugin.database,
+            &plugin.drain,
+            &workload.app,
+            &workload.runner,
+            &message,
+        )
+        .await
+        .map(|run| run.map(|run| run.issue(&workload))))
     }
 
     async fn take_expired(
@@ -674,7 +687,7 @@ mod tests {
     use super::*;
     use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
     use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider};
-    use wamn_test_infrastructure::database;
+    use wamn_test_infrastructure::{database, identity};
 
     fn admission_pool(
         database: &database::Project,
@@ -693,6 +706,150 @@ mod tests {
         Ok(WamnPostgres::with_provider(Arc::new(
             StaticCredentialProvider::new([(project.clone(), config)].into()),
         )))
+    }
+
+    fn event_app() -> anyhow::Result<wamn_app::app_config::AppConfig> {
+        Ok(wamn_app::app_config::AppConfig {
+            org: "acme".parse()?,
+            project: "billing".parse()?,
+            env: "dev".parse()?,
+            app: "fixture".parse()?,
+            components: vec![],
+            connections: vec![],
+            grant_cache_seconds: 0,
+        })
+    }
+
+    fn change(event: &Value) -> serde_json::Result<wit_run::DataChange> {
+        Ok(wit_run::DataChange {
+            workflow_id: "orders".into(),
+            subject: "evt.acme.dev.billing.shop.orders.insert".into(),
+            body: serde_json::to_vec(event)?,
+            message_ids: vec!["cdc:billing:dev:1:1:42:0".into()],
+            stream_sequence: 1,
+        })
+    }
+
+    #[tokio::test]
+    async fn permanent_refusals_precede_storage_access() -> anyhow::Result<()> {
+        let app = event_app()?;
+        let unavailable =
+            WamnPostgres::with_provider(Arc::new(StaticCredentialProvider::default()));
+        let drain = WorkloadDrain::default();
+        let deliver = async |message: &wit_run::DataChange| {
+            data_change(&unavailable, &drain, &app, "pod", message).await
+        };
+        let mut event = serde_json::json!({
+            "type":"cdc", "op":"insert", "new":{"id":7},
+            "package_id":"shop", "entity":"orders", "table":"orders",
+            "identity":{"system_id":1,"timeline":1,"commit_lsn":42,"row_ordinal":0},
+            "txid":7, "commit_ts":"2026-08-15T12:00:00Z"
+        });
+        assert!(matches!(
+            deliver(&change(&event)?).await,
+            Err(Refusal::InvalidInput(_))
+        ));
+        event["key"] = serde_json::json!({"id":7});
+        event["depth"] = 16.into();
+        assert!(matches!(
+            deliver(&change(&event)?).await,
+            Err(Refusal::InvalidInput(_))
+        ));
+        event["depth"] = 15.into();
+        let mut message = change(&event)?;
+        assert!(matches!(deliver(&message).await, Err(Refusal::Unavailable)));
+        message.subject = "evt.acme.dev.billing.other.orders.insert".into();
+        assert!(matches!(
+            deliver(&message).await,
+            Err(Refusal::InvalidInput(_))
+        ));
+        let mut message = change(&event)?;
+        message.message_ids = vec!["wrong".into()];
+        assert!(matches!(
+            deliver(&message).await,
+            Err(Refusal::InvalidInput(_))
+        ));
+        message.message_ids.clear();
+        assert!(matches!(
+            deliver(&message).await,
+            Err(Refusal::InvalidInput(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn data_change_admits_the_actor_and_stops_at_the_depth_limit() -> anyhow::Result<()> {
+        let database = database::project().await?;
+        let app = event_app()?;
+        let pools = admission_pool(&database, &app.project)?;
+        let (mut platform, _) = pools.checkout_platform(&app.project).await?;
+        let actor = identity::platform_principal_id(&mut platform, "wamn:executor").await?;
+        let mut transaction =
+            identity::transaction(&mut platform, &actor, "admin:seed-workflow").await?;
+        sqlx::query(
+            "INSERT INTO catalog.workflow
+            (env, app, workflow_id, version, graph_json, graph_hash, trigger, source_package,
+             entity, ops, enable_lsn, execution_type, execution_role, enabled, created_by)
+            VALUES ('dev','fixture','orders',1,'{}',$1,'data_change','shop','orders',
+                    ARRAY['insert'],'0/0','role','fixture',true,$2)",
+        )
+        .bind(wamn_digest::bytes_sha256(b"{}").to_string())
+        .bind(uuid::Uuid::from(actor))
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        drop(platform);
+        let mut event = serde_json::json!({
+            "type":"cdc", "op":"insert", "key":{"id":7}, "new":{"id":7},
+            "package_id":"shop", "entity":"orders", "table":"orders",
+            "identity":{"system_id":1,"timeline":1,"commit_lsn":42,"row_ordinal":0},
+            "txid":7, "commit_ts":"2026-08-15T12:00:00Z", "actor":actor, "depth":16
+        });
+        let mut message = change(&event)?;
+        let drain = WorkloadDrain::default();
+        let deliver = async |message: &wit_run::DataChange| {
+            data_change(&pools, &drain, &app, "pod", message).await
+        };
+        assert!(matches!(
+            deliver(&message).await,
+            Err(Refusal::InvalidInput(_))
+        ));
+        event["depth"] = 15.into();
+        event["actor"] = uuid::Uuid::new_v4().to_string().into();
+        message.body = serde_json::to_vec(&event)?;
+        assert!(matches!(
+            deliver(&message).await,
+            Err(Refusal::InvalidInput(_))
+        ));
+        event["actor"] = actor.to_string().into();
+        // PostgreSQL jsonb cannot store a null character.
+        event["new"]["text"] = "\0".into();
+        message.body = serde_json::to_vec(&event)?;
+        assert!(matches!(
+            deliver(&message).await,
+            Err(Refusal::InvalidInput(_))
+        ));
+        event["new"]["text"] = "valid".into();
+        message.body = serde_json::to_vec(&event)?;
+        let Ok(Some(run)) = deliver(&message).await else {
+            anyhow::bail!("expected a leased run")
+        };
+        assert_eq!(run.authority.depth, 16);
+        let mut observer = database::observer(&database.postgres, &database.database).await?;
+        let stored: (i32, uuid::Uuid, Value) = sqlx::query_as(
+            "SELECT event_depth, invoked_by_user_id, input_json FROM wamn_run.run WHERE run_id = $1")
+            .bind(&run.authority.delivery).fetch_one(&mut observer).await?;
+        assert_eq!(stored.0, 16);
+        assert_eq!(stored.1, uuid::Uuid::from(actor));
+        assert_eq!(stored.2, event);
+        event["new"]["id"] = 8.into();
+        message.body = serde_json::to_vec(&event)?;
+        assert!(matches!(
+            deliver(&message).await,
+            Err(Refusal::IdempotencyConflict)
+        ));
+        Ok(())
     }
 
     #[tokio::test]
@@ -745,8 +902,6 @@ mod tests {
             invoked_by_user_id: None,
             idempotency_key: "scheduled-tick",
             input: &serde_json::json!({}),
-            source_run: None,
-            root_run: None,
             depth: None,
         };
         let drain = WorkloadDrain::default();
@@ -875,9 +1030,7 @@ mod tests {
                 invoked_by_user_id: None,
                 idempotency_key: key,
                 input: &serde_json::json!({}),
-                source_run: None,
-                root_run: None,
-                depth: None,
+                depth: matches!(trigger, RunTrigger::DataChange).then_some(16),
             };
             let mut admitted = Vec::new();
             for (runner, pool) in &pods {
@@ -919,8 +1072,19 @@ mod tests {
                     LeaseTurn::Leased(LeaseResult::Ready {
                         run_id,
                         lease_generation,
+                        workflow,
                         ..
-                    }) => Some((*runner, run_id, lease_generation)),
+                    }) => {
+                        assert_eq!(
+                            workflow.depth,
+                            if matches!(trigger, RunTrigger::DataChange) {
+                                16
+                            } else {
+                                0
+                            }
+                        );
+                        Some((*runner, run_id, lease_generation))
+                    }
                     _ => None,
                 })
                 .collect();

@@ -55,7 +55,7 @@ pub(super) fn record_query_ms(
 ///
 /// The span records PostgreSQL fields and the shared [`effect_span`] identity fields.
 ///
-/// The invocation scope supplies causation and graph for workflow node calls.
+/// The invocation scope supplies the run and graph for workflow node calls.
 /// SQL uses the transaction identity.
 pub(super) fn db_span_for_project(
     plugin: &OperationHost,
@@ -73,7 +73,7 @@ pub(super) fn db_span_for_project(
             component: component_id,
         },
         run.as_ref().map(|run| EffectRun {
-            run_id: &run.run,
+            run_id: &run.id,
             requirement: "",
         }),
         db.system = "postgresql",

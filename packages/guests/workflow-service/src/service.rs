@@ -180,13 +180,15 @@ async fn process_message(workflow_id: &str, handle: &MessageHandle) {
         let leased = match admission {
             Ok(leased) => leased,
             Err(error) => {
-                eprintln!("admit data-change workflow event: {error:?}");
                 if matches!(
                     error,
                     Refusal::InvalidInput(_) | Refusal::IdempotencyConflict
-                ) && let Err(error) = handle.term().await
-                {
-                    eprintln!("end delivery of refused workflow event: {error:?}");
+                ) {
+                    if let Err(error) = handle.term().await {
+                        eprintln!("end delivery of refused workflow event: {error:?}");
+                    }
+                } else {
+                    eprintln!("admit data-change workflow event: {error:?}");
                 }
                 return;
             }

@@ -71,7 +71,6 @@ pub async fn insert_version(
     let mut source_package = None;
     let mut source_entity = None;
     let mut source_ops = None;
-    let mut source_condition = None;
     let trigger = match entry {
         GraphTrigger::Request { path: request_path } => {
             path = Some(request_path);
@@ -85,12 +84,10 @@ pub async fn insert_version(
             package,
             entity,
             ops,
-            condition,
         } => {
             source_package = Some(package.as_str());
             source_entity = Some(entity.as_str());
             source_ops = Some(ops.iter().map(|op| op.as_str()).collect::<Vec<_>>());
-            source_condition = condition.as_deref();
             WorkflowTrigger::DataChange
         }
     };
@@ -98,9 +95,9 @@ pub async fn insert_version(
     let inserted = sqlx::query(
         "INSERT INTO catalog.workflow
           (env, app, workflow_id, version, graph_json, graph_hash,
-           trigger, path, schedule, source_package, entity, ops, condition,
+           trigger, path, schedule, source_package, entity, ops,
            execution_type, execution_role, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
          ON CONFLICT (env, app, workflow_id, version) DO NOTHING",
     )
     .bind(app.env.as_str())
@@ -115,7 +112,6 @@ pub async fn insert_version(
     .bind(source_package)
     .bind(source_entity)
     .bind(source_ops)
-    .bind(source_condition)
     .bind(if role.is_some() { "role" } else { "invoker" })
     .bind(role)
     .bind(uuid::Uuid::from(*principal))

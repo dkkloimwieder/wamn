@@ -158,9 +158,8 @@ fn printed_json_and_current_call_cannot_supply_identity() {
         .update::<crate::scope_registry::Authority, _>("component", |record| {
             record.identity.project_env_key = Some("acme--dev--shop".parse().unwrap());
             record.identity.app = Some("other".parse().unwrap());
-            record.causation = Some(wamn_event::Causation {
-                run: "unrelated".into(),
-                root: "root".into(),
+            record.workflow_run = Some(crate::invocation::WorkflowRun {
+                id: "unrelated".into(),
                 depth: 1,
             });
         });

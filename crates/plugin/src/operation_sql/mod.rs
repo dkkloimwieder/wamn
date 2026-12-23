@@ -16,7 +16,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use futures_util::{future::BoxFuture, stream::BoxStream};
-use wamn_event::Causation;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
 
@@ -93,7 +92,7 @@ pub(super) async fn begin(
     target: DatabaseTarget<'_>,
     identity: &SessionIdentity,
     read: bool,
-    causation: Option<Causation>,
+    depth: u32,
     claim: Option<(&ClaimRequest<'_>, &mut bool)>,
 ) -> Result<(Arc<Transaction>, bool), SqlError> {
     let (connection, policy) = postgres
@@ -104,7 +103,7 @@ pub(super) async fn begin(
         ConnectionGuard::new(connection),
         identity,
         read,
-        causation,
+        depth,
         policy.statement_timeout_ms,
         &policy.guest_statements,
         claim,
@@ -117,7 +116,7 @@ async fn begin_on_connection(
     mut connection: ConnectionGuard,
     identity: &SessionIdentity,
     read: bool,
-    causation: Option<Causation>,
+    depth: u32,
     statement_timeout_ms: u32,
     statements: &GuestStatementCache,
     claim: Option<(&ClaimRequest<'_>, &mut bool)>,
@@ -128,8 +127,8 @@ async fn begin_on_connection(
         &identity.into(),
         statement_timeout_ms,
     )?;
-    if let Some(run) = causation {
-        bound.append_statement(identity::causation_sql(&run));
+    if !read {
+        bound.append_statement(identity::transaction_message_sql(identity.user_id, depth));
     }
     let claim = claim.map(|(request, started)| (write_log::claim_sql(request), started));
     let (wal_position, claimed) = bound

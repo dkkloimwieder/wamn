@@ -106,8 +106,9 @@ common::journey! {
                 let message = messages.next().await.context("source stream ended")??;
                 let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
                 assert_eq!(event.entity, "widget");
+                let id = event.key["id"].as_str().context("widget key")?;
                 let image = event.new.context("widget insert image")?;
-                let id = image["id"].as_str().context("widget id")?;
+                ensure!(image["id"] == id, "widget insert key mismatch");
                 assert!(id == first || id == last);
                 seen.insert(id.to_owned());
                 latest = latest.max(event.identity.commit_lsn);
@@ -1231,6 +1232,7 @@ async fn require_widget_event(
                 .and_then(Value::as_str)
                 == Some(widget)
         {
+            ensure!(event.key["id"] == widget, "widget key mismatch");
             return Ok(());
         }
     }

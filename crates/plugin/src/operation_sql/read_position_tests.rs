@@ -66,7 +66,7 @@ async fn read_position_precedes_the_snapshot() -> anyhow::Result<()> {
                     ConnectionGuard::new(connection),
                     &identity,
                     true,
-                    None,
+                    0,
                     5000,
                     &statements,
                     None,

@@ -127,12 +127,12 @@ The system database enforces the project and application name rules.
 `ProjectEnvKey` parses the combined deployment key and its shared name budget.
 Internal calls carry these types. HTTP and WIT fields remain strings.
 
-`wamn_registry::name` owns resource names, database names, NATS users, event subjects, and host status labels.
+`wamn_registry::name` owns resource names, database names, NATS users, event subject prefixes, and host status labels.
 Every derived project key orders its coordinates as `<org>--<env>--<project>`.
 The Cluster name uses the project coordinate and its recorded generation. It is a DNS label of at most 50 characters.
 Each project login Secret adds the login role to that identity and fits in 44 characters.
 The PostgreSQL publication and replication slot include the generation.
-Event subjects use `evt.<org>.<env>.<project>.<entity>.<operation>`.
+`wamn_event::subject` builds `evt.<org>.<env>.<project>.<package>.<model>.<op>` using the model name in `entity`.
 The database name adds the prefix `wamn-db-` and the stored instance suffix.
 
 Project deployment resources use `e-<slug>-<hash>`.

@@ -532,7 +532,7 @@ async fn lost_http_answers_keep_only_unkeyed_post_claims() -> anyhow::Result<()>
                 occurrence: 0,
                 configuration: Arc::default(),
             },
-            causation: None,
+            workflow_run: None,
         };
         let result = host
             .dispatch_workflow_node(

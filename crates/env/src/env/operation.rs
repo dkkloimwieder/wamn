@@ -492,7 +492,7 @@ fn deployment_result(
     }
     let mut message = format!("{error:#}");
     if !invalid.is_empty() {
-        message.push_str(". Published tables without a usable replica identity: ");
+        message.push_str(". Published tables must be permanent and have a primary key without generated columns and REPLICA IDENTITY DEFAULT or FULL. Check these tables: ");
         message.push_str(&invalid.join(", "));
     }
     if let Err(update) = capture {

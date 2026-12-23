@@ -474,7 +474,7 @@ Text fields keep the WIT `string` type.
 The converter derives deletion markers from absent change data. It omits that data from a deleted row.
 A refusal without details returns an empty object. Absent optional refusal details stay omitted.
 Before execution, the host binds each invocation in one registry with a shared lifetime and trace context.
-`wamn-plugin` owns identity, causation, the transaction and the WAL position.
+`wamn-plugin` owns identity, event depth, the transaction and the WAL position.
 `wamn-connection` owns the release context and the attested connection invocation.
 SQL binding makes sure that the release and identity match before execution.
 HTTP, storage and integration dispatch read the connections record from the same registry.
@@ -508,7 +508,7 @@ The commit or rollback batch ends the transaction and resets the session in one 
 It does not test which transaction it ends.
 The host returns the connection to the pool if the reset succeeds.
 
-For a logged update, the host opens the transaction, sets the identity, emits any causation message, and claims the key in one batch.
+For a logged update, the host opens the transaction, sets the identity, emits `wamn.transaction`, and claims the key in one batch.
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
 If the insert finds an existing key, a separate read gets the stored claim from a fresh snapshot.
 The guest runs only for a new claim.
@@ -816,20 +816,19 @@ At enable, the host creates one durable consumer in the environment account with
 The host reads the current stream sequence before the enable LSN. The consumer starts at the next sequence.
 The service pulls from each enabled Data change workflow's consumer through the stock JetStream interface.
 It acknowledges each admitted message and then runs any workflow for which it received a lease.
-It ends delivery when the host refuses invalid input or finds an idempotency conflict.
-JetStream retries other refusals.
-It sends JetStream progress acknowledgements during long deliveries.
-For Data change, the host verifies the subject and the `Nats-Msg-Id` against the CDC envelope.
-It checks the source package, entity, operation and optional JMESPath condition.
-A Data change handler receives the operation name (`insert`, `update`, or `delete`) in `event`.
-The input includes `old` and `new` only for the row images that are available.
-If the reader omits columns, `unavailable` lists the image name and column name for each omission.
-See the [CDC event fields](platform-services.md#events).
+A permanent refusal ends delivery. The host logs one error with the subject and message ID, without row values.
+JetStream retries storage faults. The service sends progress acknowledgements during long deliveries.
+The host verifies the subject and `Nats-Msg-Id` against the event and checks the source package, model and operation.
+The workflow receives the whole [CDC event](platform-services.md#events) as input. Read the operation from `op`.
+Data change has no built-in condition. Test any condition in the first node after entry.
 Delivery is at least once. Events can arrive out of commit order.
 Make each handler safe to run again, even long after the first delivery.
 A change qualifies when its commit log sequence number is at least the workflow's enable LSN.
 The workflow version and source event identity identify a data-change run.
-Admission records the actor from the changed record's history when the actor is available.
+Admission copies `actor` to `invoked_by_user_id` when present.
+For the event chain, the run stores only `event_depth`, the incoming depth plus one. Other runs store NULL.
+Writes from the run carry its depth. An event at depth 15 starts a run at 16, which stays at 16 after lease recovery.
+The host refuses events at depth 16 or higher.
 
 The queue lease stores the owner, generation and expiry.
 Only the current owner and generation can renew, record the Response checkpoint or finish the run.
@@ -865,7 +864,7 @@ One version can be enabled for each workflow.
 Enabled Request paths are unique per environment and application.
 For Data change, enable reads the source stream's last sequence before reading the PostgreSQL log sequence number.
 Enable stores the log sequence number in `enable_lsn` and commits before it creates the durable pull consumer.
-The consumer starts at the next stream sequence and filters events by entity and operation.
+The consumer starts at the next stream sequence and filters events by package, model and operation.
 If consumer creation fails, the host disables the target version in a separate transaction.
 If enable replaced a different version, the host restores that version with its original log position.
 Between enable commit and compensation, the host can admit a run of the new version and refuse a run of the previous version.

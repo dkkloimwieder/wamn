@@ -117,13 +117,6 @@ pub async fn consumer_workflows(
 pub struct DataChangeWorkflow(PgRow);
 
 impl DataChangeWorkflow {
-    /// Read the condition to evaluate against the event.
-    pub fn condition(&self) -> Result<Option<&str>, LeaseError> {
-        self.0
-            .try_get("condition")
-            .map_err(|error| LeaseError::storage("read data-change condition", error))
-    }
-
     /// Read the graph and workflow principal for a matching event.
     pub fn definition(&self) -> Result<(Definition, PrincipalId), LeaseError> {
         Definition::from_row(&self.0)
@@ -145,7 +138,7 @@ pub async fn data_change(
     envelope: &Envelope,
 ) -> Result<Option<DataChangeWorkflow>, LeaseError> {
     sqlx::query(
-        "SELECT workflow_id, version, graph_json::text AS graph, graph_hash, execution_role, condition,
+        "SELECT workflow_id, version, graph_json::text AS graph, graph_hash, execution_role,
                         wamn_authority.platform_principal($9) AS workflow_principal
                    FROM catalog.workflow
                   WHERE env = $1 AND app = $2 AND workflow_id = $3

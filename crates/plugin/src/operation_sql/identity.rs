@@ -5,13 +5,32 @@ use postgres_protocol::escape;
 use sqlx::Statement as _;
 use tracing::Instrument as _;
 
-use wamn_event::Causation;
+use wamn_event::{TRANSACTION_MESSAGE, TransactionMessage};
 use wamn_postgres::ConnectionGuard;
 
-pub(super) fn causation_sql(run: &Causation) -> sqlx::AssertSqlSafe<String> {
-    let json = serde_json::to_string(run).expect("Causation serializes to JSON");
+pub(super) fn transaction_message_sql(
+    user: Option<wamn_identity_protocol::PrincipalId>,
+    depth: u32,
+) -> sqlx::AssertSqlSafe<String> {
+    let mut headers = hyper::HeaderMap::new();
+    wamn_http::inject_trace_context(&mut headers);
+    let header = |name: &str| {
+        headers
+            .get(name)?
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let message = TransactionMessage {
+        user,
+        depth,
+        traceparent: header("traceparent"),
+        tracestate: header("tracestate"),
+    };
+    let json = serde_json::to_string(&message).expect("transaction metadata serializes to JSON");
     sqlx::AssertSqlSafe(format!(
-        "SELECT pg_catalog.pg_logical_emit_message(true, 'wamn.causation', {}::pg_catalog.text)",
+        "SELECT pg_catalog.pg_logical_emit_message(true, '{TRANSACTION_MESSAGE}', {}::pg_catalog.text)",
         escape::escape_literal(&json)
     ))
 }

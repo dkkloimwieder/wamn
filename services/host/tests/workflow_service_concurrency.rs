@@ -1,4 +1,4 @@
-//! The workflow service serves an entry call while its `wasi:cli/run` task waits.
+//! Exercise the workflow service through its entry and pull consumer.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,10 @@ use wash_runtime::engine::ctx::SharedCtx;
 use wash_runtime::engine::dispatch::{DispatchTarget, GuestCall, GuestCallFuture};
 use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
 use wash_runtime::host::{HostApi, HostBuilder};
-use wash_runtime::plugin::{HostPlugin, WitInterfaces};
+use wash_runtime::plugin::{
+    HostPlugin, PluginBindingSet, PluginBindings, WitInterfaces,
+    wasmcloud_nats::{PLUGIN_NATS_ID, WasmcloudNats},
+};
 use wash_runtime::types::{LocalResources, Service, Workload, WorkloadStartRequest, WorkloadState};
 use wash_runtime::wasmtime::component::types::ComponentItem;
 use wash_runtime::wasmtime::component::{Accessor, Instance, ResourceType};
@@ -28,16 +31,17 @@ mod bindings {
 }
 
 use bindings::exports::wamn::workflow::entry;
-use bindings::wamn::workflow::run::{Refusal, Workflow};
+use bindings::wamn::workflow::run::{DataChange, DataChangeConsumer, LeasedRun, Refusal, Workflow};
 
 const ID: &str = "wamn-workflow";
 const RUN: &str = "wamn:workflow/run@0.1.0";
 const DEADLINE: Duration = Duration::from_secs(60);
 
-/// Serves the service's run loop imports as calls that never finish.
+/// Supply workflow imports while the component runs.
 #[derive(Default)]
 struct Imports {
     waiting: Arc<Notify>,
+    deliveries: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
     target: Mutex<Option<DispatchTarget>>,
 }
 
@@ -62,12 +66,15 @@ impl HostPlugin for Imports {
         let component = item.component().clone();
         let engine = component.engine();
         let linker = item.linker()?;
-        // The host links WASI. Every other import gets a stub here.
+        // The host links WASI and, for delivery tests, JetStream.
         for (name, import) in component.component_type().imports(engine) {
             let ComponentItem::ComponentInstance(instance) = import.ty else {
                 continue;
             };
-            if name.starts_with("wasi:") {
+            if name.starts_with("wasi:")
+                || (self.deliveries.is_some()
+                    && (name == "workflow" || name.starts_with("wasmcloud:nats/")))
+            {
                 continue;
             }
             let mut linker = linker.instance(name)?;
@@ -76,9 +83,44 @@ impl HostPlugin for Imports {
                     ComponentItem::Resource(_) => {
                         linker.resource(export, ResourceType::host::<()>(), |_, _| Ok(()))?;
                     }
-                    // `serve` polls these two first. Each leaves `cli/run` waiting.
                     ComponentItem::ComponentFunc(_)
-                        if name == RUN && export == "admit-schedules" =>
+                        if name == RUN
+                            && export == "data-change-consumers"
+                            && self.deliveries.is_some() =>
+                    {
+                        linker.func_wrap_concurrent(export, |_, ()| {
+                            Box::pin(async {
+                                Ok((Ok::<_, Refusal>(vec![DataChangeConsumer {
+                                    workflow_id: "orders".into(),
+                                    stream: "EVENTS".into(),
+                                    consumer: "orders".into(),
+                                }]),))
+                            })
+                        })?;
+                    }
+                    ComponentItem::ComponentFunc(_)
+                        if name == RUN
+                            && export == "admit-data-change"
+                            && self.deliveries.is_some() =>
+                    {
+                        let deliveries = self.deliveries.clone().unwrap();
+                        linker.func_wrap_concurrent(
+                            export,
+                            move |_, (message,): (DataChange,)| {
+                                let _ = deliveries.send(message.stream_sequence);
+                                Box::pin(async move {
+                                    let refusal = if message.stream_sequence == 1 {
+                                        Refusal::InvalidInput("old event".into())
+                                    } else {
+                                        Refusal::Unavailable
+                                    };
+                                    Ok((Err::<Option<LeasedRun>, _>(refusal),))
+                                })
+                            },
+                        )?;
+                    }
+                    ComponentItem::ComponentFunc(_)
+                        if name == RUN && matches!(export, "admit-schedules" | "take-expired") =>
                     {
                         linker.func_new_concurrent(export, |_, _, _, _| {
                             Box::pin(std::future::pending())
@@ -159,18 +201,37 @@ impl GuestCall for Call {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires: env:WAMN_WORKFLOW_SERVICE_COMPONENT"]
-async fn entry_call_returns_while_cli_run_waits() {
+async fn start_service(
+    imports: &Arc<Imports>,
+    server: Option<&str>,
+) -> Arc<wash_runtime::host::Host> {
     let path = std::env::var_os("WAMN_WORKFLOW_SERVICE_COMPONENT")
         .expect("set WAMN_WORKFLOW_SERVICE_COMPONENT to the built workflow service");
     let bytes = std::fs::read(&path).expect("read the workflow service component");
-    let imports = Arc::new(Imports::default());
     let engine = wamn_engine::engine::build_engine(&[]).expect("production WAMN engine");
-    let host = HostBuilder::new()
+    let mut builder = HostBuilder::new()
         .with_engine(engine)
-        .with_plugin(Arc::clone(&imports) as Arc<dyn HostPlugin>)
-        .expect("register the import plugin")
+        .with_plugin(Arc::clone(imports) as Arc<dyn HostPlugin>)
+        .expect("register the import plugin");
+    let mut host_interfaces = vec![WitInterface::from("wamn:workflow/run,node@0.1.0")];
+    if let Some(url) = server {
+        let mut interface = WitInterface::from("wasmcloud:nats/jetstream@0.1.3");
+        interface.name = Some("workflow".into());
+        let config = [
+            ("servers", url),
+            ("stream-allow", "EVENTS"),
+            ("subject-allow", "evt.>"),
+        ]
+        .into_iter()
+        .collect();
+        host_interfaces.push(interface);
+        let bindings = PluginBindingSet::new(PLUGIN_NATS_ID).with_binding("workflow", config);
+        builder = builder
+            .with_plugin(Arc::new(WasmcloudNats::new()))
+            .expect("register JetStream")
+            .with_plugin_bindings(PluginBindings::new().with_plugin(bindings));
+    }
+    let host = builder
         .build()
         .expect("build the host")
         .start()
@@ -193,7 +254,7 @@ async fn entry_call_returns_while_cli_run_waits() {
                     max_restarts: 0,
                 }),
                 components: Vec::new(),
-                host_interfaces: vec![WitInterface::from("wamn:workflow/run,node@0.1.0")],
+                host_interfaces,
                 volumes: Vec::new(),
             },
         })
@@ -205,6 +266,14 @@ async fn entry_call_returns_while_cli_run_waits() {
         "{}",
         started.workload_status.message
     );
+    host
+}
+
+#[tokio::test]
+#[ignore = "requires: env:WAMN_WORKFLOW_SERVICE_COMPONENT"]
+async fn entry_call_returns_while_cli_run_waits() {
+    let imports = Arc::new(Imports::default());
+    let _host = start_service(&imports, None).await;
     timeout(DEADLINE, imports.waiting.notified())
         .await
         .expect("cli/run reaches its first waiting import");
@@ -223,4 +292,55 @@ async fn entry_call_returns_while_cli_run_waits() {
         .await
         .expect("the entry call replies")
         .expect_err("an empty graph is refused");
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm, env:WAMN_WORKFLOW_SERVICE_COMPONENT"]
+async fn refused_event_ends_delivery_while_storage_failure_retries() -> anyhow::Result<()> {
+    use async_nats::jetstream::{self, consumer, stream};
+    use wamn_test_infrastructure::containers;
+
+    let rendered = containers::render_platform_with(
+        serde_json::json!({"nats":{"config":{
+            "cluster":{"enabled":false}, "resolver":{"enabled":false}, "nats":{"tls":{"enabled":false}}
+        }}}),
+        &[],
+    )?;
+    let server = containers::start_nats(&rendered, "").await?;
+    let client = server
+        .connect_options()
+        .require_tls(false)
+        .connect(server.url())
+        .await?;
+    let broker = jetstream::new(client);
+    let stream = broker
+        .create_stream(stream::Config {
+            name: "EVENTS".into(),
+            subjects: vec!["evt.>".into()],
+            ..Default::default()
+        })
+        .await?;
+    let consumer = stream
+        .create_consumer(consumer::pull::Config {
+            durable_name: Some("orders".into()),
+            filter_subject: "evt.orders".into(),
+            ack_wait: Duration::from_secs(2),
+            max_ack_pending: 1,
+            ..Default::default()
+        })
+        .await?;
+    for body in ["old", "retry"] {
+        broker.publish("evt.orders", body.into()).await?.await?;
+    }
+    let (send, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+    let imports = Arc::new(Imports {
+        deliveries: Some(send),
+        ..Default::default()
+    });
+    let _host = start_service(&imports, Some(server.url())).await;
+    for sequence in [1, 2, 2] {
+        assert_eq!(timeout(DEADLINE, deliveries.recv()).await?, Some(sequence));
+    }
+    assert_eq!(consumer.get_info().await?.ack_floor.stream_sequence, 1);
+    Ok(())
 }

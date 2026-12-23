@@ -1,21 +1,30 @@
 //! Event records and source identity.
 
-pub mod matching;
-mod oldref;
 pub mod reader;
 
 use serde::{Deserialize, Serialize};
 
 pub use wamn_package::RowOperation as Op;
+use wamn_principal::PrincipalId;
 
-/// The workflow run, root, and depth that caused a transaction.
-/// The reader copies the stamp from the `wamn:postgres` plugin into each event envelope.
+/// The column value was not sent. This implies neither NULL nor a change.
+/// Real text with this spelling is indistinguishable from an omitted value.
+pub const UNSENT_VALUE: &str = "__wamn_nope";
+/// Prefix of the host's transactional message.
+pub const TRANSACTION_MESSAGE: &str = "wamn.transaction";
+/// An event at this depth starts no workflow run.
+pub const MAX_DEPTH: u32 = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Causation {
-    pub run: String,
-    pub root: String,
+pub struct TransactionMessage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<PrincipalId>,
     pub depth: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracestate: Option<String>,
 }
 
 /// The stable coordinate of a row within a committed transaction.
@@ -29,34 +38,17 @@ pub struct CdcIdentity {
     pub row_ordinal: u64,
 }
 
-/// The row image that contains a column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Image {
-    Old,
-    New,
-}
-
-/// A column whose value PostgreSQL or the reader omitted from an image.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UnavailableColumn {
-    pub image: Image,
-    pub column: String,
-}
-
 /// One captured row. SQL NULL stays null in an image.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
     pub op: Op,
+    /// Primary key after insertion or before an update or deletion.
+    pub key: serde_json::Map<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Unchanged TOAST columns and columns omitted to fit the broker limit.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unavailable: Vec<UnavailableColumn>,
     pub package_id: wamn_package::PackageName,
     #[serde(deserialize_with = "source_name")]
     pub entity: String,
@@ -65,7 +57,8 @@ pub struct Envelope {
     pub txid: u32,
     pub commit_ts: chrono::DateTime<chrono::Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub causation: Option<Causation>,
+    pub actor: Option<PrincipalId>,
+    pub depth: u32,
 }
 
 /// The broker identity of a captured row in one project environment.
@@ -85,14 +78,23 @@ pub fn subject(
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
     env: &wamn_registry::EnvName,
+    package: &wamn_package::PackageName,
     entity: &str,
     op: Op,
 ) -> String {
+    subject_token(org.as_str());
+    subject_token(env.as_str());
+    subject_token(project.as_str());
     wamn_registry::name::event_subject(
         org,
         project,
         env,
-        &format!("{}.{}", subject_token(entity), op.as_str()),
+        &format!(
+            "{}.{}.{}",
+            subject_token(package.as_str()),
+            subject_token(entity),
+            subject_token(op.as_str())
+        ),
     )
 }
 
@@ -114,6 +116,40 @@ pub fn subject_token(raw: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn subject_includes_package_before_model() {
+        let event = admission_envelope();
+        assert_eq!(
+            subject(
+                &"acme".parse().unwrap(),
+                &"app".parse().unwrap(),
+                &"dev".parse().unwrap(),
+                &event.package_id,
+                &event.entity,
+                event.op
+            ),
+            "evt.acme.dev.app.cat.orders.insert"
+        );
+    }
+
+    #[test]
+    fn event_requires_key_and_depth_and_omits_absent_actor() {
+        let body = serde_json::to_value(SourceEvent::Cdc(admission_envelope())).unwrap();
+        assert!(body.get("actor").is_none());
+        for field in ["key", "depth"] {
+            let mut incomplete = body.clone();
+            incomplete.as_object_mut().unwrap().remove(field).unwrap();
+            assert!(serde_json::from_value::<SourceEvent>(incomplete).is_err());
+        }
+    }
+
+    #[test]
+    fn transaction_omits_absent_user_and_trace_context() {
+        let body = json!({"depth": 0});
+        let message: TransactionMessage = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(serde_json::to_value(message).unwrap(), body);
+    }
 
     #[test]
     fn cdc_identity_distinguishes_every_coordinate_and_refuses_old_rows() {
@@ -160,7 +196,7 @@ mod tests {
             )
         );
         let mut body = serde_json::json!({
-            "type":"cdc", "op":"insert", "new":{"id":"7"},
+            "type":"cdc", "op":"insert", "key":{"id":"7"}, "depth":0, "new":{"id":"7"},
             "package_id":"orders", "entity":"order", "table":"orders",
             "identity":identity, "txid":7, "commit_ts":"2026-07-18T12:00:00Z"
         });
@@ -201,7 +237,8 @@ mod tests {
     fn admission_envelope() -> Envelope {
         serde_json::from_value(json!({
             "op": "insert",
-            "new": {"project_id": "t1--dev--project", "status": "ready"},
+            "key": {"id": "7"}, "depth": 0,
+            "new": {"id": "7", "status": "ready"},
             "package_id": "cat",
             "entity": "orders",
             "table": "orders",

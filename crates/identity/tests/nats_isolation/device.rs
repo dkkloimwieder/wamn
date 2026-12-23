@@ -252,7 +252,7 @@ async fn host_data_can_only_publish_to_its_environment_devices() -> Result<()> {
     let denied = [
         name::edge_device_subject(&org, &project, &"prod".parse()?, "printer"),
         name::edge_device_subject(&"other".parse()?, &project, &env, "printer"),
-        name::event_subject(&org, &project, &env, "event"),
+        name::event_subject(&org, &project, &env, "orders.order.insert"),
         super::SUBJECT.to_owned(),
     ];
     let key = KeyPair::new_user();

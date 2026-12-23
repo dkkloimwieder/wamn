@@ -124,13 +124,9 @@ impl OperationHost {
                 .expect("required SQL identity"),
         };
         let read = scope_registry::active_read(&self.scopes, scope);
-        let causation = if read {
-            None
-        } else {
-            scope_registry::current_run_for(&self.scopes, scope)
-        };
+        let depth = scope_registry::current_depth(&self.scopes, scope);
         let (session, claimed) =
-            operation_sql::begin(&self.store, target, &identity, read, causation, claim)
+            operation_sql::begin(&self.store, target, &identity, read, depth, claim)
                 .await
                 .map_err(into_guest_error)?;
         Ok((

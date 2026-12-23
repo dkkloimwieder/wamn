@@ -56,7 +56,7 @@ async fn a_read_by_id_takes_no_transaction_id_and_writes_no_row() -> anyhow::Res
         ConnectionGuard::new(pool.acquire().await?),
         &identity,
         true,
-        None,
+        0,
         5000,
         &GuestStatementCache::new(1),
         None,
@@ -90,4 +90,61 @@ async fn a_read_by_id_takes_no_transaction_id_and_writes_no_row() -> anyhow::Res
     read.commit(Some(InvocationExecution::default()))
         .await
         .map_err(|_| anyhow::anyhow!("the read transaction did not commit"))
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn only_writes_emit_transaction_metadata() -> anyhow::Result<()> {
+    let project = database::project().await?;
+    let mut admin = project.admin().await?;
+    let principal = identity::platform_principal_id(&mut admin, "wamn:executor").await?;
+    sqlx::query("SELECT pg_create_logical_replication_slot('metadata', 'test_decoding', true)")
+        .execute(&mut admin)
+        .await?;
+    let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(wamn_postgres::connect_options(login.as_str()).await?)
+        .await?;
+    let identity = SessionIdentity {
+        user_id: Some(principal),
+        app: Some("receiving".parse()?),
+        ..SessionIdentity::default()
+    };
+    let statements = GuestStatementCache::new(1);
+    for (read, depth) in [(true, 16), (false, 0), (false, 16)] {
+        let (transaction, _) = begin_on_connection(
+            ConnectionGuard::new(pool.acquire().await?),
+            &identity,
+            read,
+            depth,
+            5000,
+            &statements,
+            None,
+        )
+        .await?;
+        transaction
+            .commit(Some(InvocationExecution::default()))
+            .await
+            .map_err(|_| anyhow::anyhow!("transaction did not commit"))?;
+        let messages: Vec<String> = sqlx::query_scalar(
+            "SELECT split_part(data, 'content:', 2)
+             FROM pg_logical_slot_get_changes('metadata', NULL, NULL)
+             WHERE starts_with(data, 'message: transactional: 1 prefix: ' || $1 || ',')",
+        )
+        .bind(wamn_event::TRANSACTION_MESSAGE)
+        .fetch_all(&mut admin)
+        .await?;
+        if read {
+            assert!(messages.is_empty());
+        } else {
+            let [body] = messages.as_slice() else {
+                anyhow::bail!("expected one transaction message")
+            };
+            let message: wamn_event::TransactionMessage = serde_json::from_str(body)?;
+            assert_eq!(message.user, Some(principal));
+            assert_eq!(message.depth, depth);
+        }
+    }
+    Ok(())
 }
