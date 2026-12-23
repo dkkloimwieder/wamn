@@ -74,6 +74,11 @@ nats:
       tls:
         enabled: true
         secretName: wasmcloud-nats-route-tls
+    websocket:
+      enabled: true
+      port: 8080
+      tls:
+        enabled: false
     jetstream:
       enabled: true
       fileStore:
@@ -106,6 +111,14 @@ nats:
     - op: add
       path: /http
       value: 127.0.0.1:8222
+  headlessService:
+    # Only the client Service needs the WebSocket port.
+    patch:
+      - op: test
+        path: /spec/ports/1/name
+        value: websocket
+      - op: remove
+        path: /spec/ports/1
   podTemplate:
     merge:
       spec:

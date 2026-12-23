@@ -16,6 +16,14 @@ spec:
     - name: https
       protocol: HTTPS
       port: 443
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [hosts, platform]
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
