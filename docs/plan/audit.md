@@ -720,7 +720,7 @@ A status change is an admin turning a project or an environment on or off.
 - Retain the current INSERT/UPDATE/DELETE scope: `CDC_PUBLISH` excludes TRUNCATE, and an unexpected frame is logged and not published as a row event. Stored generated columns are currently omitted under PostgreSQL 18's default publication setting. Record whether the selected model contract needs them; any generated replica-identity column must be published for UPDATE/DELETE. Do not imply complete generated-column coverage or universally enable it without that decision. [D17]
 - Coordinate producer and consumer activation and the treatment of retained old-format events. Current envelopes reject unknown fields; an old consumer cannot consume the proposed new fields. A future decoder's behavior on old records is not yet implemented. Follow the greenfield policy with an explicit retained-history treatment and deployment check, not an automatic stream purge or a permanent dual decoder by default. This is shared with decision 18, outside Part 4's preserved wire contract. [D17]
 
-**Owner decisions 2026-12-23.** These decisions take precedence where the text above differs. Built on branch `event-format` (`wamn-g4zid.3`).
+**Owner decisions 2026-12-23.** These decisions take precedence where the text above differs. Merged 2026-12-23 (`wamn-g4zid.3`).
 
 - `key` holds the primary key columns and nothing else: the new key on insert, the previous key on update and delete.
 - With `DEFAULT`, the reader uses the primary key flags in the `Relation` frame. With `FULL` or `DEFAULT` without key flags, it reads the primary key from the current catalog after each `Relation` frame. If the table has no primary key or the row lacks a key column, the reader stops and names the table. It can replay an insert made without a primary key after a migration adds one on columns in the row.
@@ -747,7 +747,7 @@ A status change is an admin turning a project or an environment on or off.
 
 Keep the increment convention explicit. With the current boundary, a source event at depth 15 admits a run at depth 16; lease recovery retains 16, and a subsequent event at depth 16 is refused. Cover that path without source/root identifiers in the changed message. An obsolete all-or-none SQL check or missing root must neither reject valid scalar depth nor erase it. This is a future-change integration requirement, not a demonstrated failure of the current consistently run/root-based format. [D19]
 
-**Owner decisions 2026-12-23.** Built on branch `event-format` (`wamn-g4zid.3`).
+**Owner decisions 2026-12-23.** Merged 2026-12-23 (`wamn-g4zid.3`).
 
 - The event carries `actor` and `depth`. It carries no run and no root.
 - The run ID stays inside the host for logs and leases. A workflow run stores only the depth.
@@ -791,7 +791,7 @@ Keep the increment convention explicit. With the current boundary, a source even
 | Slice 5 AC-03 | A public file copy carries its real Content-Type and `Content-Disposition: attachment`. | Not built. Also stops uploaded HTML from rendering on the public host (I). |
 | Slice 6 WP-04 | A Content-Security-Policy on platform UI pages only. | Not built. |
 | Slice 6 WP-01 | The web proxy refuses unlisted `/password/*` paths. No browser `logout-all`. | Not built. |
-| Design DES-21 | The placeholder for a missing value is `__wamn_nope`. | Built with decision 17 on branch `event-format`. |
+| Design DES-21 | The placeholder for a missing value is `__wamn_nope`. | Merged with decision 17 on 2026-12-23. |
 
 ### 23. Control assumes one pod
 
@@ -1289,8 +1289,8 @@ Section 27 records the capture rulings as well as the no-ordering ruling. Implem
 | 14 | Slice 4 CP-02 and OAuth completion | Implement the management transaction-cookie/proxy contract; settle CLI handoff and concurrent-flow lifetime. Preserve the accepted interrupted-flow key-rotation policy. |
 | 15 | Slice 4 CI-08, V-1; slice 6 NEW-1 | None. |
 | 16 | Slice 4 CP-01 | None. |
-| 17 | Slice 7 NEW-5, NEW-2, WF-01 part 2, NEW-4 | None. Decided 2026-12-23 and built with 18 on branch `event-format`. |
-| 18 | Slice 7 WF-01 part 1, NEW-6 | None. Decided 2026-12-23 and built with 17 on branch `event-format`. |
+| 17 | Slice 7 NEW-5, NEW-2, WF-01 part 2, NEW-4 | None. Decided 2026-12-23 and merged with 18 on 2026-12-23. |
+| 18 | Slice 7 WF-01 part 1, NEW-6 | None. Decided 2026-12-23 and merged with 17 on 2026-12-23. |
 | 19 | Slice 4 CP-03 | None. |
 | 21 | Slice 6 WP-10, V-1 | Confirm whether apps sharing an environment hostname are mutually trusted; separate app origins are outside this admin-origin fix. |
 | 22 | Small items | None. |
