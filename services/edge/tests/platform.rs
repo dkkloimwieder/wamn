@@ -4,47 +4,19 @@ mod https;
 mod support;
 
 use std::io::Write as _;
-use std::num::NonZeroU32;
+#[path = "support/login.rs"]
+mod login;
 use std::os::unix::fs::PermissionsExt as _;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use nkeys::KeyPair;
-use serde_json::{Value, json};
+use serde_json::Value;
 use support::{Edge, ROLE, copy_bundle, pseudo_terminal, write_config};
 use testcontainers::{
     ImageExt as _,
     core::{CmdWaitFor, ExecCommand},
     runners::AsyncRunner as _,
 };
-use wamn_identity::nats::{BootstrapKeys, Key, bootstrap, credentials};
-use wamn_test_infrastructure::containers::{pinned_image, publish_on_loopback};
 
-fn operator(file: &mut std::fs::File) -> anyhow::Result<String> {
-    let issued_at = chrono::Utc::now().timestamp();
-    let key = |pair| Key { pair, issued_at };
-    let account = KeyPair::new_account();
-    let user = KeyPair::new_user();
-    // The public platform signer only issues STANDARD users.
-    let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
-    let claims = URL_SAFE_NO_PAD.encode(
-        json!({
-            "iat": issued_at, "iss": account.public_key(), "sub": user.public_key(),
-            "nats": {"type": "user", "version": 2, "allowed_connection_types": ["WEBSOCKET"],
-                     "subs": -1, "data": -1, "payload": -1}
-        })
-        .to_string(),
-    );
-    let signed = format!("{header}.{claims}");
-    let signature = URL_SAFE_NO_PAD.encode(account.sign(signed.as_bytes())?);
-    file.write_all(credentials(&format!("{signed}.{signature}"), &user)?.as_bytes())?;
-    let keys = BootstrapKeys {
-        root: key(KeyPair::new_operator()),
-        system: key(KeyPair::new_account()),
-        platform: key(account),
-        runtime_operator: key(KeyPair::new_user()),
-    };
-    Ok(bootstrap(keys, 1024, NonZeroU32::MIN)?.operator_include)
-}
+use wamn_test_infrastructure::containers::{pinned_image, publish_on_loopback};
 
 #[tokio::test]
 #[ignore = "requires: docker"]
@@ -54,7 +26,7 @@ async fn platform_reconnects_while_the_device_forwards_frames() -> anyhow::Resul
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let mut creds = tempfile::NamedTempFile::new_in(private.path())?;
-    let operator = operator(creds.as_file_mut())?;
+    let operator = login::operator(creds.as_file_mut())?.operator_include;
     let (ca, server, key) = https::certificates();
     let ca_file = dir.path().join("nats-ca.pem");
     std::fs::write(&ca_file, ca.pem())?;

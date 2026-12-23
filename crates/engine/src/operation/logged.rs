@@ -54,6 +54,8 @@ pub enum Settlement {
 
 #[derive(Debug)]
 pub enum SettlementError {
+    /// The backend stored the indeterminate outcome as the final answer.
+    StoredUnknown,
     Refused(Refusal),
     RolledBack(PgError),
     Completion(PgError),
@@ -166,106 +168,123 @@ pub async fn invoke(
             Ok(claim) => claim,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let (mut answer, committed) = match claim {
-            Claim::Finished(result) => {
-                if result.len() > response_bytes {
-                    return Ok(Ok(Err(response_too_large().into())));
-                }
-                (serde_json::from_str(&result)?, true)
-            }
-            Claim::InProgress => (
-                refusal("in-progress", "the operation is still running")?,
-                false,
-            ),
-            Claim::OutcomeUnknown => (unknown_outcome()?, false),
-            Claim::Conflict => {
-                let name = wamn_package::sealed_operation_reference(operation.as_str());
-                (
-                    Answer::error(&json!({
-                        "code": "idempotency_conflict",
-                        "message": format!("the key {key} repeats with another input"),
-                        "detail": {"field": key_field.unwrap_or("request_id"), "intent": format!("{name}#{key}")},
-                    }))?,
-                    false,
-                )
-            }
-            Claim::New => match backend.invoke(element).await {
-                Ok(Ok(emission)) => {
-                    port = emission.port.or(port);
-                    if emission.payload.len() > response_bytes {
-                        let _ = backend.settle(Settlement::Abandon).await;
+        let (mut answer, committed) = 'result: {
+            match claim {
+                Claim::Finished(result) => {
+                    if result.len() > response_bytes {
                         return Ok(Ok(Err(response_too_large().into())));
                     }
-                    let answer = match correlated_result(&emission.payload, id) {
-                        Ok(answer) => answer,
-                        Err(error) => {
-                            let _ = backend.settle(Settlement::Abandon).await;
-                            return Err(error);
-                        }
-                    };
-                    drop(emission.payload);
-                    let commit = answer.successful();
-                    let settlement = if commit {
-                        match encode_result(&answer, response_bytes) {
-                            Ok(result) => Settlement::Commit(result),
-                            Err(error) => {
-                                let _ = backend.settle(Settlement::Abandon).await;
-                                return Ok(Ok(Err(error.into())));
-                            }
-                        }
-                    } else {
-                        Settlement::Rollback
-                    };
-                    match backend.settle(settlement).await {
-                        Ok(()) => (answer, commit),
-                        Err(SettlementError::Refused(Refusal::OutcomeUnknown)) => {
-                            (unknown_outcome()?, false)
-                        }
-                        Err(SettlementError::RolledBack(error))
-                            if matches!(entry, Entry::Http { .. }) =>
-                        {
-                            (commit_error(&error, "the commit rolled back")?, false)
-                        }
-                        Err(SettlementError::Completion(error))
-                            if matches!(entry, Entry::Http { .. }) =>
-                        {
-                            (
-                                commit_error(&error, "the write log could not record the result")?,
-                                false,
-                            )
-                        }
-                        Err(error) => return Ok(Err(settlement_refusal(error))),
-                    }
+                    (serde_json::from_str(&result)?, true)
                 }
-                Ok(Err(error)) => {
-                    let settlement = if matches!(error, NodeError::Cancelled) {
-                        Settlement::Abandon
-                    } else {
-                        Settlement::Rollback
-                    };
-                    if let Err(error) = backend.settle(settlement).await {
-                        return Ok(Err(settlement_refusal(error)));
-                    }
-                    if single {
-                        return Ok(Ok(Err(error)));
-                    }
-                    let detail = match error {
-                        NodeError::Terminal(detail)
-                        | NodeError::Retryable(detail)
-                        | NodeError::InvalidInput(detail) => detail,
-                        NodeError::RateLimited(limited) => limited.detail,
-                        NodeError::Cancelled => return Ok(Ok(Err(error))),
-                    };
+                Claim::InProgress => (
+                    refusal("in-progress", "the operation is still running")?,
+                    false,
+                ),
+                Claim::OutcomeUnknown => (unknown_outcome()?, false),
+                Claim::Conflict => {
+                    let name = wamn_package::sealed_operation_reference(operation.as_str());
                     (
-                        Answer::error(&json!({"code":detail.code,"message":detail.message}))?,
+                        Answer::error(&json!({
+                            "code": "idempotency_conflict",
+                            "message": format!("the key {key} repeats with another input"),
+                            "detail": {"field": key_field.unwrap_or("request_id"), "intent": format!("{name}#{key}")},
+                        }))?,
                         false,
                     )
                 }
-                Err(error) => {
-                    let _ = backend.settle(Settlement::Abandon).await;
-                    return Err(error);
-                }
-            },
+                Claim::New => match backend.invoke(element).await {
+                    Ok(Ok(emission)) => {
+                        port = emission.port.or(port);
+                        if emission.payload.len() > response_bytes {
+                            if abandon(backend).await {
+                                break 'result (unknown_outcome()?, false);
+                            }
+                            return Ok(Ok(Err(response_too_large().into())));
+                        }
+                        let answer = match correlated_result(&emission.payload, id) {
+                            Ok(answer) => answer,
+                            Err(error) => {
+                                if abandon(backend).await {
+                                    break 'result (unknown_outcome()?, false);
+                                }
+                                return Err(error);
+                            }
+                        };
+                        drop(emission.payload);
+                        let commit = answer.successful();
+                        let settlement = if commit {
+                            match encode_result(&answer, response_bytes) {
+                                Ok(result) => Settlement::Commit(result),
+                                Err(error) => {
+                                    if abandon(backend).await {
+                                        break 'result (unknown_outcome()?, false);
+                                    }
+                                    return Ok(Ok(Err(error.into())));
+                                }
+                            }
+                        } else {
+                            Settlement::Rollback
+                        };
+                        match backend.settle(settlement).await {
+                            Ok(()) => (answer, commit),
+                            Err(
+                                SettlementError::StoredUnknown
+                                | SettlementError::Refused(Refusal::OutcomeUnknown),
+                            ) => (unknown_outcome()?, false),
+                            Err(SettlementError::RolledBack(error))
+                                if matches!(entry, Entry::Http { .. }) =>
+                            {
+                                (commit_error(&error, "the commit rolled back")?, false)
+                            }
+                            Err(SettlementError::Completion(error))
+                                if matches!(entry, Entry::Http { .. }) =>
+                            {
+                                (
+                                    commit_error(
+                                        &error,
+                                        "the write log could not record the result",
+                                    )?,
+                                    false,
+                                )
+                            }
+                            Err(error) => return Ok(Err(settlement_refusal(error))),
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        let settlement = if matches!(error, NodeError::Cancelled) {
+                            Settlement::Abandon
+                        } else {
+                            Settlement::Rollback
+                        };
+                        if let Err(error) = backend.settle(settlement).await {
+                            if matches!(error, SettlementError::StoredUnknown) {
+                                break 'result (unknown_outcome()?, false);
+                            }
+                            return Ok(Err(settlement_refusal(error)));
+                        }
+                        if single {
+                            return Ok(Ok(Err(error)));
+                        }
+                        let detail = match error {
+                            NodeError::Terminal(detail)
+                            | NodeError::Retryable(detail)
+                            | NodeError::InvalidInput(detail) => detail,
+                            NodeError::RateLimited(limited) => limited.detail,
+                            NodeError::Cancelled => return Ok(Ok(Err(error))),
+                        };
+                        (
+                            Answer::error(&json!({"code":detail.code,"message":detail.message}))?,
+                            false,
+                        )
+                    }
+                    Err(error) => {
+                        if abandon(backend).await {
+                            break 'result (unknown_outcome()?, false);
+                        }
+                        return Err(error);
+                    }
+                },
+            }
         };
         answer.0.insert("request_id".into(), to_raw_value(id)?);
         let range = match response.append(&answer) {
@@ -397,8 +416,16 @@ pub fn response_too_large() -> ResultSigningError {
     }
 }
 
+async fn abandon(backend: &mut impl LoggedOperation) -> bool {
+    matches!(
+        backend.settle(Settlement::Abandon).await,
+        Err(SettlementError::StoredUnknown)
+    )
+}
+
 fn settlement_refusal(error: SettlementError) -> Refusal {
     match error {
+        SettlementError::StoredUnknown => Refusal::OutcomeUnknown,
         SettlementError::Refused(refusal) => refusal,
         SettlementError::RolledBack(error) | SettlementError::Completion(error) => {
             Refusal::Postgres(error)
@@ -550,7 +577,7 @@ impl<'de> Visitor<'de> for CorrelatedResult<'_> {
     }
 }
 
-fn unknown_outcome() -> serde_json::Result<Answer> {
+pub fn unknown_outcome() -> serde_json::Result<Answer> {
     refusal(
         "outcome-unknown",
         "check the external system before sending a new key",
@@ -570,6 +597,10 @@ mod tests {
         claims: usize,
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the test replays a finished claim without awaiting any I/O"
+    )]
     impl LoggedOperation for LoggedCommand {
         fn envelope_maximum(&self) -> Option<u32> {
             Some(self.maximum)

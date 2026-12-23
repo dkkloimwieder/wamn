@@ -1,0 +1,151 @@
+//! Receive platform calls on the device login and settle every started call.
+use crate::{operation::EdgeOperation, serve::EDGE_POOL_SIZE};
+use async_nats::{Client, HeaderMap, Message, Subject, Subscriber};
+use futures_util::StreamExt as _;
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+use tokio::{sync::watch, task::JoinSet, time::Instant};
+use wamn_routes::{
+    edge_call::{
+        CONTENT_TYPE, MAX_MESSAGE_BYTES, METHOD, PATH, REMAINING_MS, STATUS, TRACEPARENT,
+        TRACESTATE, USER,
+    },
+    route_http::{HttpResponse, detailed_error_response, error_response},
+};
+
+pub(crate) struct Call {
+    pub method: String,
+    pub target: String,
+    pub user: wamn_identity_protocol::PrincipalId,
+    pub deadline: Instant,
+    pub traceparent: Option<String>,
+    pub tracestate: Option<String>,
+    pub body: bytes::Bytes,
+}
+
+fn parse(message: Message, received: Instant) -> Result<Call, HttpResponse> {
+    let invalid = |name: &str| {
+        detailed_error_response(
+            400,
+            "invalid-header",
+            None,
+            Some(serde_json::json!({"header":name})),
+        )
+    };
+    let headers = message.headers.ok_or_else(|| invalid(METHOD))?;
+    let header = |name: &'static str| {
+        let mut values = headers.get_all(name);
+        let value = values.next().ok_or_else(|| invalid(name))?;
+        if values.next().is_some() {
+            return Err(invalid(name));
+        }
+        Ok(value.as_str())
+    };
+    let ms = header(REMAINING_MS)?
+        .parse::<u64>()
+        .map_err(|_| invalid(REMAINING_MS))?;
+    let traceparent = headers.get(TRACEPARENT).map(ToString::to_string);
+    let tracestate = traceparent
+        .as_ref()
+        .and_then(|_| headers.get(TRACESTATE))
+        .map(ToString::to_string);
+    Ok(Call {
+        method: header(METHOD)?.into(),
+        target: header(PATH)?.into(),
+        user: header(USER)?.parse().map_err(|_| invalid(USER))?,
+        deadline: received + Duration::from_millis(ms.min(wamn_app::MAX_HOST_CALL_MS)),
+        traceparent,
+        tracestate,
+        body: message.payload,
+    })
+}
+
+async fn answer(client: &Client, reply: Subject, mut response: HttpResponse) {
+    // NATS/1.0, two header lines (including a three digit status), and the final CRLF.
+    const OVERHEAD: usize = b"NATS/1.0\r\n: 000\r\n: application/json\r\n\r\n".len()
+        + STATUS.len()
+        + CONTENT_TYPE.len();
+    if response.body.len() + OVERHEAD > MAX_MESSAGE_BYTES {
+        response = error_response(502, "response-too-large");
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(STATUS, response.status.to_string());
+    headers.insert(CONTENT_TYPE, "application/json");
+    if client
+        .publish_with_headers(reply, headers, response.body.into())
+        .await
+        .is_err()
+    {
+        tracing::warn!("could not answer platform call");
+    }
+}
+
+async fn refuse_busy(client: &Client, reply: Subject) {
+    answer(client, reply, error_response(503, "device-busy")).await;
+}
+
+pub(crate) async fn listen(
+    client: Client,
+    mut subscription: Subscriber,
+    operation: Arc<EdgeOperation>,
+    role: String,
+    mut stopped: watch::Receiver<bool>,
+) {
+    let mut active = JoinSet::new();
+    let mut waiting = VecDeque::<(Subject, Call)>::new();
+    let role: Arc<str> = role.into();
+    let limit = EDGE_POOL_SIZE.get();
+    loop {
+        while active.len() < limit
+            && let Some((reply, call)) = waiting.pop_front()
+        {
+            let operation = Arc::clone(&operation);
+            let client = client.clone();
+            let role = Arc::clone(&role);
+            active.spawn(async move {
+                if Instant::now() >= call.deadline {
+                    return;
+                }
+                let response = operation
+                    .platform_call(&role, call)
+                    .await
+                    .unwrap_or_else(|error| error);
+                answer(&client, reply, response).await;
+            });
+        }
+        let mut message = tokio::select! {
+            biased;
+            _ = stopped.wait_for(|done| *done) => break,
+            Some(_) = active.join_next(), if !active.is_empty() => continue,
+            message = subscription.next() => match message {
+                None => break,
+                Some(message) => message,
+            },
+        };
+        let received = Instant::now();
+        let Some(reply) = message.reply.take() else {
+            continue;
+        };
+        // async-nats includes both subjects in length.
+        if message.length > MAX_MESSAGE_BYTES + message.subject.len() + reply.len() {
+            answer(&client, reply, error_response(413, "request-too-large")).await;
+            continue;
+        }
+        waiting.retain(|(_, call)| call.deadline > received);
+        match parse(message, received) {
+            Err(error) => answer(&client, reply, error).await,
+            Ok(call) if call.deadline <= Instant::now() => {}
+            Ok(_) if waiting.len() >= limit => {
+                refuse_busy(&client, reply).await;
+            }
+            Ok(call) => waiting.push_back((reply, call)),
+        }
+    }
+    drop(subscription);
+    for (reply, call) in waiting {
+        if call.deadline > Instant::now() {
+            refuse_busy(&client, reply).await;
+        }
+    }
+    while active.join_next().await.is_some() {}
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.flush()).await;
+}

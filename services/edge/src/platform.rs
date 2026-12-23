@@ -12,6 +12,7 @@ use crate::{connection, pending::timestamp};
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
+    role: Option<String>,
     url: String,
     creds_file: PathBuf,
     ca_file: Option<PathBuf>,
@@ -21,6 +22,7 @@ pub(crate) struct Settings {
 pub(crate) struct Connection {
     url: async_nats::ServerAddr,
     options: ConnectOptions,
+    calls: Option<(String, String)>,
 }
 
 impl Settings {
@@ -50,7 +52,21 @@ impl Settings {
             !roots.is_empty(),
             "platform.ca_file or system roots required"
         );
+        let calls = self
+            .role
+            .map(|role| -> anyhow::Result<_> {
+                ensure!(
+                    role.parse::<wamn_role::RoleName>()
+                        .is_ok_and(|parsed| parsed.as_str() == role),
+                    "invalid platform.role"
+                );
+                let subject = device_subject(&creds)
+                    .context("platform.role requires one device subscription")?;
+                Ok((subject, role))
+            })
+            .transpose()?;
         let options = ConnectOptions::new()
+            .subscription_capacity(16)
             .credentials(&creds)
             .map_err(|_| {
                 anyhow::anyhow!("invalid platform.creds_file {}", self.creds_file.display())
@@ -61,8 +77,40 @@ impl Settings {
             .retry_on_initial_connect()
             .max_reconnects(None)
             .reconnect_delay_callback(move |attempt| delay(attempt, maximum));
-        Ok(Connection { url, options })
+        Ok(Connection {
+            url,
+            options,
+            calls,
+        })
     }
+}
+
+// The server verifies the signature and enforces these permissions at login.
+fn device_subject(creds: &str) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let jwt = creds
+        .split_once("-----BEGIN NATS USER JWT-----")?
+        .1
+        .trim_start()
+        .lines()
+        .next()?;
+    let bytes = URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let [subject] = claims["nats"]["sub"]["allow"].as_array()?.as_slice() else {
+        return None;
+    };
+    let subject = subject.as_str()?;
+    let mut parts = subject.split('.');
+    if parts.next()? != "edge" {
+        return None;
+    }
+    let org = parts.next()?.parse().ok()?;
+    let env = parts.next()?.parse().ok()?;
+    let project = parts.next()?.parse().ok()?;
+    let device = parts.next()?;
+    (wamn_registry::identifiers::api_service_name_is_valid(device)
+        && subject == wamn_registry::name::edge_device_subject(&org, &project, &env, device))
+    .then(|| subject.to_owned())
 }
 
 // async-nats calls this before even the first dial, and resets on success.
@@ -84,6 +132,7 @@ impl Connection {
     pub(crate) fn start(
         self,
         mut stopped: watch::Receiver<bool>,
+        operation: std::sync::Arc<crate::operation::EdgeOperation>,
     ) -> (watch::Receiver<State>, tokio::task::JoinHandle<()>) {
         let (state, status) = watch::channel(State::default());
         let task = tokio::spawn(async move {
@@ -98,9 +147,28 @@ impl Connection {
                 down(&state, "invalid platform.url".into());
                 return;
             };
+            let calls = if let Some((subject, role)) = self.calls {
+                let Ok(subscription) = client.queue_subscribe(subject, "wamn-edge".into()).await
+                else {
+                    down(&state, "subscription failed".into());
+                    return;
+                };
+                Some(tokio::spawn(crate::calls::listen(
+                    client.clone(),
+                    subscription,
+                    operation,
+                    role,
+                    stopped.clone(),
+                )))
+            } else {
+                None
+            };
             tokio::select! {
                 _ = stopped.wait_for(|done| *done) => {},
                 () = monitor(&state, &mut events) => {},
+            }
+            if let Some(calls) = calls {
+                let _ = calls.await;
             }
             let _ = client.drain().await;
         });
@@ -179,6 +247,7 @@ mod tests {
 
     fn settings(path: PathBuf) -> Settings {
         Settings {
+            role: None,
             url: "wss://example.org".into(),
             creds_file: path,
             ca_file: None,
@@ -194,6 +263,9 @@ mod tests {
         std::fs::write(file.path(), creds.as_bytes()).unwrap();
         let mut valid = settings(file.path().into());
         assert!(valid.clone().prepare().is_ok());
+        let mut missing_subject = valid.clone();
+        missing_subject.role = Some("admin".into());
+        assert!(missing_subject.prepare().is_err());
         for url in [
             "ws://host",
             "https://host",

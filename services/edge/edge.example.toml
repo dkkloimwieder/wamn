@@ -17,10 +17,6 @@ db = "/var/lib/wamn-edge/edge.db"
 max_bytes = 1073741824
 when_full = "refuse_new"
 
-[http]
-route_host = "edge.localhost"
-listen = "127.0.0.1:8080"
-
 # The device loop. Leave out this section to serve routes only.
 [device]
 connection = "scale"
@@ -77,6 +73,7 @@ max_frame = 256
 
 # Optional outbound connection. Restart the edge after replacing the credentials.
 # [platform]
+# role = "operator" # Omit to receive no calls.
 # url = "wss://wamn-nats.example.org"
 # creds_file = "/etc/wamn-edge/device.creds" # only the owner has access: mode 0400 or 0600
 # ca_file = "/etc/wamn-edge/platform-ca.pem" # optional, in addition to system roots

@@ -129,6 +129,7 @@ impl Pending {
 
     pub async fn save(
         self: &Arc<Self>,
+        writes: crate::writes::Writes,
         name: String,
         method: String,
         path: String,
@@ -191,8 +192,10 @@ impl Pending {
         };
         let pending = Arc::clone(self);
         tokio::spawn(async move {
+            writes.begin()?;
             tx.commit()
                 .await
+                .inspect_err(|_| writes.unsent())
                 .map_err(anyhow::Error::from)
                 .inspect_err(|error| log_save_error(&name, error))?;
             for (connection, count) in deleted {
@@ -488,6 +491,7 @@ mod tests {
             assert!(
                 pending
                     .save(
+                        crate::writes::Writes::default(),
                         "readings".into(),
                         "POST".into(),
                         "/counter/create".into(),
@@ -547,6 +551,7 @@ mod tests {
             let body = json!([{"request_id":id,"value":"x".repeat(size)}]).to_string();
             pending
                 .save(
+                    crate::writes::Writes::default(),
                     "readings".into(),
                     "POST".into(),
                     format!("/{id}"),

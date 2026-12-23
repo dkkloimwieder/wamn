@@ -193,9 +193,9 @@ impl Connections {
                         .as_ref()
                         .expect("sender has retry settings");
                     tokio::select! {
-                    biased;
-                    _ = stopped.wait_for(|stop|*stop)=>(),
-                    ()=pending.run(&name,&connection,retry)=>(),
+                        biased;
+                        _ = stopped.wait_for(|stop| *stop) => (),
+                        () = pending.run(&name, &connection, retry) => (),
                     }
                 })
             })
@@ -255,13 +255,20 @@ impl HostPlugin for ComponentConnections {
 
 pub(crate) fn invocation<T: Send + 'static>(
     accessor: &Accessor<T, SharedCtx>,
-) -> wash_runtime::wasmtime::Result<(Arc<ComponentConnections>, Option<InvocationExecution>)> {
+) -> wash_runtime::wasmtime::Result<(
+    Arc<ComponentConnections>,
+    Option<InvocationExecution>,
+    crate::writes::Writes,
+)> {
     accessor.with(|mut access| {
         let ctx = access.get();
         let scopes = ctx.try_get_plugin::<InvocationScopes>(INVOCATION_SCOPES_ID)?;
         Ok::<_, wash_runtime::wasmtime::Error>((
             ctx.try_get_plugin::<ComponentConnections>(COMPONENT_CONNECTIONS)?,
             scopes.execution(&ctx.component_id),
+            scopes
+                .read(&ctx.component_id, crate::writes::Writes::clone)
+                .ok_or_else(|| wash_runtime::wasmtime::Error::msg("missing write state"))?,
         ))
     })
 }
@@ -276,20 +283,25 @@ impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
         accessor: &Accessor<T, Self>,
         request: Request,
     ) -> wash_runtime::wasmtime::Result<Result<Response, Error>> {
-        let (component, execution) = invocation(accessor)?;
+        let (component, execution, writes) = invocation(accessor)?;
         let Some(execution) = execution else {
             return Ok(Err(Error::AttestationInvalid));
         };
         let deadline = direct_deadline(&execution);
         Ok(execution
-            .run(component.send(request, deadline))
+            .run(component.send(request, deadline, writes))
             .await
             .unwrap_or(Err(Error::Timeout)))
     }
 }
 
 impl ComponentConnections {
-    async fn send(&self, request: Request, deadline: Instant) -> Result<Response, Error> {
+    async fn send(
+        &self,
+        request: Request,
+        deadline: Instant,
+        writes: crate::writes::Writes,
+    ) -> Result<Response, Error> {
         let (name, binding) = self
             .bindings
             .get_key_value(&request.requirement)
@@ -343,6 +355,7 @@ impl ComponentConnections {
             }
             let headers = serde_json::to_string(&headers).expect("text headers serialize");
             let save = self.pending.save(
+                writes,
                 request.requirement,
                 request.method,
                 request.path_and_query,
@@ -366,7 +379,12 @@ impl ComponentConnections {
             });
         }
         let direct = async {
-            let response = connection.dispatch(outbound).await?;
+            let response = connection
+                .dispatch(
+                    outbound,
+                    (!read && writes.is_claimed()).then_some((&writes, deadline)),
+                )
+                .await?;
             receive(response).await
         };
         timeout_at(deadline, direct)
@@ -422,6 +440,7 @@ impl Connection {
     async fn dispatch(
         self: &Arc<Self>,
         mut outbound: hyper::Request<Vec<u8>>,
+        claim: Option<(&crate::writes::Writes, Instant)>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, (Error, String)> {
         if let Some(path) = &self.config.token_file {
             let path = Arc::clone(path);
@@ -443,17 +462,51 @@ impl Connection {
         }
         check_headers(outbound.headers(), (0, 0))
             .ok_or_else(|| (Error::Incompatible, "header limit exceeded".into()))?;
-        self.client
-            .request(outbound.map(|body| Full::new(Bytes::from(body))))
-            .await
-            .map_err(|error| {
-                let detail = if error.is_connect() {
-                    "connection-client-unavailable"
-                } else {
-                    "HTTP request failed"
-                };
-                (Error::Transport(detail.into()), cause(detail, error))
-            })
+        let mut request = outbound.map(|body| Full::new(Bytes::from(body)));
+        let result = if let Some((writes, deadline)) = claim {
+            // Hyper publishes the connection after DNS, TCP and TLS, before sending
+            // the request. Limit that phase separately, even on a short call.
+            let mut connected =
+                hyper_util::client::legacy::connect::capture_connection(&mut request);
+            let now = Instant::now();
+            let connect_by =
+                now + (deadline.saturating_duration_since(now) / 2).min(Duration::from_secs(5));
+            writes
+                .begin()
+                .map_err(|_| (Error::Timeout, "claim has ended".into()))?;
+            let send = self.client.request(request);
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                result = &mut send => {
+                    if result.is_err() && connected.connection_metadata().is_none() {
+                        writes.unsent();
+                    }
+                    result
+                }
+                timed_out = async {
+                    timeout_at(connect_by, connected.wait_for_connection_metadata())
+                        .await
+                        .is_err()
+                } => {
+                    if timed_out {
+                        writes.unsent();
+                        return Err((Error::Timeout, "HTTP connect timeout".into()));
+                    }
+                    send.await
+                }
+            }
+        } else {
+            self.client.request(request).await
+        };
+        result.map_err(|error| {
+            let detail = if error.is_connect() {
+                "connection-client-unavailable"
+            } else {
+                "HTTP request failed"
+            };
+            (Error::Transport(detail.into()), cause(detail, error))
+        })
     }
 
     fn restore(&self, row: &Saved) -> anyhow::Result<hyper::Request<Vec<u8>>> {
@@ -487,7 +540,7 @@ impl Connection {
         let Ok(request) = self.restore(row) else {
             return Delivery::Refused("invalid saved request".into());
         };
-        let response = match self.dispatch(request).await {
+        let response = match self.dispatch(request, None).await {
             Ok(response) => response,
             Err((Error::Incompatible, reason)) => return Delivery::Refused(reason),
             Err((_, reason)) => return Delivery::Down(reason),
@@ -720,6 +773,27 @@ mod tests {
     use crate::store::EdgeStore;
 
     #[tokio::test]
+    async fn a_stalled_tls_handshake_leaves_the_request_unsent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config =
+            toml::from_str(&format!("url='https://{}'", listener.local_addr().unwrap())).unwrap();
+        let connection = Arc::new(Connection::new(config).unwrap());
+        let outbound = connection.prepare("POST", "/write", Vec::new()).unwrap();
+        let writes = crate::writes::Writes::claimed();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let call = connection.dispatch(outbound, Some((&writes, deadline)));
+        tokio::pin!(call);
+        let (_peer, _) = tokio::select! {
+            accepted = listener.accept() => accepted.unwrap(),
+            _ = &mut call => panic!("write ended before connecting"),
+        };
+        tokio::time::pause();
+        assert!(matches!(call.await, Err((Error::Timeout, _))));
+        assert!(Instant::now() < deadline);
+        assert!(!writes.close());
+    }
+
+    #[tokio::test]
     async fn undeclared_connection_is_unbound_even_with_settings() {
         let directory = tempfile::tempdir().unwrap();
         let settings =
@@ -746,6 +820,7 @@ mod tests {
                     idempotency_key: None,
                 },
                 Instant::now() + Duration::from_secs(30),
+                crate::writes::Writes::default(),
             )
             .await;
         assert!(matches!(result, Err(Error::Unbound)));
@@ -799,6 +874,7 @@ mod tests {
                     idempotency_key: None,
                 },
                 Instant::now() + Duration::from_secs(1),
+                crate::writes::Writes::default(),
             )
             .await;
         assert!(matches!(result, Err(Error::AuthorityDenied)));

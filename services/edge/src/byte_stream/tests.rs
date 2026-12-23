@@ -22,11 +22,12 @@ fn deadline() -> Instant {
 async fn blocked_serial_write_times_out_and_closes_without_sending_the_rest() {
     let (controller, path) = pty::pseudo_terminal();
     rustix::fs::fcntl_setfl(&controller, rustix::fs::OFlags::NONBLOCK).unwrap();
+    let writes = crate::writes::Writes::default();
     let device = serial(path);
     let data = vec![1; MAX_BODY_BYTES];
     let controller = register(controller).unwrap();
     let end = deadline();
-    let (result, ()) = tokio::join!(device.exchange(&data, false, end), async {
+    let (result, ()) = tokio::join!(device.exchange(&writes, &data, false, end), async {
         let _ready = timeout_at(end, controller.readable())
             .await
             .unwrap()
@@ -54,17 +55,27 @@ async fn serial_reopens_the_path_after_disconnect() {
     let link = dir.path().join("port");
     let (controller, path) = pty::pseudo_terminal();
     symlink(path, &link).unwrap();
+    let writes = crate::writes::Writes::default();
     let device = serial(link.clone());
-    device.exchange(b"a", false, deadline()).await.unwrap();
+    device
+        .exchange(&writes, b"a", false, deadline())
+        .await
+        .unwrap();
     drop(controller);
     let (next, path) = pty::pseudo_terminal();
     rustix::fs::fcntl_setfl(&next, rustix::fs::OFlags::NONBLOCK).unwrap();
     let next = register(next).unwrap();
     std::fs::remove_file(&link).unwrap();
     symlink(path, &link).unwrap();
-    let error = device.exchange(b"b", false, deadline()).await.unwrap_err();
+    let error = device
+        .exchange(&writes, b"b", false, deadline())
+        .await
+        .unwrap_err();
     assert!(matches!(error.error, DeviceError::Transport(_)));
-    device.exchange(b"c", false, deadline()).await.unwrap();
+    device
+        .exchange(&writes, b"c", false, deadline())
+        .await
+        .unwrap();
     let mut received = [0];
     timeout_at(
         deadline(),
@@ -83,17 +94,18 @@ async fn waiting_for_the_serial_port_counts_against_the_deadline() {
     let (controller, path) = pty::pseudo_terminal();
     rustix::fs::fcntl_setfl(&controller, rustix::fs::OFlags::NONBLOCK).unwrap();
     let controller = register(controller).unwrap();
+    let writes = crate::writes::Writes::default();
     let device = serial(path);
     let end = deadline();
     let (answer, ()) = tokio::join!(biased;
-        device.exchange(b"a", true, end),
+        device.exchange(&writes,b"a", true, end),
         async {
             let mut first = [0];
             timeout_at(end, controller.async_io(Interest::READABLE, |mut file| file.read_exact(&mut first))).await.unwrap().unwrap();
             assert_eq!(&first, b"a");
             tokio::time::pause();
             let wait = Instant::now() + Duration::from_millis(100);
-            let failure = device.exchange(b"b", false, wait).await.unwrap_err();
+            let failure = device.exchange(&writes,b"b", false, wait).await.unwrap_err();
             assert!(matches!(failure.error, DeviceError::Timeout));
             assert!(Instant::now() >= wait);
             assert_eq!(controller.get_ref().read(&mut first).unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -107,13 +119,14 @@ async fn waiting_for_the_serial_port_counts_against_the_deadline() {
 #[tokio::test]
 async fn printer_status_before_reading_does_not_truncate_a_tcp_write() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let writes = crate::writes::Writes::default();
     let device = Device::Tcp(TcpConfig {
         address: listener.local_addr().unwrap().to_string(),
         max_frame: 4096,
     });
     let data = vec![42; MAX_BODY_BYTES];
     let end = deadline();
-    let send = device.exchange(&data, false, end);
+    let send = device.exchange(&writes, &data, false, end);
     tokio::pin!(send);
     let mut peer = tokio::select! {
         biased;

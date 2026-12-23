@@ -1,8 +1,7 @@
 //! The files of a release bundle and the document that pins them.
 //!
 //! The directory holds `edge-release.json`, the canonical serving manifest,
-//! `grants.json`, `ingress.wasm`, and `<sha256>.wasm` for each component.
-//! The edge starts the pinned `ingress.wasm` separately from the application.
+//! `grants.json`, and `<sha256>.wasm` for each component.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,10 +11,8 @@ use serde::{Deserialize, Serialize};
 pub const BUNDLE_FILE_NAME: &str = "edge-release.json";
 /// The grants file name inside a release bundle directory.
 pub const GRANTS_FILE_NAME: &str = "grants.json";
-/// The ingress guest file name inside a release bundle directory.
-pub const INGRESS_FILE_NAME: &str = "ingress.wasm";
 /// The bundle format that the edge accepts.
-pub const BUNDLE_FORMAT: u32 = 3;
+pub const BUNDLE_FORMAT: u32 = 4;
 
 /// `edge-release.json`: the format and the digest of each pinned file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +21,6 @@ pub struct EdgeBundle {
     pub format: u32,
     pub manifest: wamn_digest::Digest,
     pub grants: wamn_digest::Digest,
-    pub ingress: wamn_digest::Digest,
 }
 
 /// `grants.json`: the permissions of each role on the device.
