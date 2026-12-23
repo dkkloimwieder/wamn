@@ -77,8 +77,8 @@ describe("Users decisions", () => {
     vi.stubGlobal("fetch", fetch);
     render(() => <Shell title="WAMN" org="acme" controlSections={userSections} />);
     await screen.findByRole("table", { name: "Users" });
-    const header = screen.getByRole("button", { name: "Table controls" }).closest(".table-workspace-header-actions")!;
-    fireEvent.click(within(header as HTMLElement).getByRole("button", { name: "Invite user" }));
+    const header = screen.getByRole("button", { name: "Table controls" }).closest("header")!;
+    fireEvent.click(within(header).getByRole("button", { name: "Invite user" }));
     await screen.findByRole("heading", { name: "Invite user" });
     expect(window.location.pathname).toBe(`/${CONTROL}/invite-user`);
     expect(screen.queryByRole("table", { name: "Users" })).toBeNull();
@@ -101,7 +101,7 @@ describe("Users decisions", () => {
 
     const users = within(screen.getByRole("table", { name: "Users" }));
 
-    expect(users.getByTitle(principalId)).toBeTruthy();
+    expect(users.getByRole("img", { name: principalId }).getAttribute("title")).toBe(principalId);
     expect(users.getByRole("cell", { name: invitedUser.email })).toBeTruthy();
     expect(users.getByRole("cell", { name: "active" })).toBeTruthy();
     expect(users.getByRole("img", { name: "No" })).toBeTruthy();
@@ -193,12 +193,7 @@ describe("Users decisions", () => {
     renderControl(`users/${principalId}`, userSections, fetch);
     fireEvent.click(await screen.findByRole("button", { name: "Deactivate user" }));
     expect(await screen.findByRole("alert")).toBeTruthy();
-    expect(
-      screen
-        .getByText(/^State:/)
-        .textContent?.split(":")[1]
-        ?.trim(),
-    ).toBe("active");
+    expect(screen.getByLabelText("State").textContent).toBe("active");
     expect(screen.queryByRole("button", { name: "Activate user" })).toBeNull();
   });
 });
@@ -241,7 +236,7 @@ describe("User decisions", () => {
       return completed({ ...request.value, member: true }, request.request_id);
     };
     renderControl(`users/${principalId}`, userSections, fetch, mine);
-    await screen.findByRole("heading", { name: invitedUser.display_name });
+    await screen.findByRole("heading", { level: 1, name: invitedUser.display_name });
     if (orgAdmin) {
       fireEvent.click(screen.getByRole("link", { name: "Project access" }));
       const initial = within(await screen.findByRole("table", { name: "Project access" }));
@@ -290,10 +285,12 @@ describe("User decisions", () => {
     const writes: { path: string; value: unknown }[] = [];
     let envs: string[] = [];
     let projectAdmin = false;
+    let unavailable = false;
     const transportFetch: typeof globalThis.fetch = async (url, init) => {
       const { pathname: path, searchParams } = new URL(String(url), "http://localhost");
       calls.push(path);
       if (path.endsWith(user.access.route.template)) {
+        if (unavailable) return new Response(null, { status: 503 });
         expect(searchParams.get("principal_id")).toBe(JSON.stringify(principalId));
         const projects: UserAccessResult["projects"] = [
           {
@@ -326,13 +323,9 @@ describe("User decisions", () => {
     };
     renderControl(`users/${principalId}`, userSections, transportFetch);
     await screen.findByRole("heading", { name: invitedUser.display_name });
+    expect(document.title).toContain(invitedUser.display_name);
     expect(screen.getByText(invitedUser.email)).toBeTruthy();
-    expect(
-      screen
-        .getByText(/^State:/)
-        .textContent?.split(":")[1]
-        ?.trim(),
-    ).toBe("active");
+    expect(screen.getByLabelText("State").textContent).toBe("active");
     expect(screen.getByTitle(principalId)).toBeTruthy();
     expect(screen.queryByRole("table")).toBeNull();
     const before = calls.length;
@@ -343,7 +336,7 @@ describe("User decisions", () => {
     const row = within(table.querySelector<HTMLElement>('tr[data-row="gadgets"]')!);
     expect(row.getByRole("cell", { name: invitedUser.display_name })).toBeTruthy();
     expect(row.getByRole("cell", { name: invitedUser.email })).toBeTruthy();
-    expect(row.getByTitle(principalId)).toBeTruthy();
+    expect(row.getByRole("img", { name: principalId }).getAttribute("title")).toBe(principalId);
     expect(row.getAllByRole("img", { name: "No" })).toHaveLength(2);
     expect(calls.slice(before)).toEqual([user.access.route.template]);
     fireEvent.click(within(table).getByRole("link", { name: "widgets" }));
@@ -388,13 +381,15 @@ describe("User decisions", () => {
       expect(observed).toHaveProperty(["3", "value", "project"], "widgets");
       expect(observed).toHaveProperty(["3", "value", "env"], "dev");
     }
+
+    unavailable = true;
+    fireEvent.click(screen.getByRole("link", { name: invitedUser.display_name }));
+    await screen.findByRole("alert");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(principalId.slice(0, 8));
   });
   it("shows the missing page when a grant link names an invalid user", async () => {
-    renderControl(
-      "users/invalid-id/memberships/grant",
-      userSections,
-      async () =>
-        Response.json({ error: { code: "schema-invalid", data: { pointer: "/0/principal_id" } } }, { status: 400 }),
+    renderControl("users/invalid-id/memberships/grant", userSections, async () =>
+      Response.json({ error: { code: "schema-invalid", data: { pointer: "/0/principal_id" } } }, { status: 400 }),
     );
     await screen.findByRole("heading", { name: "No page here" });
     expect(screen.queryByRole("button", { name: "Grant membership" })).toBeNull();

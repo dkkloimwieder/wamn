@@ -21,7 +21,7 @@ export function EnvironmentTiles(props: { status?: EnvStatusResult; error?: stri
     return { ready, notReady: entries.length - ready };
   });
   return (
-    <TileRow role="region" aria-label="Environment status">
+    <TileRow gap="layout" minPanelWidth="14rem" role="region" aria-label="Environment status">
       <StatusTile
         label={controlFields.status.rollout.title}
         value={

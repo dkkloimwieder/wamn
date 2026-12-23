@@ -1,7 +1,7 @@
 import { createSignal, For, Show, untrack } from "solid-js";
 import { FieldError } from "@wfe/components/fields";
 import { envRoutes, project, type EnvListResultEnvs, type EnvStatusResult } from "./control-client";
-import { Page, RecordLink } from "./page";
+import { RecordLink } from "./page";
 import { value } from "./outcome";
 import { createLoad } from "./records";
 import { EnvironmentTiles } from "./status-tiles";
@@ -23,10 +23,10 @@ export function ControlHome(props: ScreenProps) {
       if (current()) setProjects(names);
     });
   return (
-    <Page title="Control">
+    <>
       <Show when={trouble()}>{(message) => <FieldError role="alert">{message()}</FieldError>}</Show>
       <For each={projects()}>{(name) => <ProjectStatus screen={props} project={name} />}</For>
-    </Page>
+    </>
   );
 }
 

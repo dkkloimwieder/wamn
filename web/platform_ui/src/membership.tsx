@@ -32,6 +32,7 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
         if (current()) setMissing(true);
         return;
       }
+      if (current()) props.reportPrincipal?.(result.user);
       choices = result.projects
         .filter((entry) => entry.state === "active")
         .map((entry) => ({ name: entry.project, envs: entry.envs.map((env) => env.name) }));
@@ -60,7 +61,7 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
     },
   });
   return (
-    <Page title="Grant membership">
+    <Page>
       <Show when={missing()}>
         <MissingPage />
       </Show>
@@ -70,6 +71,7 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
           description={
             {
               id: "grant-membership",
+              layout: { columns: 2 },
               fields: [
                 ...(!props.params.principal
                   ? [

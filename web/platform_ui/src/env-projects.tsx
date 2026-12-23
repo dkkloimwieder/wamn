@@ -1,5 +1,6 @@
 import { createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
-import { AlertDialog } from "@wfe/components";
+import { iconEllipsis } from "@wfe/components/icons";
+import { Icon, DropdownMenu, AlertDialog, FormActions, FormSection } from "@wfe/components";
 import { Button, FieldError, Input } from "@wfe/components/fields";
 import { DashboardPanel } from "@wfe/components/layout";
 import { createForm, type FormRowErrors } from "@wfe/form";
@@ -71,15 +72,17 @@ function ProjectForm(props: {
     },
     onSubmit: async (input) => {
       const cadence = input.cadence.trim();
-      const apps = Object.fromEntries(input.apps.map((app) => {
-        const name = app.name.trim();
-        const clientPackage = app.package.trim();
-        const web = app.web.trim();
-        const selection = entry && Object.hasOwn(entry.apps, app.id) ? { ...entry.apps[app.id] } : {};
-        if (clientPackage && web) selection.client = { package: clientPackage, web };
-        else delete selection.client;
-        return [name, selection];
-      }));
+      const apps = Object.fromEntries(
+        input.apps.map((app) => {
+          const name = app.name.trim();
+          const clientPackage = app.package.trim();
+          const web = app.web.trim();
+          const selection = entry && Object.hasOwn(entry.apps, app.id) ? { ...entry.apps[app.id] } : {};
+          if (clientPackage && web) selection.client = { package: clientPackage, web };
+          else delete selection.client;
+          return [name, selection];
+        }),
+      );
       props.onSave({
         ...entry,
         name: input.name,
@@ -96,43 +99,58 @@ function ProjectForm(props: {
       return { ok: true };
     },
   });
+  const title = entry ? `Edit ${entry.name}` : "Add project";
   return (
-    <FormView
-      description={{
-        id: "environment-project",
-        title: entry ? `Edit ${entry.name}` : "Add project",
-        fields: [
-          { field: "name", label: "Project", control: "select" },
-          { field: "instances", label: "Instances", control: "number", empty: "undefined" },
-          { field: "storage", label: "Storage", control: "text" },
-          { field: "cpu", label: "CPU", control: "text" },
-          { field: "memory", label: "Memory", control: "text" },
-          { field: "cadence", label: "Backup cadence", control: "text" },
-          { field: "retention", label: "Backup retention", control: "text" },
+    <FormSection label={title} framed>
+      <FormView
+        aria-label={title}
+        description={
           {
-            field: "apps", label: "Applications", control: "repeat",
+            id: "environment-project",
+            layout: {
+              fieldColumns: [
+                ["name", "instances", "storage", "cpu"],
+                ["memory", "cadence", "retention"],
+              ],
+            },
             fields: [
-              { field: "name", label: "Application name", control: "text" },
-              { field: "package", label: "Client package", control: "text" },
-              { field: "web", label: "Client release digest", control: "text" },
+              { field: "name", label: "Project", control: "select" },
+              { field: "instances", label: "Instances", control: "number", empty: "undefined" },
+              { field: "storage", label: "Storage", control: "text" },
+              { field: "cpu", label: "CPU", control: "text" },
+              { field: "memory", label: "Memory", control: "text" },
+              { field: "cadence", label: "Backup cadence", control: "text" },
+              { field: "retention", label: "Backup retention", control: "text" },
+              {
+                field: "apps",
+                label: "Applications",
+                control: "repeat",
+                fields: [
+                  { field: "name", label: "Application name", control: "text" },
+                  { field: "package", label: "Client package", control: "text" },
+                  { field: "web", label: "Client release digest", control: "text" },
+                ],
+              },
             ],
+            submit: { id: "save", label: "Save project" },
+            actions: [{ id: "cancel", label: "Cancel", variant: "ghost" }],
+          } as const satisfies FormDescription<typeof defaults>
+        }
+        messages={{ addRow: "Add application", removeRow: "Remove application" }}
+        bindings={{
+          form,
+          choices: { name: () => props.choices.map((name) => ({ value: name, label: name })) },
+          disabled: (field) => field === "name" && !!entry,
+          repeated: {
+            apps: {
+              rowKey: (row) => row.id,
+              createRow: () => ({ id: crypto.randomUUID(), name: "", package: "", web: "" }),
+            },
           },
-        ],
-        submit: { id: "save", label: "Save project" },
-        actions: [{ id: "cancel", label: "Cancel", variant: "ghost" }],
-      } as const satisfies FormDescription<typeof defaults>}
-      messages={{ addRow: "Add application", removeRow: "Remove application" }}
-      bindings={{
-        form,
-        choices: { name: () => props.choices.map((name) => ({ value: name, label: name })) },
-        disabled: (field) => field === "name" && !!entry,
-        repeated: { apps: {
-          rowKey: (row) => row.id,
-          createRow: () => ({ id: crypto.randomUUID(), name: "", package: "", web: "" }),
-        } },
-        actions: { cancel: { run: props.onCancel } },
-      }}
-    />
+          actions: { cancel: { run: props.onCancel } },
+        }}
+      />
+    </FormSection>
   );
 }
 
@@ -151,7 +169,7 @@ export function EnvironmentProjects(props: {
   const [editor, setEditor] = createSignal<{ entry?: EnvProject; choices: readonly string[] }>();
   const [busy, setBusy] = createSignal(false);
   const [needsReload, setNeedsReload] = createSignal(false);
-  const [confirmation, setConfirmation] = createSignal<string>();
+  const [confirmation, setConfirmation] = createSignal<{ name: string; data: boolean }>();
   const [typedName, setTypedName] = createSignal("");
   const [job, setJob] = createSignal<{ id: string; project: string; afterSuccess: () => Promise<void> }>();
   const installed = (name: string) => document()?.projects.some((entry) => entry.name === name);
@@ -182,7 +200,8 @@ export function EnvironmentProjects(props: {
     try {
       const list = value(await project.list(props.transport, [{}], options)).projects;
       if (!active()) return;
-      const choices = list.filter((entry) => entry.active && !projects().some(({ name }) => name === entry.name))
+      const choices = list
+        .filter((entry) => entry.active && !projects().some(({ name }) => name === entry.name))
         .map((entry) => entry.name);
       if (choices.length) setEditor({ choices });
       else setTrouble("There are no other active projects to add.");
@@ -217,131 +236,223 @@ export function EnvironmentProjects(props: {
     const draft = projects();
     const first = draft[0];
     if (needsReload() || !saved || !first) return;
-    void start(first.name, async () => value(await envRoutes.configure(props.transport, [{
-      project: first.name, env: props.env, app: null, document: { ...saved, projects: draft },
-    }], options)), async () => {
-      await refresh();
-      if (active()) setChanges(new Map());
-    });
+    void start(
+      first.name,
+      async () =>
+        value(
+          await envRoutes.configure(
+            props.transport,
+            [
+              {
+                project: first.name,
+                env: props.env,
+                app: null,
+                document: { ...saved, projects: draft },
+              },
+            ],
+            options,
+          ),
+        ),
+      async () => {
+        await refresh();
+        if (active()) setChanges(new Map());
+      },
+    );
   };
   const remove = (name: string, data: boolean) => {
-    void start(name, async () => value(await projectEnv.deactivate(props.transport, [{
-      project: name, env: props.env, data,
-    }], options)), async () => {
-      setNeedsReload(true);
-      discard(name);
-      await refresh();
-    });
+    void start(
+      name,
+      async () =>
+        value(
+          await projectEnv.deactivate(
+            props.transport,
+            [
+              {
+                project: name,
+                env: props.env,
+                data,
+              },
+            ],
+            options,
+          ),
+        ),
+      async () => {
+        setNeedsReload(true);
+        discard(name);
+        await refresh();
+      },
+    );
   };
 
   return (
-    <DashboardPanel role="region" aria-label="Projects in this environment">
-      <h2>Projects in this environment</h2>
-      <Show when={trouble()}>
-        {(message) => <FieldError role="alert">{message()}</FieldError>}
+    <DashboardPanel role="region" title="Projects in this environment">
+      <Show when={trouble()}>{(message) => <FieldError role="alert">{message()}</FieldError>}</Show>
+      <Show when={!document() && !trouble()}>
+        <p role="status">Loading environment document.</p>
       </Show>
-      <Show when={!document() && !trouble()}><p role="status">Loading environment document.</p></Show>
       <Show when={!document() && trouble()}>
         <Button onClick={() => run(refresh)}>Retry</Button>
       </Show>
       <Show when={document()}>
         <Records
-          id="environment-projects"
+          alignment={{ instances: "right" }}
+          embedded
+          create={{ label: "Add project", run: () => void add(), disabled: busy() || !!editor() }}
           title="Projects"
           rows={projects()}
           rowKey={(entry) => entry.name}
-          refresh={() => busy() ? undefined : refresh()}
+          refresh={() => (busy() ? undefined : refresh())}
           columns={[
-            { id: "name", header: "Project", accessorKey: "name" },
-            { id: "instances", header: "Instances", accessorFn: (entry) => entry.database.instances },
-            { id: "storage", header: "Storage", accessorFn: (entry) => entry.database.storage },
-            { id: "cpu", header: "CPU", accessorFn: (entry) => entry.database.cpu },
-            { id: "memory", header: "Memory", accessorFn: (entry) => entry.database.memory },
-            { id: "cadence", header: "Backup cadence", accessorFn: (entry) => entry.database.backup?.cadence },
-            { id: "retention", header: "Backup retention", accessorFn: (entry) => entry.database.backup?.retention },
-            { id: "apps", header: "Applications", accessorFn: (entry) => Object.keys(entry.apps).join(", ") },
-            { id: "actions", header: "Actions" },
+            { id: "name", size: 125, header: "Project", accessorKey: "name" },
+            { id: "instances", size: 85, header: "Instances", accessorFn: (entry) => entry.database.instances },
+            { id: "storage", size: 85, header: "Storage", accessorFn: (entry) => entry.database.storage },
+            { id: "cpu", size: 60, header: "CPU", accessorFn: (entry) => entry.database.cpu },
+            { id: "memory", size: 80, header: "Memory", accessorFn: (entry) => entry.database.memory },
+            {
+              id: "cadence",
+              size: 130,
+              header: "Backup cadence",
+              accessorFn: (entry) => entry.database.backup?.cadence,
+            },
+            {
+              id: "retention",
+              size: 130,
+              header: "Backup retention",
+              accessorFn: (entry) => entry.database.backup?.retention,
+            },
+            {
+              id: "apps",
+              size: 135,
+              header: "Applications",
+              accessorFn: (entry) => Object.keys(entry.apps).join(", "),
+            },
+            { id: "actions", size: 64, header: "Actions" },
           ]}
-          cells={{ actions: ({ row }) => (
-            <div class="ui-form-actions">
-              <Button disabled={busy() || !!editor()} onClick={() => setEditor({ entry: row, choices: [row.name] })}>
-                Edit
-              </Button>
-              <Show when={installed(row.name)} fallback={
-                <Button disabled={busy() || !!editor()} onClick={() => discard(row.name)}>Discard project</Button>
-              }>
-                <Button disabled={busy() || !!editor()} onClick={() => remove(row.name, false)}>
-                  Remove from environment
-                </Button>
-                <Button disabled={busy() || !!editor()} onClick={() => {
-                  setTypedName("");
-                  setConfirmation(row.name);
-                }}>
-                  Remove and delete data
-                </Button>
-              </Show>
-            </div>
-          ) }}
+          cells={{
+            actions: (cell) => (
+              <DropdownMenu>
+                <DropdownMenu.Trigger
+                  aria-label={`Actions for ${cell.row.name}`}
+                  kind="icon"
+                  variant="ghost"
+                  disabled={busy() || !!editor()}
+                >
+                  <Icon glyph={iconEllipsis} />
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content>
+                    <DropdownMenu.Item onSelect={() => setEditor({ entry: cell.row, choices: [cell.row.name] })}>
+                      Edit
+                    </DropdownMenu.Item>
+                    <Show
+                      when={installed(cell.row.name)}
+                      fallback={
+                        <DropdownMenu.Item onSelect={() => discard(cell.row.name)}>Discard project</DropdownMenu.Item>
+                      }
+                    >
+                      <DropdownMenu.Item onSelect={() => setConfirmation({ name: cell.row.name, data: false })}>
+                        Remove from environment
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item
+                        onSelect={() => {
+                          setTypedName("");
+                          setConfirmation({ name: cell.row.name, data: true });
+                        }}
+                      >
+                        Remove and delete data
+                      </DropdownMenu.Item>
+                    </Show>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu>
+            ),
+          }}
         />
-        <div class="ui-form-actions">
-          <Button disabled={busy() || !!editor()} onClick={() => void add()}>Add project</Button>
-          <Button disabled={busy() || !!editor() || needsReload() || projects().length === 0} onClick={apply}>Apply</Button>
-        </div>
+        <FormActions align="start">
+          <Button disabled={busy() || !!editor() || needsReload() || projects().length === 0} onClick={apply}>
+            Apply
+          </Button>
+        </FormActions>
         <Show when={projects().length === 0}>
           <p>Add a project before applying. An environment document requires at least one project to apply.</p>
         </Show>
         <Show when={editor()} keyed>
-          {(selected) => <ProjectForm
-            {...selected}
-            onCancel={() => setEditor(undefined)}
-            onSave={(entry) => {
-              setChanges(new Map(changes()).set(entry.name, entry));
-              setEditor(undefined);
-            }}
-          />}
+          {(selected) => (
+            <ProjectForm
+              {...selected}
+              onCancel={() => setEditor(undefined)}
+              onSave={(entry) => {
+                setChanges(new Map(changes()).set(entry.name, entry));
+                setEditor(undefined);
+              }}
+            />
+          )}
         </Show>
       </Show>
-      <AlertDialog open={!!confirmation()} onOpenChange={(open) => { if (!open) setConfirmation(undefined); }}>
+      <AlertDialog
+        open={!!confirmation()}
+        onOpenChange={(open) => {
+          if (!open) setConfirmation(undefined);
+        }}
+      >
         <AlertDialog.Portal>
           <AlertDialog.Overlay />
           <AlertDialog.Content>
-            <AlertDialog.Title>Remove {confirmation()} and delete its data?</AlertDialog.Title>
-            <AlertDialog.Description>Type the project name to confirm permanent data deletion.</AlertDialog.Description>
-            <label>
-              Project name
-              <Input value={typedName()} onInput={(event) => setTypedName(event.currentTarget.value)} />
-            </label>
-            <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
-            <AlertDialog.Action disabled={typedName() !== confirmation()} onClick={() => {
-              const name = confirmation();
-              if (!name || typedName() !== name) return;
-              setConfirmation(undefined);
-              remove(name, true);
-            }}>
-              Delete data
-            </AlertDialog.Action>
+            <Show when={confirmation()} keyed>
+              {(action) => (
+                <>
+                  <AlertDialog.Title>
+                    Remove {action.name} {action.data ? "and delete its data" : "from environment"}?
+                  </AlertDialog.Title>
+                  <AlertDialog.Description>
+                    {action.data
+                      ? "Type the project name to confirm permanent data deletion."
+                      : "The project will stop running in this environment. Its data will stay."}
+                  </AlertDialog.Description>
+                  <Show when={action.data}>
+                    <label>
+                      Project name
+                      <Input value={typedName()} onInput={(event) => setTypedName(event.currentTarget.value)} />
+                    </label>
+                  </Show>
+                  <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+                  <AlertDialog.Action
+                    disabled={action.data && typedName() !== action.name}
+                    onClick={() => {
+                      if (action.data && typedName() !== action.name) return;
+                      setConfirmation(undefined);
+                      remove(action.name, action.data);
+                    }}
+                  >
+                    {action.data ? "Delete data" : "Remove from environment"}
+                  </AlertDialog.Action>
+                </>
+              )}
+            </Show>
           </AlertDialog.Content>
         </AlertDialog.Portal>
       </AlertDialog>
       <Show when={job()} keyed>
-        {(submitted) => <JobStatus
-          transport={props.transport}
-          target={{ env: props.env, project: submitted.project }}
-          job={submitted.id}
-          status={envRoutes.operationStatus}
-          onDone={async (error, state) => {
-            try {
-              if (state === "succeeded") {
-                await submitted.afterSuccess();
-                if (active()) props.onChanged();
-              } else if (error) setTrouble(error);
-            } catch (failure) {
-              if (active()) setTrouble(errorMessage(failure));
-            } finally {
-              if (active()) setBusy(false);
-            }
-          }}
-        />}
+        {(submitted) => (
+          <JobStatus
+            transport={props.transport}
+            target={{ env: props.env, project: submitted.project }}
+            job={submitted.id}
+            status={envRoutes.operationStatus}
+            onDone={async (error, state) => {
+              try {
+                if (state === "succeeded") {
+                  await submitted.afterSuccess();
+                  if (active()) props.onChanged();
+                } else if (error) setTrouble(error);
+              } catch (failure) {
+                if (active()) setTrouble(errorMessage(failure));
+              } finally {
+                if (active()) setBusy(false);
+              }
+            }}
+          />
+        )}
       </Show>
     </DashboardPanel>
   );

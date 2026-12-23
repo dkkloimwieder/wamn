@@ -41,13 +41,14 @@ const ORG_ADMIN = {
 export function identity(signedIn: boolean, control = ORG_ADMIN) {
   const state = {
     signedIn,
+    userId: "00000000-0000-4000-8000-0000000000a1",
     calls: [] as string[],
     queries: [] as Record<string, string>[],
   };
   const times = () =>
     new Response(
       JSON.stringify({
-        sub: "00000000-0000-4000-8000-0000000000a1",
+        sub: state.userId,
         expires_at: Date.now() / 1000 + 3600,
         login_expires_at: Date.now() / 1000 + 86400,
       }),
