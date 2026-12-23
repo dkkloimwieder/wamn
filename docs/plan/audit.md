@@ -155,8 +155,8 @@ Epic 8 of the repository plan: W1 to W13, with W12 undecided and the W13 entries
 
 | Work | State |
 | --- | --- |
-| Close the beads of ended benchmark work without building them: `wamn-3sm0g.4`, `wamn-n4djy`, `wamn-nyxyq`, `wamn-hf2pd`. | The benchmarks ended and the cluster is gone. Each closes as cancelled, not as fixed. `wamn-jmxbl` is a NATS readiness fault, not a rerun; it stays open under group E. |
-| Close the reader beads whose mechanism was removed in Part 4: `wamn-v6ybm`, `wamn-mesgc`, `wamn-xmzsc`, `wamn-8cqa6`. | Each is checked against the removal commit before it closes (NV). |
+| Close the beads of ended benchmark work without building them: `wamn-3sm0g.4`, `wamn-n4djy`, `wamn-nyxyq`, `wamn-hf2pd`. | Closed 2026-12-23 as cancelled. The benchmarks ended and the cluster is gone. `wamn-n4djy`, `wamn-nyxyq` and `wamn-hf2pd` were already closed as done, and a note records the decision. `wamn-226u4` (reader speed) is P3 and waits for the next GKE benchmark. `wamn-jmxbl` is a NATS readiness fault, not a rerun; it stays open under group E. |
+| Close the reader beads whose mechanism was removed in Part 4: `wamn-v6ybm`, `wamn-mesgc`, `wamn-xmzsc`, `wamn-8cqa6`. | Closed 2026-12-23. The removal commit is `7333561ff` (F): no stop marker, no duplicate checks, no writer claim. `wamn-8cqa6` closes as the documented contract: at least once, no order, duplicates of any age. |
 | Four epics from before the restructure are still open: `wamn-eulfr`, `wamn-twc6y`, `wamn-ywb0`, `wamn-s43x`. | The owner says close or keep. |
 | The repository plan's "epic not set" entries in T16: reserved table names, late NATS resolver writes, journey observer key, guest pins in root checks, runtime operator start order. The three authority entries are in group B. | Open. Each is filed as a bead if it is not one. |
 | Toolchain and lint beads: `wamn-dkh2e` (the pin is already 1.100.1, F), `wamn-nmy6e`, `wamn-m4mga`, `wamn-5soii`, `wamn-2z0am`. | Open. |
@@ -720,6 +720,15 @@ A status change is an admin turning a project or an environment on or off.
 - Retain the current INSERT/UPDATE/DELETE scope: `CDC_PUBLISH` excludes TRUNCATE, and an unexpected frame is logged and not published as a row event. Stored generated columns are currently omitted under PostgreSQL 18's default publication setting. Record whether the selected model contract needs them; any generated replica-identity column must be published for UPDATE/DELETE. Do not imply complete generated-column coverage or universally enable it without that decision. [D17]
 - Coordinate producer and consumer activation and the treatment of retained old-format events. Current envelopes reject unknown fields; an old consumer cannot consume the proposed new fields. A future decoder's behavior on old records is not yet implemented. Follow the greenfield policy with an explicit retained-history treatment and deployment check, not an automatic stream purge or a permanent dual decoder by default. This is shared with decision 18, outside Part 4's preserved wire contract. [D17]
 
+**Owner decisions 2026-12-23.** These rule where the text above differs. Built on branch `event-format` (`wamn-g4zid.3`).
+
+- `key` holds the primary key columns and nothing else: the new key on insert, the previous key on update and delete.
+- The primary key comes from the key flags of the `Relation` frame with the default identity. With `REPLICA IDENTITY FULL` the reader reads it from the catalog after each `Relation` frame. If a key column is not in the row, the reader fails and names the table.
+- Capture accepts the default identity and FULL. The deploy refuses `USING INDEX`. A `wamn.k` setting for FULL is not part of this work.
+- `old` is on the event only with FULL.
+- `__wamn_nope` in a column means that the value was not sent. It does not mean NULL or changed. A real text with the same value looks the same. This settles DES-21 and the collision contract: the ambiguity is accepted and documented.
+- There is no second decoder and no migration of stored events. A message in the old format ends delivery with an error.
+
 ### 18. `history_actor` (slice 7 WF-01, NEW-6)
 
 **Ruled.** The CDC reader puts the user on the event. `history_actor` is deleted.
@@ -737,6 +746,13 @@ A status change is an admin turning a project or an environment on or off.
 **Coupled implementation.** Scalar depth must replace the run/root-dependent representation throughout admission, durable storage, lease recovery and invocation propagation in this same change. The live DDL is `deploy/sql/project/0001_initial.sql`: its causation checks, lineage trigger and root index belong with `run_store` admission/lease decoding, the queue query, `Workload::admit`, `matching`'s depth limit and the transaction context. `decode_selected_lease` currently constructs causation only when root and depth are present; it does not itself assign zero. Removing only the message fields would leave an incompatible persistence/recovery path. Preserve the workflow's own `run_id`, leases and idempotency; removing CDC source/root identifiers does not remove execution identity. [D19]
 
 Keep the increment convention explicit. With the current boundary, a source event at depth 15 admits a run at depth 16; lease recovery retains 16, and a subsequent event at depth 16 is refused. Cover that path without source/root identifiers in the changed message. An obsolete all-or-none SQL check or missing root must neither reject valid scalar depth nor erase it. This is a future-change integration requirement, not a demonstrated failure of the current consistently run/root-based format. [D19]
+
+**Owner decisions 2026-12-23.** Built on branch `event-format` (`wamn-g4zid.3`).
+
+- The event carries `actor` and `depth`. It carries no run and no root.
+- The run ID stays inside the host for logs and leases. A workflow run stores only the depth.
+- Built-in Data change conditions are deleted. A workflow gets every event of its model and operations, and its input is the whole event.
+- A message that can never be admitted ends delivery and logs one error with the subject and the message ID. A storage fault is delivered again.
 
 ### 19. `user.disable` (slice 4 CP-03)
 
@@ -775,7 +791,7 @@ Keep the increment convention explicit. With the current boundary, a source even
 | Slice 5 AC-03 | A public file copy carries its real Content-Type and `Content-Disposition: attachment`. | Not built. Also stops uploaded HTML from rendering on the public host (I). |
 | Slice 6 WP-04 | A Content-Security-Policy on platform UI pages only. | Not built. |
 | Slice 6 WP-01 | The web proxy refuses unlisted `/password/*` paths. No browser `logout-all`. | Not built. |
-| Design DES-21 | The placeholder for a missing value is `__wamn_nope`. | Not in code. |
+| Design DES-21 | The placeholder for a missing value is `__wamn_nope`. | Built with decision 17 on branch `event-format`. |
 
 ### 23. Control assumes one pod
 
@@ -968,6 +984,8 @@ This is the owner's target subject form, **not a published compatibility contrac
 - The host creates the consumers, and the service in the workload pulls and calls the handler. A component that listens to both kinds gets one consumer for each stream (I: a NATS consumer belongs to one stream; NATS docs not opened).
 - Rulings this replaces: a handler names only a model of its own package, and one handler per package, model and operation (2026-11-17); one consumer per component and model (2026-11-21). If the proposed body form is confirmed, it also replaces the Topic body as bytes and the `json` or `bytes` setting on the workflow Topic entry (2026-11-21).
 - Unchanged intent: Topic has its own stream, publishing uses the stock call, and delivery is at least once with no ordering guarantee. Consumer ownership, acknowledgment and failure behavior remain part of the incomplete workflow/handler design; this audit does not mark them ready. Diagnostics from handlers use decision 8 and are not acknowledgments.
+
+**Owner decision 2026-12-23.** The Data change subject is `evt.<org>.<env>.<project>.<package>.<model>.<op>`. The package owns the model, so the subject needs no owning application for a shared or base package. This settles the open ownership point for Data change subjects. Handlers in application code and topics are not started.
 
 ### 26. Operational configuration without a product build
 
@@ -1271,14 +1289,14 @@ Section 27 records the capture rulings as well as the no-ordering ruling. Implem
 | 14 | Slice 4 CP-02 and OAuth completion | Implement the management transaction-cookie/proxy contract; settle CLI handoff and concurrent-flow lifetime. Preserve the accepted interrupted-flow key-rotation policy. |
 | 15 | Slice 4 CI-08, V-1; slice 6 NEW-1 | None. |
 | 16 | Slice 4 CP-01 | None. |
-| 17 | Slice 7 NEW-5, NEW-2, WF-01 part 2, NEW-4 | Build with 18 after coordinating with Part 4; include strict-shrink, cross-image trimming. Settle schema-consistent PK metadata, supported identity/generated-column combinations, the marker ambiguity and retained-format treatment. |
-| 18 | Slice 7 WF-01 part 1, NEW-6 | Actor/depth direction settled. Implement scalar depth consistently through durable admission, recovered leases and the loop guard, coupled to 17 and its format cutover. |
+| 17 | Slice 7 NEW-5, NEW-2, WF-01 part 2, NEW-4 | None. Ruled 2026-12-23 and built with 18 on branch `event-format`. |
+| 18 | Slice 7 WF-01 part 1, NEW-6 | None. Ruled 2026-12-23 and built with 17 on branch `event-format`. |
 | 19 | Slice 4 CP-03 | None. |
 | 21 | Slice 6 WP-10, V-1 | Confirm whether apps sharing an environment hostname are mutually trusted; separate app origins are outside this admin-origin fix. |
 | 22 | Small items | None. |
 | 23 | Added in the walk | A read of control and the web proxy for two pods. |
 | 24 | Integration structure/state and connection diagnostics | Shared logging replaces SQL logging. Preserve transactional state. The 24.6 platform-table list stands (owner, 2026-12-12). |
-| 25 | Added 2026-12-10 | Five proposed handler points; authoritative app mapping for shared packages; effective model uniqueness and delivery ownership. |
+| 25 | Added 2026-12-10 | Five proposed handler points; delivery ownership. The package in the Data change subject settles the mapping for shared packages (2026-12-23). |
 | 26 | Operational configuration independent of product builds | Initial scope: DB tuning/input, one consistent resolution, effective config hash and reliable retry. Revision/provenance machinery deferred. Remains outside the current PG19/CDC block. |
 | 27 | CDC ordering dropped; capture by listed tables in the publication, a fixed capture setting, capture for the project's life and PostgreSQL 19 first are settled | Group A of "Plan of work": the run, the owner's ruling on its faults, the capture window test, then the rest of DEP-02; stop and report. No PG18 publication work, new revision framework or workflow change. |
 
