@@ -16,7 +16,8 @@ To include `old` in update and delete [events](architecture/platform-services.md
 For example, use `ALTER TABLE shop.orders REPLICA IDENTITY FULL;`.
 PostgreSQL writes the previous row to its write-ahead log, increasing log volume and event size.
 Use `REPLICA IDENTITY DEFAULT` to return to key-only identification.
-Both settings require a primary key for capture. Deployment refuses `USING INDEX` and `NOTHING`.
+Both settings require a primary key for capture. A captured table's primary key cannot include generated columns. Deployment refuses `USING INDEX` and `NOTHING`.
+With `FULL`, let the reader catch up before changing the primary key because it reads the key columns from the current catalog.
 
 ## Mark the package version
 

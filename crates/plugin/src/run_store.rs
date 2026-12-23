@@ -91,15 +91,18 @@ impl PostgresRunStore<'_> {
             .map_err(|error| {
                 let operation = "admit and lease workflow run";
                 if matches!(run.trigger, RunTrigger::DataChange)
-                    && error
-                        .as_database_error()
-                        .and_then(sqlx::error::DatabaseError::code)
-                        .is_some_and(|code| code.starts_with("23"))
+                    && let Some(database) = error.as_database_error()
+                    && let Some(code) = database.code()
+                    && (code.starts_with("22") || code.starts_with("23"))
                 {
-                    LeaseError::contract(operation, "data-change row violates a constraint")
-                } else {
-                    postgres_error(operation, &error)
+                    // PostgreSQL messages and DETAIL can include row values.
+                    let detail = match database.constraint() {
+                        Some(name) => format!("SQLSTATE {code}, constraint {name}"),
+                        None => format!("SQLSTATE {code}"),
+                    };
+                    return LeaseError::contract(operation, detail);
                 }
+                postgres_error(operation, &error)
             })?;
         if let Some((run_id, generation)) = inserted {
             return Ok(RunAdmitted::Leased { run_id, generation });

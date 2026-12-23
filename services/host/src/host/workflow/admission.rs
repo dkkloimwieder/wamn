@@ -223,12 +223,22 @@ async fn data_change(
     runner: &str,
     message: &wit_run::DataChange,
 ) -> Result<Option<Admitted>, Refusal> {
+    // Package and model names have no length limit. Allow a full NATS control line.
+    const MAX_SUBJECT: usize = 4096;
+    // cdc, six separators, project, environment, three u64s and one u32 in decimal.
+    const MAX_MESSAGE_ID: usize =
+        3 + 6 + 2 * wamn_registry::identifiers::MAX_PROJECT_ID_LEN + 3 * 20 + 10;
+
     let refuse = |refusal, reason: &str| {
-        let subject = message.subject.chars().take(256).collect::<String>();
+        let subject = message
+            .subject
+            .chars()
+            .take(MAX_SUBJECT)
+            .collect::<String>();
         let message_id = message
             .message_ids
             .first()
-            .map(|id| id.chars().take(128).collect::<String>());
+            .map(|id| id.chars().take(MAX_MESSAGE_ID).collect::<String>());
         tracing::error!(?subject, ?message_id, reason, "refused data-change event");
         refusal
     };
@@ -283,8 +293,9 @@ async fn data_change(
                 role,
                 invoker: envelope.actor.as_ref(),
                 key: source_id.as_str(),
-                input: &serde_json::to_value(&event)
-                    .map_err(|error| LeaseError::invalid("encode data change", error))?,
+                input: &serde_json::to_value(&event).map_err(|_| {
+                    LeaseError::contract("encode data change", "invalid JSON value")
+                })?,
                 depth: Some(envelope.depth + 1),
             },
         )
@@ -297,7 +308,7 @@ async fn data_change(
             AdmissionFailure::Storage(source)
                 if source.type_ == wamn_plugin::run_store::LeaseErrorType::Contract =>
             {
-                invalid("data-change admission contract failed")
+                invalid(&source.to_string())
             }
             _ => Refusal::from(error),
         })?;
@@ -810,6 +821,14 @@ mod tests {
             Err(Refusal::InvalidInput(_))
         ));
         event["actor"] = actor.to_string().into();
+        // PostgreSQL jsonb cannot store a null character.
+        event["new"]["text"] = "\0".into();
+        message.body = serde_json::to_vec(&event)?;
+        assert!(matches!(
+            deliver(&message).await,
+            Err(Refusal::InvalidInput(_))
+        ));
+        event["new"]["text"] = "valid".into();
         message.body = serde_json::to_vec(&event)?;
         let Ok(Some(run)) = deliver(&message).await else {
             anyhow::bail!("expected a leased run")

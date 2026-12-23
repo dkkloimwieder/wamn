@@ -30,6 +30,7 @@ If a replacement needs a different consumer filter or start sequence, disable th
 Existing consumers keep their old filters. Disable each Data change workflow, then enable it again to create one exact [subject](../architecture/platform-services.md#events) filter per operation, including the package and model.
 The new consumer starts after the stream position recorded at enable. It skips changes made while disabled.
 If a stored version has a condition, move the check to the first node after entry and save a new version without the condition before enabling it.
+A run admitted before the upgrade from a version with a condition fails during recovery.
 The workflow input is the whole event. Use `op` for the operation.
 
 WAMN neither migrates stored events nor decodes the old format. An old message delivered for admission ends delivery like any permanent refusal.

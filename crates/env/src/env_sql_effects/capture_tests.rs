@@ -141,6 +141,16 @@ async fn publication_requires_a_primary_key_and_default_or_full_identity() -> an
         .execute(&mut db)
         .await?;
     assert!(require_replica_identity(&mut db, &tables).await.is_err());
+    sqlx::raw_sql(
+        "ALTER TABLE item ADD COLUMN derived integer GENERATED ALWAYS AS (id + 1) STORED;
+         ALTER TABLE item ADD PRIMARY KEY (id, derived)",
+    )
+    .execute(&mut db)
+    .await?;
+    assert!(require_replica_identity(&mut db, &tables).await.is_err());
+    sqlx::query("ALTER TABLE item DROP CONSTRAINT item_pkey")
+        .execute(&mut db)
+        .await?;
     sqlx::query("ALTER TABLE item ADD PRIMARY KEY (id) DEFERRABLE")
         .execute(&mut db)
         .await?;
