@@ -3,11 +3,15 @@
 use serde_json::{Value, json};
 
 use crate::entry_response::boundary;
+use wamn_routes::route_http::response;
+fn node_failure(error: NodeError) -> HttpResponse {
+    wamn_routes::node_failure!(error, NodeError)
+}
 
 use super::bindings::wamn::ingress::routing::AuthenticatedCaller;
 use super::bindings::wamn::node::types::{NodeContext, NodeError};
 use super::bindings::wamn::operation::operation;
-use crate::{HttpResponse, OperationRequest, ReadCache, detailed_error_response, error_response};
+use crate::{HttpResponse, OperationRequest, ReadCache, error_response};
 use wamn_routes::http_route_data::{EtagType, RouteDefinition};
 
 pub(super) async fn invoke(
@@ -124,7 +128,7 @@ async fn execute(
             operation::finish_read()
                 .await
                 .map_err(|error| boundary(&error, operation_id))?;
-            Ok(node_failure(error))
+            Ok(error)
         }
     }
 }
@@ -182,47 +186,16 @@ async fn read_call(
     context: NodeContext,
     input: String,
     want_wal: bool,
-) -> Result<(Value, Option<String>), NodeError> {
-    let decode = |text: &str| {
-        serde_json::from_str(text).map_err(|_| {
-            NodeError::Terminal(super::bindings::wamn::node::types::ErrorDetail {
-                code: Some("internal_error".into()),
-                message: "operation returned invalid JSON".into(),
-            })
-        })
-    };
-    let emission = operation::invoke(id.to_owned(), context, input).await?;
+) -> Result<(Value, Option<String>), HttpResponse> {
+    let emission = operation::invoke(id.to_owned(), context, input)
+        .await
+        .map_err(node_failure)?;
     let position = if want_wal {
         operation::wal_position().await.ok()
     } else {
         None
     };
-    decode(&emission.payload).map(|value| (value, position))
-}
-
-fn node_failure(error: NodeError) -> HttpResponse {
-    let (status, code, detail) = match error {
-        NodeError::InvalidInput(detail) => (400, "invalid-input", detail),
-        NodeError::Terminal(detail) => (500, "terminal", detail),
-        NodeError::Retryable(detail) => (500, "retry-exhausted", detail),
-        NodeError::RateLimited(limited) => (500, "retry-exhausted", limited.detail),
-        NodeError::Cancelled => return error_response(503, "execution-cancelled"),
-    };
-    detailed_error_response(
-        status,
-        detail.code.as_deref().unwrap_or(code),
-        Some(&detail.message),
-        None,
-    )
-}
-
-fn response(status: u16, body: String) -> HttpResponse {
-    HttpResponse {
-        status,
-        body: body.into_bytes(),
-        retry_after_ms: None,
-        read: None,
-    }
+    wamn_routes::route_http::decode_read(&emission.payload).map(|value| (value, position))
 }
 
 fn tag_digest(value: &Value) -> String {

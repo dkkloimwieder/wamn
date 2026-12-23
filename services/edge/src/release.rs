@@ -3,11 +3,9 @@
 //! The bundle directory holds these files.
 //!
 //! - `edge-release.json`: the bundle, which names the SHA-256 of the next
-//!   three files.
+//!   two files.
 //! - The canonical serving manifest, which carries the component facts.
 //! - `grants.json`: the permissions of each role ([`Grants`]).
-//! - `ingress.wasm`: a copy of the pinned ingress guest. The edge starts it
-//!   separately from the application.
 //! - `<sha256>.wasm`: the bytes of each component.
 //!
 //! The edge configuration pins the digest of `edge-release.json`.
@@ -19,6 +17,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::grants::Grants;
 use crate::native_operation::native_workload::NativeComponent;
 use crate::serving_context::{ReleaseTarget, ServingContext};
 use anyhow::Context as _;
@@ -27,14 +26,10 @@ use wamn_component_policy::AdmittedComponent;
 use wamn_digest::bytes_sha256;
 use wamn_edge_document::RELEASE_MANIFEST_FILE_NAME;
 use wamn_edge_document::edge_bundle::{
-    BUNDLE_FILE_NAME, BUNDLE_FORMAT, EdgeBundle, GRANTS_FILE_NAME, INGRESS_FILE_NAME,
+    BUNDLE_FILE_NAME, BUNDLE_FORMAT, EdgeBundle, GRANTS_FILE_NAME,
 };
-use wamn_package::AttachmentAuthPolicy;
-use wamn_package::canonical_name::CanonicalName;
 
-use crate::grants::Grants;
-
-/// A release, its component facts, its grants and its ingress guest, each
+/// A release, its component facts, and its grants, each
 /// validated against the pinned bundle digest.
 pub struct EdgeRelease {
     bundle_digest: wamn_digest::Digest,
@@ -42,7 +37,6 @@ pub struct EdgeRelease {
     /// The verified bytes of each component, in the order of `components`.
     bodies: Vec<Bytes>,
     grants: Grants,
-    ingress: Bytes,
     http_routes: Vec<wamn_routes::http_route_data::RouteDefinition>,
 }
 
@@ -58,7 +52,6 @@ impl fmt::Debug for EdgeRelease {
                 &self.bodies.iter().map(Bytes::len).sum::<usize>(),
             )
             .field("grants", &self.grants)
-            .field("ingress_bytes", &self.ingress.len())
             .field("http_route_count", &self.http_routes.len())
             .finish()
     }
@@ -113,20 +106,18 @@ impl EdgeRelease {
 
         let grants_bytes = read_pinned(directory, GRANTS_FILE_NAME, &bundle.grants)?;
         let grants = Grants::parse(&grants_bytes, release.manifest())?;
-        let ingress = read_pinned(directory, INGRESS_FILE_NAME, &bundle.ingress)?.into();
 
         let http_routes = wamn_edge_document::http_routes::route_data(
             &release.admitted_manifest,
             wamn_app::MAX_HOST_CALL_MS,
         )
-        .context("project ingress routes")?;
+        .context("project routes")?;
 
         Ok(Self {
             bundle_digest: bundle_digest.to_owned(),
             release: Arc::new(release),
             bodies,
             grants,
-            ingress,
             http_routes,
         })
     }
@@ -171,20 +162,6 @@ impl EdgeRelease {
 
     pub(crate) fn http_routes(&self) -> &[wamn_routes::http_route_data::RouteDefinition] {
         &self.http_routes
-    }
-
-    pub(crate) fn auth_policy(&self, id: &CanonicalName) -> Option<&AttachmentAuthPolicy> {
-        self.release.admitted_manifest.auth_policy(id)
-    }
-
-    /// The bytes of the pinned ingress guest.
-    pub fn ingress(&self) -> &[u8] {
-        &self.ingress
-    }
-
-    /// Move the pinned ingress bytes to their workload.
-    pub(crate) fn take_ingress(&mut self) -> Bytes {
-        std::mem::take(&mut self.ingress)
     }
 }
 

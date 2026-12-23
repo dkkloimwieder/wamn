@@ -107,7 +107,7 @@ pub async fn write_service(
 pub async fn disable_by_subject(
     project: &mut sqlx::PgConnection,
     subject: &str,
-) -> Result<(), ServiceError> {
+) -> Result<PrincipalId, ServiceError> {
     let (id, active) = sqlx::query_as::<_, (Uuid, bool)>(
         r#"SELECT id, active FROM platform."user"
            WHERE issuer='wamn' AND sub=$1 AND type='service' FOR UPDATE"#,
@@ -120,7 +120,7 @@ pub async fn disable_by_subject(
     if active {
         disable(project, &id.into()).await?;
     }
-    Ok(())
+    Ok(id.into())
 }
 
 /// Disable a project service, retaining its PAT metadata.

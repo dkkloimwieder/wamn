@@ -53,6 +53,11 @@ async fn project_connection_event_grants_and_immutability() -> anyhow::Result<()
     .fetch_all(&mut admin)
     .await?;
     let app_login = WorkloadRoleFamily::App.login_name();
+    let app_access: bool = sqlx::query_scalar(
+        "SELECT has_table_privilege($1::text::name, 'platform.connection_app', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+             OR has_any_column_privilege($1::text::name, 'platform.connection_app', 'SELECT,INSERT,UPDATE')",
+    ).bind(app_login).fetch_one(&mut admin).await?;
+    assert!(!app_access);
     for relation in &relations {
         let can_read: bool = sqlx::query_scalar(
             "SELECT has_table_privilege($1::text::name, $2::text::regclass, 'SELECT')

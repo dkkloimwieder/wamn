@@ -54,14 +54,14 @@ async fn call<T: Send + 'static>(
     data: &[u8],
     ask: bool,
 ) -> Result<Result<Vec<u8>, DeviceError>> {
-    let (component, execution) = invocation(accessor)?;
+    let (component, execution, writes) = invocation(accessor)?;
     let result = match (execution, component.devices.get(&requirement)) {
         (None, _) => Err(Failure::transport(anyhow::anyhow!(
             "missing execution scope"
         ))),
         (_, None) => Err(Failure::new(DeviceError::Unbound)),
         (Some(execution), Some(device)) => execution
-            .run(device.exchange(data, ask, direct_deadline(&execution)))
+            .run(device.exchange(&writes, data, ask, direct_deadline(&execution)))
             .await
             .unwrap_or_else(|| Err(Failure::new(DeviceError::Timeout))),
     };
@@ -122,6 +122,7 @@ impl Device {
 
     async fn exchange(
         &self,
+        writes: &crate::writes::Writes,
         data: &[u8],
         ask: bool,
         deadline: Instant,
@@ -134,7 +135,7 @@ impl Device {
             match self {
                 Self::Tcp(config) => {
                     let mut stream = TcpStream::connect(&config.address).await?;
-                    send(Stream::Tcp(&mut stream), data, deadline).await?;
+                    send(writes, Stream::Tcp(&mut stream), data, deadline).await?;
                     // Closing with unread status can reset the connection and lose queued output.
                     let mut status = [0; 4096];
                     if ask {
@@ -172,7 +173,7 @@ impl Device {
                     let mut active = SerialCall(Some(fd));
                     let fd = active.0.as_ref().expect("the call owns the port");
                     tcflush(fd.get_ref(), QueueSelector::IFlush).map_err(io::Error::from)?;
-                    send(Stream::Serial(fd), data, deadline).await?;
+                    send(writes, Stream::Serial(fd), data, deadline).await?;
                     // A later cancellation must not flush output from a successful call.
                     let port = fd.get_ref().try_clone()?;
                     tokio::task::spawn_blocking(move || tcdrain(port))
@@ -213,14 +214,31 @@ fn check_time(deadline: Instant) -> Result<(), Failure> {
     Ok(())
 }
 
+fn write(
+    writes: &crate::writes::Writes,
+    attempt: impl FnOnce() -> io::Result<usize>,
+) -> io::Result<usize> {
+    writes.begin()?;
+    let result = attempt();
+    if matches!(result, Ok(0) | Err(_)) {
+        writes.unsent();
+    }
+    result
+}
+
 /// Submit all bytes to the kernel before the deadline.
-async fn send(mut stream: Stream<'_>, mut data: &[u8], deadline: Instant) -> Result<(), Failure> {
+async fn send(
+    writes: &crate::writes::Writes,
+    mut stream: Stream<'_>,
+    mut data: &[u8],
+    deadline: Instant,
+) -> Result<(), Failure> {
     while !data.is_empty() {
         let written = match &mut stream {
             Stream::Tcp(socket) => {
                 socket.writable().await?;
                 check_time(deadline)?;
-                match socket.try_write(data) {
+                match write(writes, || socket.try_write(data)) {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                     result => result?,
                 }
@@ -228,7 +246,8 @@ async fn send(mut stream: Stream<'_>, mut data: &[u8], deadline: Instant) -> Res
             Stream::Serial(fd) => {
                 let mut ready = fd.writable().await?;
                 check_time(deadline)?;
-                let Ok(result) = ready.try_io(|port| port.get_ref().write(data)) else {
+                let Ok(result) = ready.try_io(|port| write(writes, || port.get_ref().write(data)))
+                else {
                     continue;
                 };
                 result?

@@ -208,6 +208,9 @@ pub struct ComponentDeclaration<T = PackageCoordinate> {
     pub component: CanonicalName,
     pub interface_version: CanonicalName,
     pub operations: BTreeMap<CanonicalName, ComponentOperationDeclaration>,
+    /// Allow calls to devices permitted for this application.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_connections: bool,
     /// External connections available to every operation of this component.
     #[serde(default)]
     pub connections: Vec<ComponentConnection>,

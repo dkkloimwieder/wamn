@@ -137,6 +137,10 @@ pub(crate) fn operation_refusal(error: anyhow::Error) -> Refusal {
             .into(),
         };
     }
+    let error = match error.downcast::<wamn_connection::administration::ConnectionError>() {
+        Ok(connection) => return integration::connection_refusal(connection),
+        Err(error) => error,
+    };
     if let Some(service) = error.downcast_ref::<ServiceError>() {
         return match service.type_ {
             ServiceErrorType::InvalidInput(field) => Refusal::from(DeclaredRefusal::InvalidInput {
@@ -270,6 +274,8 @@ impl ControlRoutes<'_> {
                 | HostOperation::ApiServiceCreate
                 | HostOperation::EdgeDeviceCreate
                 | HostOperation::EdgeDeviceRevoke
+                | HostOperation::ConnectionAppGrant
+                | HostOperation::ConnectionAppRevoke
         ) {
             self.execution
                 .execute(

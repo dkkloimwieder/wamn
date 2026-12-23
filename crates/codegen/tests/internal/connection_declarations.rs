@@ -17,6 +17,17 @@ fn manifest() -> serde_json::Value {
 }
 
 #[test]
+fn edge_connections_need_no_catalog_requirement() {
+    let mut value = manifest();
+    value["connections"] = json!({});
+    value["components"]["fixture"]["edge_connections"] = json!(true);
+    let parsed =
+        PackageManifest::from_authored_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(parsed.components["fixture"].edge_connections);
+    assert!(parsed.connections.is_empty());
+}
+
+#[test]
 fn connection_shape_round_trips_without_a_catalog() {
     let value = manifest();
     let parsed =

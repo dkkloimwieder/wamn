@@ -101,6 +101,9 @@ Declare the connection with mode `write` to send bytes or send bytes and read on
 The public contract is [`wamn:connection/http@0.1.0`](../../wit/wamn-connection/package.wit).
 A request names a requirement, method, relative path and query, headers, optional body, and optional idempotency key.
 The guest does not supply an endpoint or credential.
+The host connection type `edge` uses this interface with authentication `none` and no parameters.
+The device name is the requirement. See [calling a device](../operations/edge.md#call-a-device).
+
 HTTP and object storage use one authority resolver.
 It reads component declarations and connection modes from the loaded release.
 A configured palette declaration keeps its parameter reference.
@@ -387,6 +390,11 @@ The scheduler user subscribes to `runtime.host.<pod-name>.>` and publishes its r
 It can publish and subscribe under its own key-based inbox prefix. It publishes operator replies to `_INBOX_wasmcloud-operator.>`.
 Each environment has one account for project events, the host group's data user and [edge devices](edge.md#platform-connection).
 Devices and internal clients share the environment connection limit.
+Each host pod uses one additional connection for all its device calls.
+The host data login can publish only to `edge.<org>.<env>.>` and subscribe only under its own inbox prefix.
+The next environment apply refreshes this login in the shared Secret with the same key.
+The [host](../../services/host/src/host.rs) reads the file at startup. Restart any host pods still using the previous login.
+The [pod template](../../deploy/charts/env/templates/host.yaml) checks the host settings for changes. Updating the Secret alone does not restart pods.
 The system database stores the environment's limits. The defaults are 64 connections, 2,000 consumers per stream, and 10,000 subscriptions per connection.
 The account and server both default to a 1 MiB message limit. The account allows unlimited total data.
 Each project adds capacity for two streams and 512 MiB of file storage per member. Identity multiplies the disk limit in the account JWT by the NATS member count.

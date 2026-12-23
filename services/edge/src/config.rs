@@ -21,7 +21,6 @@ pub struct EdgeConfig {
     pub(crate) target: TargetConfig,
     pub(crate) release: ReleaseConfig,
     pub store: StoreConfig,
-    pub(crate) http: HttpConfig,
     pub(crate) platform: Option<crate::platform::Settings>,
     /// The device loop. Without it, the edge serves routes only.
     #[serde(default)]
@@ -78,32 +77,6 @@ pub(crate) enum WhenFull {
     #[default]
     RefuseNew,
     DeleteOldest,
-}
-
-/// The local ingress.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HttpConfig {
-    /// The route host that the ingress answers.
-    pub route_host: String,
-    /// The address the ingress listens on.
-    #[serde(deserialize_with = "HttpConfig::deserialize_listen")]
-    pub listen: SocketAddr,
-}
-
-impl HttpConfig {
-    fn deserialize_listen<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<SocketAddr, D::Error> {
-        let listen = SocketAddr::deserialize(deserializer)?;
-        if listen.ip().is_loopback() {
-            Ok(listen)
-        } else {
-            Err(de::Error::custom(
-                "edge ingress requires a loopback address",
-            ))
-        }
-    }
 }
 
 /// The device loop: one attachment called for each frame of one device.
@@ -377,9 +350,6 @@ mod tests {
         let store: super::StoreConfig = toml::from_str(r#"db="edge.db""#).unwrap();
         assert_eq!(store.max_bytes.get(), 1 << 30);
         assert_eq!(store.when_full, super::WhenFull::RefuseNew);
-        assert_eq!(config.http.listen.port(), 8080);
-        let non_loopback = EXAMPLE.replace("127.0.0.1:8080", "0.0.0.0:8080");
-        assert!(EdgeConfig::parse(&non_loopback).is_err());
     }
 
     const CONNECTION: &str = r#"

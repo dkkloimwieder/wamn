@@ -32,7 +32,14 @@ impl ControlRoutes<'_> {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(error @ Refusal::Delivery(_))) => Err(error),
             Ok(Err(Refusal::Declared(error))) => {
-                if matches!(*error, DeclaredRefusal::ConnectionInactive { .. }) {
+                if matches!(
+                    *error,
+                    DeclaredRefusal::ConnectionInactive { .. }
+                        | DeclaredRefusal::InvalidInput {
+                            message: Some(_),
+                            ..
+                        }
+                ) {
                     return Err(Refusal::Declared(error));
                 }
                 let error = serde_json::to_value(error).map_err(anyhow::Error::from)?;

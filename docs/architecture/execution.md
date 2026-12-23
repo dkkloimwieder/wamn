@@ -15,7 +15,7 @@ The separate HTTP component looks up one route by method and path through `wamn:
 It calls typed application exports through `wamn:operation`.
 The cloud implements the operation boundary over PostgreSQL. The edge implements it over its own SQLx SQLite store.
 `RouteAuthenticator` checks environment admission and reads the credential of a protected route.
-The cloud uses [`PlatformRouteAuthenticator`](../../crates/authentication/src/route_authentication.rs), and the edge refuses protected routes until its identity design is defined.
+The cloud uses [`PlatformRouteAuthenticator`](../../crates/authentication/src/route_authentication.rs). The edge checks the role set on the device for [platform calls](#device-ingress).
 Publish decides authorization, and the runtime trusts the loaded release.
 An application's components compose at build into one component, so a call inside an application reaches no host.
 The host begins a transaction for an operation whose admitted operation declares one, whatever SQL it holds. The required permission is the entry's own operation, and nothing derives into it.
@@ -343,7 +343,7 @@ SQL claims share the transaction of their work. Operations without a host transa
 In the cloud the store is the [write log](data-access.md#the-write-log).
 The edge owns one SQLx SQLite file with one writer.
 Its claims are unique by partition, stable operation reference and caller key. The partition holds the edge organization ID.
-The device and HTTP paths share admission and dispatch. Only HTTP writes use claims.
+The device loop and platform calls share admission and dispatch. Only platform commands use claims.
 The device loop checks the result of each frame without storing it.
 A connection with store and forward saves outgoing writes independently. The sender deletes each request after the platform accepts it.
 A changed request under the same key is a conflict. A finished key returns its stored outcome.
@@ -981,7 +981,6 @@ Authentication deadlines govern new admission and do not cancel accepted work.
 The [signer](../../crates/identity/src/session_token.rs) applies the time limits to access-token claims.
 The [verifier](../../crates/authentication/src/access_token.rs) requires `at+jwt`, EdDSA, and the configured issuer and audience.
 It allows 30 seconds of clock tolerance for expiry and future issuance.
-The edge refuses every protected route until its identity design is defined.
 PAT and signature policies on the application host retain their existing behavior.
 
 Identity returns tokens as JSON to `wamn-web`, which sets the browser cookies and returns only the principal ID and expiry times.
@@ -1653,7 +1652,9 @@ A cursor of another model, or one that does not decode, refuses with `invalid_in
 
 ### Device ingress
 
-The device listens only on a loopback address. A non-loopback address refuses before startup.
+The edge receives [platform calls](edge.md#platform-connection) over its outbound NATS connection.
+It opens no web port. The caller ID identifies the user. Only `platform.role` supplies permissions.
+The edge runs the matched operation without an ingress guest.
 The device sizes its [Wasmtime allocator](../../services/edge/src/serve.rs) for the core modules of four route requests and the device loop.
 
 ### Environment placement

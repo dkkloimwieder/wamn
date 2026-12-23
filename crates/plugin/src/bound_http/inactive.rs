@@ -134,6 +134,7 @@ fn probe_app(
             digest: wamn_digest::bytes_sha256(b"probe"),
             connections,
             schema: None,
+            edge_connections: false,
             written_join_order: false,
             operations: [(
                 operation,
@@ -175,7 +176,16 @@ fn bound_http(
     transport: Arc<dyn BoundHttp>,
 ) -> anyhow::Result<(ConnectionHttp, Arc<ReleaseContext>)> {
     let operation: wamn_package::canonical_name::CanonicalName = "probe".parse()?;
-    let app = Arc::new(probe_app(connections, operation.clone())?);
+    bound_app(authorization, probe_app(connections, operation)?, transport)
+}
+
+fn bound_app(
+    authorization: Authorization,
+    app: AppConfig,
+    transport: Arc<dyn BoundHttp>,
+) -> anyhow::Result<(ConnectionHttp, Arc<ReleaseContext>)> {
+    let operation = "probe".parse()?;
+    let app = Arc::new(app);
     let facts = Arc::new(authorization).facts(Arc::clone(&app))?;
     let scopes = Arc::new(InvocationScopes::default());
     let context = Arc::new(ReleaseContext::new(Arc::clone(&app), facts)?);
@@ -572,3 +582,5 @@ async fn lost_http_answers_keep_only_unkeyed_post_claims() -> anyhow::Result<()>
     }
     Ok(())
 }
+
+mod edge;

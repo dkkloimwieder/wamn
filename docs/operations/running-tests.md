@@ -27,13 +27,14 @@ It builds each base before its overlays, with the committed SQL describe evidenc
 For the rollback and installed-digest variants, set `DATABASE_URL` to a superuser URL for the [pinned PostgreSQL version](../../deploy/charts/infrastructure/postgres-image).
 The package build creates a temporary database and generates SQL describe evidence and history migrations for these variants.
 The regular application builds write to `packages/target/wamn/<package>`.
-It also builds the workflow service from `packages/guests/workflow-service`.
+It also builds the `workflow-service` and `ingress` guests from `packages/guests`.
 
 The command then prints one `export` line for each prepared input.
 `eval` sets these variables in the current shell:
 
 | Variable | Prepared input |
 | --- | --- |
+| `WAMN_INGRESS_COMPONENT` | The release build of the `ingress` guest |
 | `WAMN_WORKFLOW_SERVICE_COMPONENT` | The release build of the `workflow-service` guest |
 | `WAMN_ROLLBACK_FIXTURE_SOURCE` | The original platform fixture source |
 | `WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE` | The next healthy release of the platform fixture |
@@ -42,7 +43,7 @@ The command then prints one `export` line for each prepared input.
 | `WAMN_INSTALLED_DIGEST_B_SOURCE` | The same package and version with one more published table |
 
 A test whose prepared input is missing fails. It does not skip.
-After a source change to an application or to the workflow service, run `prepare-tests` again.
+After a source change to an application or either guest, run `prepare-tests` again.
 
 The packages workspace is a separate Cargo workspace.
 Run its tests per package, with the commands that [test-changes](#select-the-tests-for-a-change) prints.
@@ -271,7 +272,17 @@ Secret-redaction checks search for the actual supplied secret. Payload round tri
 ## Local application business tests
 
 The edge application tests in `wamn-edge` use the committed edge bundle. [Edge bundle fixture](../../services/edge/tests/fixtures/edge-device)
-The fixture contains the `edge_device` and `ingress` guests and the documents that pin their bytes.
+The [format 4 bundle](../architecture/components.md#edge-bundle) contains the `edge_device` guest, serving manifest, role grants and `edge-release.json`.
+After `cargo xtask prepare-tests`, compare the guest and its declarations with the prepared build.
+For `http_write`, set `WAMN_NATIVE_C_NATS_BIN` to the NATS server executable.
+The `platform` test uses Docker. The signed ingress route test in `wamn-plugin` reads the prepared `wasm32-wasip2/release/ingress.wasm`.
+
+```bash
+cargo test -p wamn-edge --test bundle
+cargo test -p wamn-edge --test http_write -- --include-ignored
+cargo test -p wamn-edge --test platform -- --ignored
+cargo test -p wamn-plugin --test signed_route
+```
 
 ### Local saved-edit acceptance
 

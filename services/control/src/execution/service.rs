@@ -14,16 +14,24 @@ use wamn_registry::platform_domain::PlatformDomain;
 use wamn_registry::{EnvName, ProjectId, Triple};
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    ApiServiceCreateRequest, ApiServiceCreateResult, EdgeDeviceCreateResult,
+    ApiServiceCreateRequest, ApiServiceCreateResult, ConnectionAppRequest, EdgeDeviceCreateResult,
     EdgeDeviceRevokeRequest, PatIssueRequest, PatListRequest, PatListResult,
     ServicePrincipalCreateRequest, ServicePrincipalCreateResult, ServicePrincipalDisableResult,
-    UserRoleRevokeResult,
+    UserRoleGrantResult, UserRoleRevokeResult,
 };
 
 use super::Execution;
+use crate::connections::project::{Administration, target_in};
+
+pub(super) struct Device {
+    pub(super) public_key: String,
+    pub(super) allowed_apps: Vec<wamn_registry::AppName>,
+}
 
 pub(super) enum Request {
-    CreateApiService(ApiServiceCreateRequest, Option<String>),
+    CreateApiService(ApiServiceCreateRequest, Option<Device>),
+    GrantApp(ConnectionAppRequest),
+    RevokeApp(ConnectionAppRequest),
     RevokeDevice(EdgeDeviceRevokeRequest),
     CreatePrincipal(ServicePrincipalCreateRequest),
     DisablePrincipal(PatListRequest),
@@ -39,6 +47,7 @@ pub(super) enum Request {
 impl Request {
     pub(super) fn target(&self) -> (&str, &str) {
         match self {
+            Self::GrantApp(request) | Self::RevokeApp(request) => (&request.project, &request.env),
             Self::RevokeDevice(request) => (&request.project, &request.env),
             Self::CreateApiService(request, _) => (&request.project, &request.env),
             Self::CreatePrincipal(request) => (&request.project, &request.env),
@@ -76,6 +85,11 @@ impl Execution<'_> {
         } else {
             None
         };
+        let target = if matches!(request, Request::CreateApiService(_, Some(_))) {
+            Some(target_in(&mut system, org, Some(triple.env.as_str()), false).await?)
+        } else {
+            None
+        };
         system.commit().await?;
         let identity = &self.handlers.identity;
         ProjectService {
@@ -83,6 +97,7 @@ impl Execution<'_> {
             operation,
             caller,
             domain: domain.as_ref(),
+            target,
         }
         .run(
             request,
@@ -109,6 +124,7 @@ struct ProjectService<'a> {
     operation: &'a str,
     caller: &'a PrincipalId,
     domain: Option<&'a PlatformDomain>,
+    target: Option<uuid::Uuid>,
 }
 
 enum Committed {
@@ -192,6 +208,7 @@ impl ProjectService<'_> {
             operation,
             caller,
             domain,
+            target,
         } = *self;
         let mut transaction = project.begin().await?;
         if !matches!(request, Request::ListPats(_)) {
@@ -206,7 +223,7 @@ impl ProjectService<'_> {
             .await?;
         }
         let result = match request {
-            Request::CreateApiService(request, public_key) => {
+            Request::CreateApiService(request, device) => {
                 let domain = domain.expect("service creation read the domain");
                 let key = wamn_registry::project_env_key(&triple.org, &triple.project, &triple.env);
                 let token = api_service::create(
@@ -214,7 +231,7 @@ impl ProjectService<'_> {
                     &key,
                     domain,
                     &api_service::Request {
-                        purpose: if public_key.is_some() {
+                        purpose: if device.is_some() {
                             api_service::Purpose::EdgeDevice
                         } else {
                             api_service::Purpose::Api
@@ -228,7 +245,19 @@ impl ProjectService<'_> {
                     },
                 )
                 .await?;
-                if let Some(public_key) = public_key {
+                if let Some(Device {
+                    public_key,
+                    allowed_apps,
+                }) = device
+                {
+                    Administration::new(&mut transaction)
+                        .create_device(
+                            &request.name,
+                            token.principal_id,
+                            target.expect("device creation read the environment target"),
+                            &allowed_apps,
+                        )
+                        .await?;
                     transaction.commit().await?;
                     project.close().await?;
                     let expires_at =
@@ -246,6 +275,18 @@ impl ProjectService<'_> {
                 }
                 routes::API_SERVICE_CREATE.answer(token_result(token))?
             }
+            Request::GrantApp(request) => {
+                Administration::new(&mut transaction)
+                    .change_app(&request.name, &request.app, true)
+                    .await?;
+                routes::CONNECTION_APP_GRANT.answer(UserRoleGrantResult { granted: true })?
+            }
+            Request::RevokeApp(request) => {
+                Administration::new(&mut transaction)
+                    .change_app(&request.name, &request.app, false)
+                    .await?;
+                routes::CONNECTION_APP_REVOKE.answer(UserRoleRevokeResult { revoked: true })?
+            }
             Request::RevokeDevice(request) => {
                 let subject = api_service::subject(
                     api_service::Purpose::EdgeDevice,
@@ -253,7 +294,15 @@ impl ProjectService<'_> {
                     &triple.project,
                     &request.name,
                 )?;
-                service::disable_by_subject(&mut transaction, &subject).await?;
+                let principal = service::disable_by_subject(&mut transaction, &subject).await?;
+                let mut database = Administration::new(&mut transaction);
+                if let Some(row) = database.lock_connection(&request.name).await?
+                    && row.integration_type == "edge"
+                    && row.service_principal_id == uuid::Uuid::from(principal)
+                    && row.state.active
+                {
+                    database.deactivate_connection(row.state.id).await?;
+                }
                 transaction.commit().await?;
                 project.close().await?;
                 return Ok(Committed::Revoke(device_target(triple, request.name)));
@@ -274,6 +323,10 @@ impl ProjectService<'_> {
             Request::DisablePrincipal(request) => {
                 let principal = request.principal_id;
                 service::disable(&mut transaction, &principal).await?;
+                // The UPDATE blocks device creation, and this query sees any creation that committed first.
+                Administration::new(&mut transaction)
+                    .check_principal_disable(principal)
+                    .await?;
                 routes::SERVICE_PRINCIPAL_DISABLE.answer(ServicePrincipalDisableResult {
                     principal_id: principal.to_string(),
                     status: "disabled".into(),

@@ -86,6 +86,7 @@ fn seal(
                 component: declaration.component,
                 interface_version: declaration.interface_version,
                 operations: declaration.operations,
+                edge_connections: false,
                 connections: declaration.connections,
             },
             admitted_platform_packages,

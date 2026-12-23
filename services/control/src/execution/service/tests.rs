@@ -17,7 +17,12 @@ use super::{
     ApiServiceCreateRequest, EdgeDeviceCreateResult, EdgeDeviceRevokeRequest, ProjectService,
     Request, ServiceError, ServiceErrorType, SignedDevice, Triple,
 };
+use crate::connections::{command, command_error};
 use crate::host_route::tests::control_issuer;
+use serde_json::json;
+use uuid::Uuid;
+use wamn_app::native_routes::Refusal;
+use wamn_routes::host_wire::{ConnectionAppRequest, DeclaredRefusal};
 
 fn authorization(triple: &Triple, login: &url::Url) -> Result<Authorization> {
     let mut provider = StaticCredentialProvider::default();
@@ -77,7 +82,7 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
     seed.commit().await?;
 
     let triple = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
-    let envelope = wamn_key::from_secret(&[7; 32])?;
+    let envelope = Arc::new(wamn_key::from_secret(&[7; 32])?);
     let mut db = control_issuer(&system).await?;
     let bootstrap = nats::bootstrap(&mut db, issuer, &envelope, i64::MAX, NonZeroU32::MIN).await?;
     // NATS isolation tests observe the server. Here identity commits to PostgreSQL.
@@ -128,13 +133,14 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
         operation: operation(HostOperation::EdgeDeviceCreate)?,
         caller: &caller,
         domain: Some(&domain),
+        target: Some(Uuid::new_v4()),
     };
     let disable = ProjectService {
         operation: operation(HostOperation::EdgeDeviceRevoke)?,
         domain: None,
         ..create
     };
-    let request = |name: &str, key| {
+    let request = |name: &str, key, allowed_apps| {
         Request::CreateApiService(
             ApiServiceCreateRequest {
                 name: name.into(),
@@ -144,13 +150,16 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
                 roles: vec!["reader".parse().unwrap()],
                 lifetime_seconds: 3600,
             },
-            Some(key),
+            Some(super::Device {
+                public_key: key,
+                allowed_apps,
+            }),
         )
     };
     let key = || nkeys::KeyPair::new_user().public_key();
     let failed = create
         .run(
-            request("printer", key()),
+            request("printer", key(), vec![]),
             connect,
             async |_| Err(anyhow::Error::msg(std::io::ErrorKind::ConnectionRefused)),
             revoke,
@@ -169,10 +178,108 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
         .await?
     );
 
-    let issue = async |key| -> Result<PatToken> {
-        let answer = create
-            .run(request("printer", key), connect, sign, revoke)
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT c.id FROM platform.connection c JOIN platform.connection_generation g
+         ON g.connection_id=c.id AND g.generation=c.active_generation
+         WHERE c.name='printer' AND c.integration_type='edge' AND c.auth_type='none'
+           AND c.active AND c.active_generation=1 AND c.log_level='info' AND NOT c.log_payload
+           AND g.parameters='{}' AND g.credential_id IS NULL
+           AND NOT EXISTS (SELECT FROM platform.connection_app WHERE connection=c.id)",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    let principal: Uuid =
+        sqlx::query_scalar("SELECT service_principal_id FROM platform.connection WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut observer)
             .await?;
+    let error = ProjectService {
+        operation: operation(HostOperation::ServicePrincipalDisable)?,
+        ..disable
+    }
+    .commit(
+        Request::DisablePrincipal(super::PatListRequest {
+            project: triple.project.to_string(),
+            env: triple.env.to_string(),
+            principal_id: principal.into(),
+        }),
+        connect().await?,
+    )
+    .await
+    .err()
+    .context("generic disable accepted a device user")?;
+    ensure!(
+        error
+            .downcast_ref::<wamn_connection::administration::ConnectionError>()
+            .is_some_and(|error| error.code == "edge_device")
+    );
+    ensure!(matches!(
+        crate::control_route::operation_refusal(error),
+        Refusal::Declared(error) if matches!(&*error,
+            DeclaredRefusal::InvalidInput { field, message: Some(message) }
+            if field == "principal_id" && message.contains("wamn edge-device revoke"))
+    ));
+    ensure!(
+        sqlx::query_scalar::<_, bool>(
+            r#"SELECT c.active AND u.active FROM platform.connection c
+               JOIN platform."user" u ON c.service_principal_id=u.id
+               WHERE c.id=$1 AND u.id=$2"#,
+        )
+        .bind(id)
+        .bind(principal)
+        .fetch_one(&mut observer)
+        .await?
+    );
+    let mut client = connect().await?;
+    let device = || json!({"project":"billing","env":"dev","name":"printer"});
+    command(
+        &mut client,
+        &mut admin,
+        &envelope,
+        HostOperation::ConnectionDeactivate,
+        device(),
+        None,
+    )
+    .await
+    .map_err(command_error)?;
+    let permission = async |name: &str, grant: bool| {
+        let input = ConnectionAppRequest {
+            project: triple.project.to_string(),
+            env: triple.env.to_string(),
+            name: name.into(),
+            app: "shop".parse()?,
+        };
+        let (route, request) = if grant {
+            (HostOperation::ConnectionAppGrant, Request::GrantApp(input))
+        } else {
+            (
+                HostOperation::ConnectionAppRevoke,
+                Request::RevokeApp(input),
+            )
+        };
+        ProjectService {
+            operation: operation(route)?,
+            ..create
+        }
+        .commit(request, connect().await?)
+        .await
+    };
+    for _ in 0..2 {
+        permission("printer", true).await?;
+    }
+    ensure!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT created_by=$1 AND updated_by=$1 AND created_at=updated_at
+        FROM platform.connection_app WHERE connection=$2 AND app='shop'"
+        )
+        .bind(Uuid::from(caller))
+        .bind(id)
+        .fetch_one(&mut observer)
+        .await?
+    );
+    let issue = async |key| -> Result<PatToken> {
+        let input = request("printer", key, vec!["orders".parse()?]);
+        let answer = create.run(input, connect, sign, revoke).await?;
         let result: EdgeDeviceCreateResult = serde_json::from_value(answer)?;
         Ok(result.service.token.parse()?)
     };
@@ -196,6 +303,77 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
             .await?
             .is_some()
     );
+    ensure!(sqlx::query_scalar::<_,bool>("SELECT NOT active AND active_generation=1 AND
+        (SELECT array_agg(app ORDER BY app) FROM platform.connection_app WHERE connection=$1)=ARRAY['orders','shop']
+        FROM platform.connection WHERE id=$1").bind(id).fetch_one(&mut observer).await?);
+    for _ in 0..2 {
+        permission("printer", false).await?;
+    }
+    let changes:Vec<String> = sqlx::query_scalar("SELECT type FROM platform.connection_app_history
+        WHERE row_key=jsonb_build_object('connection',$1::uuid,'app','shop') AND changed_by=$2 ORDER BY position")
+        .bind(id).bind(Uuid::from(caller)).fetch_all(&mut observer).await?;
+    ensure!(changes == ["insert", "delete"]);
+    crate::connections::check_edge_refusals(&mut client, &mut admin, &envelope).await?;
+    command(
+        &mut client,
+        &mut admin,
+        &envelope,
+        HostOperation::ConnectionActivate,
+        device(),
+        None,
+    )
+    .await
+    .map_err(command_error)?;
+    ensure!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT active AND active_generation=2 FROM platform.connection WHERE id=$1"
+        )
+        .bind(id)
+        .fetch_one(&mut observer)
+        .await?
+    );
+
+    let mut project_admin = project.admin().await?;
+    let mut seed = provisioning_transaction(&mut project_admin).await?;
+    sqlx::raw_sql("INSERT INTO platform.connection(name,integration_type,auth_type,target_id,active_generation,service_principal_id)
+        VALUES ('other','http','none',uuidv7(),1,uuidv7());
+        INSERT INTO platform.connection_generation(connection_id,generation)
+        SELECT id,1 FROM platform.connection WHERE name='other'").execute(&mut *seed).await?;
+    seed.commit().await?;
+    let collision = create
+        .commit(request("other", key(), vec![]), connect().await?)
+        .await
+        .err()
+        .context("accepted duplicate name")?;
+    ensure!(
+        matches!(crate::control_route::operation_refusal(collision),Refusal::Declared(error) if matches!(*error,DeclaredRefusal::InvalidInput{..}))
+    );
+    ensure!(
+        sqlx::query_scalar::<_, bool>(
+            r#"SELECT integration_type='http' AND active_generation=1 AND active AND
+        NOT EXISTS (SELECT FROM platform."user" WHERE sub='edge.acme.billing.other')
+        FROM platform.connection WHERE name='other'"#
+        )
+        .fetch_one(&mut observer)
+        .await?
+    );
+    for grant in [true, false] {
+        let wrong = permission("other", grant)
+            .await
+            .err()
+            .context("accepted http permission")?;
+        ensure!(
+            matches!(crate::control_route::operation_refusal(wrong),Refusal::Declared(error) if matches!(*error,DeclaredRefusal::InvalidInput{message:Some(_),..}))
+        );
+        let missing = permission("missing", grant)
+            .await
+            .err()
+            .context("accepted missing connection")?;
+        ensure!(
+            matches!(crate::control_route::operation_refusal(missing),Refusal::Declared(error) if matches!(*error,DeclaredRefusal::NotFound{..}))
+        );
+    }
+    let mut stored = observer;
     let mut observer = database::observer(&system.postgres, &system.database).await?;
     let check_revoked = async |observer: &mut sqlx::PgConnection, key: String| -> Result<()> {
         ensure!(
@@ -232,6 +410,25 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
             .await?
             .is_none()
     );
+    ensure!(sqlx::query_scalar::<_,bool>(r#"SELECT NOT c.active AND NOT u.active AND
+        EXISTS (SELECT FROM platform.connection_app WHERE connection=c.id AND app='orders') AND
+        EXISTS (SELECT FROM platform.connection_history ch JOIN platform.user_history uh USING(transaction_id)
+                WHERE ch.row_key=jsonb_build_object('id',c.id) AND uh.row_key=jsonb_build_object('id',u.id)
+                AND ch.type='update' AND uh.type='update' AND ch.operation=$2)
+        FROM platform.connection c JOIN platform."user" u ON c.service_principal_id=u.id WHERE c.id=$1"#)
+        .bind(id).bind(disable.operation).fetch_one(&mut stored).await?);
+    let activated = command(
+        &mut client,
+        &mut admin,
+        &envelope,
+        HostOperation::ConnectionActivate,
+        device(),
+        None,
+    )
+    .await;
+    ensure!(
+        matches!(activated,Err(Refusal::Declared(error)) if matches!(*error,DeclaredRefusal::InvalidInput{..}))
+    );
     let refused = |result: anyhow::Result<serde_json::Value>| -> Result<()> {
         let error = result.err().context("create accepted a revoked device")?;
         if !matches!(
@@ -246,20 +443,58 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
     };
     refused(
         create
-            .run(request("printer", key()), connect, sign, revoke)
+            .run(request("printer", key(), vec![]), connect, sign, revoke)
             .await,
     )?;
 
     // Keep the committed token in memory so we can try it even though create refuses.
     let racing_key = key();
     let committed = create
-        .commit(request("scanner", racing_key.clone()), connect().await?)
+        .commit(
+            request("1scanner", racing_key.clone(), vec![]),
+            connect().await?,
+        )
         .await?;
     let super::Committed::Sign(token, _) = &committed else {
         anyhow::bail!("expected a device to sign");
     };
     let racing_token = token.token.parse()?;
-    disable_device("scanner").await?;
+    let mut scanner = device();
+    scanner["name"] = json!("1scanner");
+    command(
+        &mut client,
+        &mut admin,
+        &envelope,
+        HostOperation::ConnectionDeactivate,
+        scanner.clone(),
+        None,
+    )
+    .await
+    .map_err(command_error)?;
+    let (disabled, activated) = tokio::join!(
+        disable_device("1scanner"),
+        command(
+            &mut client,
+            &mut admin,
+            &envelope,
+            HostOperation::ConnectionActivate,
+            scanner,
+            None
+        )
+    );
+    disabled?;
+    if let Err(error) = activated {
+        ensure!(
+            matches!(error,Refusal::Declared(error) if matches!(*error,DeclaredRefusal::InvalidInput{..}))
+        );
+    }
+    ensure!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT active FROM platform.connection WHERE name='1scanner'"
+        )
+        .fetch_one(&mut stored)
+        .await?
+    );
     refused(create.finish(committed, connect, sign, revoke).await)?;
     check_revoked(&mut observer, racing_key).await?;
     ensure!(

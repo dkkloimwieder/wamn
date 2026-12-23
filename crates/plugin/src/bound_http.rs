@@ -25,6 +25,7 @@ use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::wasmtime::component::Accessor;
 use wash_runtime::wit::{WitInterface, WitWorld};
 
+mod edge;
 mod event;
 use event::CallEvent;
 
@@ -64,6 +65,7 @@ pub struct ConnectionHttp {
     transport: Arc<dyn BoundHttp>,
     host_policy: &'static dyn HostPolicy,
     apps: Arc<RwLock<HashMap<String, AppBinding>>>,
+    edge: Option<async_nats::Client>,
     component: Option<String>,
 }
 impl ConnectionHttp {
@@ -77,9 +79,15 @@ impl ConnectionHttp {
             transport,
             host_policy,
             apps: Arc::default(),
+            edge: None,
             component: None,
         }
     }
+    pub fn with_edge(mut self, client: async_nats::Client) -> Self {
+        self.edge = Some(client);
+        self
+    }
+
     async fn send(&self, scope: &str, request: Request) -> Result<Response, ConnectionError> {
         let requirement = request.requirement;
         let request = wamn_connection::bound_http::Request {
@@ -135,11 +143,7 @@ impl ConnectionHttp {
             .as_ref()
             .ok_or(ConnectionError::AttestationInvalid)?;
         let request = event.request;
-        let alias = event
-            .requirement
-            .parse()
-            .map_err(|_| ConnectionError::Incompatible)?;
-        let binding = {
+        {
             let apps = self
                 .apps
                 .read()
@@ -153,9 +157,19 @@ impl ConnectionHttp {
                 return Err(ConnectionError::AttestationInvalid);
             }
             event.workload = Some(app.workload.clone());
-            invocation
-                .connection(&context.release, &alias)
-                .ok_or(ConnectionError::Unbound)?
+        }
+        let component = invocation
+            .authorized_component(&context.release)
+            .ok_or(ConnectionError::Unbound)?;
+        let Some(binding) = component
+            .connections
+            .iter()
+            .find(|binding| binding.name.as_str() == event.requirement)
+        else {
+            if !component.edge_connections {
+                return Err(ConnectionError::Unbound);
+            }
+            return edge::send(self.edge.as_ref(), &execution, event).await;
         };
         event.integration = Some(binding.integration_type.as_str().to_owned());
         event.connection = binding.connection_id.parse().ok();
@@ -315,6 +329,7 @@ impl HostPlugin for ConnectionHttp {
             transport: Arc::clone(&self.transport),
             host_policy: self.host_policy,
             apps: Arc::clone(&self.apps),
+            edge: self.edge.clone(),
             component: Some(component.id().to_owned()),
         });
         item.add_plugin(BOUND_HTTP_ID, bound);
@@ -334,11 +349,7 @@ impl HostPlugin for ConnectionHttp {
             .context("ingress missing")?;
         let app = wamn_engine::app::bound_app_config(&self.scopes, route.id())
             .context("wamn.app missing")?;
-        if app
-            .components
-            .iter()
-            .any(|component| !component.connections.is_empty())
-        {
+        if app.has_component_connections() {
             self.apps
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

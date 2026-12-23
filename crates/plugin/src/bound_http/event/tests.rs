@@ -101,3 +101,39 @@ fn credential_and_unresolved_policy_mask_even_the_path() {
         );
     }
 }
+
+#[test]
+fn unanswered_device_writes_are_uncertain_even_with_a_guest_key() {
+    use super::super::tests::{capture, fields, request};
+    use super::{CallEvent, ConnectionError, InvocationScopes, Severity};
+    use crate::scope_registry::Authority;
+
+    let (_subscriber, lines) = capture();
+    for (method, dispatched, uncertain) in [
+        ("POST", true, true),
+        ("put", true, true),
+        ("DELETE", true, true),
+        ("GET", true, false),
+        ("head", true, false),
+        ("OPTIONS", true, false),
+        ("PATCH", false, false),
+    ] {
+        let scopes = InvocationScopes::default();
+        scopes.update::<Authority, _>("call", |_| ());
+        let mut request = request();
+        request.method = method.into();
+        request.idempotency_key = Some("guest".into());
+        let mut event = CallEvent::new(&scopes, "call", "printer", &request);
+        event.edge_level = Some(Severity::Info);
+        event.attempts.observed.dispatched = dispatched;
+        event.finish(&Err(ConnectionError::Timeout));
+        assert_eq!(
+            scopes.read::<Authority, _>("call", |a| a.http_outcome_unknown),
+            Some(uncertain)
+        );
+        assert_eq!(
+            fields(&lines.try_recv().unwrap())["effect"] == "uncertain",
+            uncertain
+        );
+    }
+}

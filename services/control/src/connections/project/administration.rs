@@ -288,6 +288,120 @@ impl<'a, 'session> Administration<'a, 'session> {
         Ok(())
     }
 
+    pub(crate) async fn check_principal_disable(
+        &mut self,
+        principal: PrincipalId,
+    ) -> Result<(), ConnectionError> {
+        let device: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM platform.connection
+             WHERE service_principal_id=$1 AND integration_type='edge')",
+        )
+        .bind(Uuid::from(principal))
+        .fetch_one(&mut **self.project)
+        .await
+        .map_err(database_error)?;
+        if device {
+            return Err(refuse("edge_device", "principal_id"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn create_device(
+        &mut self,
+        name: &str,
+        principal: PrincipalId,
+        target: Uuid,
+        apps: &[wamn_registry::AppName],
+    ) -> Result<(), ConnectionError> {
+        let id = if let Some(row) = self.lock_connection(name).await? {
+            if row.integration_type != "edge"
+                || row.auth_type != "none"
+                || row.service_principal_id != Uuid::from(principal)
+            {
+                return Err(refuse("invalid_input", "name"));
+            }
+            row.state.id
+        } else {
+            let row = ConnectionInsert {
+                id: Uuid::new_v4(),
+                integration: "edge".into(),
+                auth: "none".into(),
+                target,
+                authority: None,
+                external: None,
+            };
+            self.insert_connection(&row, name, principal).await?;
+            self.write_generation(
+                row.id,
+                None,
+                None,
+                TokenChange::Keep,
+                LoggingSettings {
+                    level: Some(wamn_log_event::Severity::Info),
+                    payload: Some(false),
+                },
+                &serde_json::json!({}),
+            )
+            .await?;
+            row.id
+        };
+        for app in apps {
+            self.grant_app(id, app).await?;
+        }
+        Ok(())
+    }
+
+    async fn grant_app(
+        &mut self,
+        id: Uuid,
+        app: &wamn_registry::AppName,
+    ) -> Result<(), ConnectionError> {
+        sqlx::query("INSERT INTO platform.connection_app(connection,app) VALUES($1,$2) ON CONFLICT DO NOTHING")
+            .bind(id).bind(app.as_str()).execute(&mut **self.project).await.map_err(database_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn change_app(
+        &mut self,
+        name: &str,
+        app: &wamn_registry::AppName,
+        grant: bool,
+    ) -> Result<(), ConnectionError> {
+        let row = self
+            .lock_connection(name)
+            .await?
+            .ok_or_else(|| refuse("not_found", "name"))?;
+        if row.integration_type != "edge" {
+            return Err(refuse("edge_required", "name"));
+        }
+        if grant {
+            return self.grant_app(row.state.id, app).await;
+        }
+        sqlx::query("DELETE FROM platform.connection_app WHERE connection=$1 AND app=$2")
+            .bind(row.state.id)
+            .bind(app.as_str())
+            .execute(&mut **self.project)
+            .await
+            .map_err(database_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn require_active_device(
+        &mut self,
+        principal: Uuid,
+    ) -> Result<(), ConnectionError> {
+        sqlx::query_scalar::<_, Uuid>(
+            r#"SELECT id FROM platform."user"
+            WHERE id=$1 AND issuer='wamn' AND type='service' AND active FOR UPDATE"#,
+        )
+        .bind(principal)
+        .fetch_optional(&mut **self.project)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| refuse("invalid_input", "principal_id"))?;
+        Ok(())
+    }
+
     pub(crate) async fn update_logging(
         &mut self,
         id: Uuid,
@@ -610,6 +724,17 @@ pub(crate) async fn target(
 ) -> Result<Uuid, ConnectionError> {
     let mut tx = system.begin().await.map_err(database_error)?;
     bind_actor(&mut tx, caller, operation).await?;
+    let target = target_in(&mut tx, org, env, local_only).await?;
+    tx.commit().await.map_err(database_error)?;
+    Ok(target)
+}
+
+pub(crate) async fn target_in(
+    tx: &mut PgConnection,
+    org: &OrgId,
+    env: Option<&str>,
+    local_only: bool,
+) -> Result<Uuid, ConnectionError> {
     let (target, target_type): (Uuid, String) = sqlx::query_as(
         "SELECT destination.id, destination.type FROM registry.env e \
              JOIN registry.target destination ON destination.id=e.target_id \
@@ -617,7 +742,7 @@ pub(crate) async fn target(
     )
     .bind(org.as_str())
     .bind(env)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(tx)
     .await
     .map_err(database_error)?
     .ok_or_else(|| refuse("invalid_input", "target_id"))?;
@@ -627,7 +752,6 @@ pub(crate) async fn target(
             "integration_type",
         ));
     }
-    tx.commit().await.map_err(database_error)?;
     Ok(target)
 }
 
@@ -666,7 +790,7 @@ pub(crate) async fn copy_source(
     source: &mut PgConnection,
     name: &str,
 ) -> Result<Option<CopySource>, ConnectionError> {
-    sqlx::query(
+    let row = sqlx::query(
         "SELECT c.integration_type,c.auth_type,g.parameters,c.authority FROM platform.connection c
          JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation)
          WHERE c.name=$1",
@@ -680,7 +804,14 @@ pub(crate) async fn copy_source(
     }))
     .fetch_optional(source)
     .await
-    .map_err(database_error)
+    .map_err(database_error)?;
+    if row
+        .as_ref()
+        .is_some_and(|source| source.integration_type == "edge")
+    {
+        return Err(refuse("edge_device", "integration_type"));
+    }
+    Ok(row)
 }
 
 pub(super) fn database_error(source: sqlx::Error) -> ConnectionError {

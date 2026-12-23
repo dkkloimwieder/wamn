@@ -6633,6 +6633,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-rustls",
@@ -7362,6 +7363,7 @@ name = "wamn-plugin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats",
  "async-trait",
  "bytes",
  "chrono",
@@ -7371,6 +7373,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nkeys",
  "opentelemetry",
  "postgres-protocol",
  "serde",

@@ -128,9 +128,22 @@ impl Execution<'_> {
                     }
                     Ok(Request::Service(Service::CreateApiService(
                         request.service,
-                        Some(request.public_key),
+                        Some(service::Device {
+                            public_key: request.public_key,
+                            allowed_apps: request.allowed_apps,
+                        }),
                     )))
                 }),
+            HostOperation::ConnectionAppGrant => {
+                parse_route(&routes::CONNECTION_APP_GRANT, payload)
+                    .map(Service::GrantApp)
+                    .map(Request::Service)
+            }
+            HostOperation::ConnectionAppRevoke => {
+                parse_route(&routes::CONNECTION_APP_REVOKE, payload)
+                    .map(Service::RevokeApp)
+                    .map(Request::Service)
+            }
             HostOperation::EdgeDeviceRevoke => parse_route(&routes::EDGE_DEVICE_REVOKE, payload)
                 .map(Service::RevokeDevice)
                 .map(Request::Service),

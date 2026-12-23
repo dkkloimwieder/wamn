@@ -1,7 +1,6 @@
 //! Read edge role permissions from the local bundle's `grants.json`.
 //!
-//! The device principal gets its permissions from its configured role. The
-//! edge serves only anonymous HTTP routes and verifies no incoming tokens.
+//! Platform and device calls take permissions from their own configured role.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,6 +52,10 @@ impl Grants {
         })
     }
 
+    pub(crate) fn has_role(&self, role: &str) -> bool {
+        self.roles.contains_key(role)
+    }
+
     /// The permissions that `roles` hold together. An unknown role holds none.
     pub fn permissions(&self, roles: &[impl AsRef<str>]) -> BTreeSet<String> {
         roles
@@ -61,5 +64,19 @@ impl Grants {
             .flatten()
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_role_can_have_no_permissions() {
+        let grants = Grants {
+            roles: BTreeMap::from([("viewer".into(), BTreeSet::new())]),
+        };
+        assert!(grants.has_role("viewer"));
+        assert!(!grants.has_role("unknown"));
     }
 }

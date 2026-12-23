@@ -33,13 +33,20 @@ impl ConnectionInvocation {
 
     /// Identify the executing component only if it declares this operation.
     pub fn authorized_component_name<'a>(&self, app: &'a AppConfig) -> Option<&'a str> {
+        Some(&self.authorized_component(app)?.name)
+    }
+
+    pub fn authorized_component<'a>(
+        &self,
+        app: &'a AppConfig,
+    ) -> Option<&'a wamn_app::app_config::AppComponent> {
         let component = app.components.iter().find(|component| {
             component.package == self.package_id
                 && component.digest == self.component_digest
                 && component.name == self.component.as_str()
         })?;
         component.operations.get(&self.operation)?;
-        Some(&component.name)
+        Some(component)
     }
 
     /// Build call authority from the configured operation and its exact sibling.

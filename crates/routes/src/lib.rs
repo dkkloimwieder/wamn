@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use wamn_package::WORKFLOW_PACKAGE_ID;
 use wamn_registry::AppName;
 
+pub mod edge_call;
 pub mod exposure;
 mod host_route;
 pub mod host_wire;
@@ -11,6 +12,7 @@ pub mod http_route_data;
 pub mod read_query;
 #[cfg(test)]
 mod read_query_tests;
+pub mod route_http;
 mod route_identity;
 
 pub use host_route::{

@@ -7,11 +7,12 @@ use async_nats::{ConnectOptions, Event, ServerError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
-use crate::{connection, pending::timestamp};
+use crate::{config::TargetConfig, connection, pending::timestamp};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
+    role: Option<String>,
     url: String,
     creds_file: PathBuf,
     ca_file: Option<PathBuf>,
@@ -21,10 +22,11 @@ pub(crate) struct Settings {
 pub(crate) struct Connection {
     url: async_nats::ServerAddr,
     options: ConnectOptions,
+    calls: Option<(String, String)>,
 }
 
 impl Settings {
-    pub(crate) fn prepare(self) -> anyhow::Result<Connection> {
+    pub(crate) fn prepare(self, target: &TargetConfig) -> anyhow::Result<Connection> {
         let url = url::Url::parse(&self.url).context("invalid platform.url")?;
         ensure!(
             url.scheme() == "wss"
@@ -50,7 +52,26 @@ impl Settings {
             !roots.is_empty(),
             "platform.ca_file or system roots required"
         );
+        let calls = self
+            .role
+            .map(|role| -> anyhow::Result<_> {
+                ensure!(
+                    role.parse::<wamn_role::RoleName>()
+                        .is_ok_and(|parsed| parsed.as_str() == role),
+                    "invalid platform.role"
+                );
+                let (subject, login) = device_subject(&creds)
+                    .context("platform.role requires one device subscription")?;
+                ensure!(
+                    login.org == target.org && login.env == target.env && login.project == target.project,
+                    "platform login (org {}, environment {}, project {}) differs from [target] (org {}, environment {}, project {})",
+                    login.org, login.env, login.project, target.org, target.env, target.project
+                );
+                Ok((subject, role))
+            })
+            .transpose()?;
         let options = ConnectOptions::new()
+            .subscription_capacity(64)
             .credentials(&creds)
             .map_err(|_| {
                 anyhow::anyhow!("invalid platform.creds_file {}", self.creds_file.display())
@@ -61,8 +82,40 @@ impl Settings {
             .retry_on_initial_connect()
             .max_reconnects(None)
             .reconnect_delay_callback(move |attempt| delay(attempt, maximum));
-        Ok(Connection { url, options })
+        Ok(Connection {
+            url,
+            options,
+            calls,
+        })
     }
+}
+
+// The server verifies the signature and enforces these permissions at login.
+fn device_subject(creds: &str) -> Option<(String, TargetConfig)> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let jwt = creds
+        .split_once("-----BEGIN NATS USER JWT-----")?
+        .1
+        .trim_start()
+        .lines()
+        .next()?;
+    let bytes = URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let [subject] = claims["nats"]["sub"]["allow"].as_array()?.as_slice() else {
+        return None;
+    };
+    let subject = subject.as_str()?;
+    let mut parts = subject.split('.');
+    if parts.next()? != "edge" {
+        return None;
+    }
+    let org = parts.next()?.parse().ok()?;
+    let env = parts.next()?.parse().ok()?;
+    let project = parts.next()?.parse().ok()?;
+    let device = parts.next()?;
+    (wamn_registry::identifiers::api_service_name_is_valid(device)
+        && subject == wamn_registry::name::edge_device_subject(&org, &project, &env, device))
+    .then(|| (subject.to_owned(), TargetConfig { org, project, env }))
 }
 
 // async-nats calls this before even the first dial, and resets on success.
@@ -81,9 +134,14 @@ pub(crate) struct State {
 }
 
 impl Connection {
+    pub(crate) fn role(&self) -> Option<&str> {
+        self.calls.as_ref().map(|(_, role)| role.as_str())
+    }
+
     pub(crate) fn start(
         self,
         mut stopped: watch::Receiver<bool>,
+        operation: std::sync::Arc<crate::operation::EdgeOperation>,
     ) -> (watch::Receiver<State>, tokio::task::JoinHandle<()>) {
         let (state, status) = watch::channel(State::default());
         let task = tokio::spawn(async move {
@@ -98,11 +156,38 @@ impl Connection {
                 down(&state, "invalid platform.url".into());
                 return;
             };
+            let calls = if let Some((subject, role)) = self.calls {
+                let Ok(subscription) = client.queue_subscribe(subject, "wamn-edge".into()).await
+                else {
+                    down(&state, "subscription failed".into());
+                    return;
+                };
+                Some(tokio::spawn(crate::calls::listen(
+                    client.clone(),
+                    subscription,
+                    operation,
+                    role,
+                    stopped.clone(),
+                )))
+            } else {
+                None
+            };
             tokio::select! {
                 _ = stopped.wait_for(|done| *done) => {},
                 () = monitor(&state, &mut events) => {},
             }
-            let _ = client.drain().await;
+            let flush_replies = calls.is_some();
+            let remaining = match calls {
+                Some(calls) => calls.await.unwrap_or_default(),
+                None => crate::calls::SHUTDOWN_TIMEOUT,
+            };
+            let _ = tokio::time::timeout(remaining, async {
+                if flush_replies {
+                    let _ = client.flush().await;
+                }
+                let _ = client.drain().await;
+            })
+            .await;
         });
         (status, task)
     }
@@ -172,13 +257,39 @@ fn down(state: &watch::Sender<State>, reason: String) {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/login.rs"]
+mod login;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt as _;
 
+    fn target() -> TargetConfig {
+        TargetConfig {
+            org: "org-a".parse().unwrap(),
+            env: "edge".parse().unwrap(),
+            project: "plant".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn platform_role_requires_a_login_for_the_target_environment() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        login::operator(file.as_file_mut()).unwrap();
+        let mut settings = settings(file.path().into());
+        settings.role = Some("operator".into());
+        let mut target = target();
+        assert!(settings.clone().prepare(&target).is_ok());
+        target.env = "staging".parse().unwrap();
+        let error = settings.prepare(&target).err().unwrap().to_string();
+        assert!(error.contains("edge") && error.contains("staging"));
+    }
+
     fn settings(path: PathBuf) -> Settings {
         Settings {
+            role: None,
             url: "wss://example.org".into(),
             creds_file: path,
             ca_file: None,
@@ -193,7 +304,10 @@ mod tests {
         let creds = wamn_identity::nats::credentials("test", &key).unwrap();
         std::fs::write(file.path(), creds.as_bytes()).unwrap();
         let mut valid = settings(file.path().into());
-        assert!(valid.clone().prepare().is_ok());
+        assert!(valid.clone().prepare(&target()).is_ok());
+        let mut missing_subject = valid.clone();
+        missing_subject.role = Some("admin".into());
+        assert!(missing_subject.prepare(&target()).is_err());
         for url in [
             "ws://host",
             "https://host",
@@ -206,29 +320,37 @@ mod tests {
         ] {
             let mut invalid = valid.clone();
             invalid.url = url.into();
-            assert!(invalid.prepare().is_err());
+            assert!(invalid.prepare(&target()).is_err());
         }
         valid.max_reconnect_wait_seconds = Some(0);
-        assert!(valid.clone().prepare().is_err());
+        assert!(valid.clone().prepare(&target()).is_err());
         valid.max_reconnect_wait_seconds = None;
         valid.ca_file = Some(file.path().join("missing"));
-        assert!(valid.clone().prepare().is_err());
+        assert!(valid.clone().prepare(&target()).is_err());
         valid.ca_file = None;
         for (mode, accepted) in [(0o400, true), (0o640, false), (0o604, false)] {
             file.as_file()
                 .set_permissions(Permissions::from_mode(mode))
                 .unwrap();
-            assert_eq!(valid.clone().prepare().is_ok(), accepted, "mode {mode:o}");
+            assert_eq!(
+                valid.clone().prepare(&target()).is_ok(),
+                accepted,
+                "mode {mode:o}"
+            );
         }
     }
 
     #[test]
     fn credentials_must_exist_and_be_a_regular_file() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(settings(dir.path().into()).prepare().is_err());
-        assert!(settings(dir.path().join("missing")).prepare().is_err());
+        assert!(settings(dir.path().into()).prepare(&target()).is_err());
+        assert!(
+            settings(dir.path().join("missing"))
+                .prepare(&target())
+                .is_err()
+        );
         let file = tempfile::NamedTempFile::new().unwrap();
-        assert!(settings(file.path().into()).prepare().is_err());
+        assert!(settings(file.path().into()).prepare(&target()).is_err());
     }
 
     #[test]

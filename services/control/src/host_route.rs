@@ -187,6 +187,8 @@ impl HostRouteDelivery {
             | HostOperation::ApiServiceCreate
             | HostOperation::EdgeDeviceCreate
             | HostOperation::EdgeDeviceRevoke
+            | HostOperation::ConnectionAppGrant
+            | HostOperation::ConnectionAppRevoke
             | HostOperation::CaptureGapRecover
             | HostOperation::CaptureGapClose
             | HostOperation::AppStop

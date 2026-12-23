@@ -12,8 +12,8 @@
 use crate::host_wire::{
     ApiServiceCreateRequest, ApiServiceCreateResult, AppChoice, AppDeployRequest, AppDeployResult,
     AppMineResult, AppRollbackRequest, AppStopRequest, AppUserListResult, CaptureGapCloseRequest,
-    ConnectionActivateRequest, ConnectionAuthorizeRequest, ConnectionAuthorizeResult,
-    ConnectionCopyRequest, ConnectionGetResult, ConnectionListResult,
+    ConnectionActivateRequest, ConnectionAppRequest, ConnectionAuthorizeRequest,
+    ConnectionAuthorizeResult, ConnectionCopyRequest, ConnectionGetResult, ConnectionListResult,
     ConnectionSetCredentialRequest, ConnectionStatusResult, ConnectionSummary, ConnectionTest,
     ConnectionTestRequest, ConnectionWriteRequest, ControlMineRequest, ControlMineResult,
     DeclaredRefusal, EdgeDeviceCreateRequest, EdgeDeviceCreateResult, EdgeDeviceRevokeRequest,
@@ -398,6 +398,12 @@ host_routes! {
         JOB_REFUSALS;
     EdgeDeviceRevoke(EDGE_DEVICE_REVOKE, EdgeDeviceRevokeRequest, UserRoleRevokeResult):
         Control, "edge_device.revoke", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    ConnectionAppGrant(CONNECTION_APP_GRANT, ConnectionAppRequest, UserRoleGrantResult):
+        Control, "connection_app.grant", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    ConnectionAppRevoke(CONNECTION_APP_REVOKE, ConnectionAppRequest, UserRoleRevokeResult):
+        Control, "connection_app.revoke", Command, "POST", ProjectAdmin,
         JOB_REFUSALS;
     AppStop(APP_STOP, AppStopRequest, AppDeployResult):
         Control, "app.stop", Command, "POST", ProjectAdmin,
@@ -1035,6 +1041,23 @@ fn wire_item(member: &str, value: Value, keyed: bool) -> Value {
 mod tests {
     use super::*;
     use crate::host_operations::NUMBER_SEQUENCE_SET;
+
+    #[test]
+    fn device_apps_default_to_empty_and_use_application_names() -> serde_json::Result<()> {
+        let mut input = json!({"project":"alpha","env":"dev","name":"1printer",
+            "roles":["reader"],"display_name":"Printer","lifetime_seconds":3600,"public_key":""});
+        let route = host_operations::EDGE_DEVICE_CREATE;
+        assert!(route.parse(&input)?.allowed_apps.is_empty());
+        input["allowed_apps"] = json!(["shop", "order-entry"]);
+        let request = route.parse(&input)?;
+        assert_eq!(
+            serde_json::to_value(request.allowed_apps)?,
+            input["allowed_apps"]
+        );
+        input["allowed_apps"] = json!(["invalid--name"]);
+        assert!(route.parse(&input).is_err());
+        Ok(())
+    }
 
     #[test]
     fn log_read_is_granted_in_the_requested_environment() {

@@ -34,6 +34,7 @@ fn request(state: RequestState) -> InboundRequest {
             digest: wamn_digest::bytes_sha256(b"shop"),
             connections: vec![],
             schema: None,
+            edge_connections: false,
             written_join_order: false,
             operations: [(operation.parse().unwrap(), policy)].into(),
         }],

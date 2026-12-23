@@ -1,4 +1,4 @@
-//! Signed requests through the pinned ingress component and the device host.
+//! Signed requests through the prepared ingress component on the cloud host.
 use serde_json::{Value, json};
 use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -11,11 +11,6 @@ use wamn_app::ingress::{
     AuthRejection, AuthenticatedCaller, AuthenticationRequest, CredentialHeader, CredentialType,
     RouteAuthenticator, RoutePolicy, RouteProvider, SignatureFailure, SignatureObservation,
     SignedConnection, signature_unauthorized,
-};
-use wamn_digest::{bytes_sha256, canonical_json_bytes};
-use wamn_edge_document::{
-    RELEASE_MANIFEST_FILE_NAME, ServingManifest,
-    edge_bundle::{BUNDLE_FILE_NAME, EdgeBundle},
 };
 use wamn_engine::{
     entry_operation::operation::{self, Refusal},
@@ -284,9 +279,11 @@ async fn guest(lines: &mut mpsc::UnboundedReceiver<Value>) -> anyhow::Result<()>
                 volumes: vec![],
                 components: vec![Component {
                     name: "ingress".into(),
-                    bytes: bytes::Bytes::from_static(include_bytes!(
-                        "fixtures/edge-device/ingress.wasm"
-                    )),
+                    bytes: std::fs::read(
+                        std::env::var_os("WAMN_INGRESS_COMPONENT")
+                            .expect("run cargo xtask prepare-tests and load its exports"),
+                    )?
+                    .into(),
                     ..Default::default()
                 }],
                 host_interfaces: vec![
@@ -346,93 +343,18 @@ async fn guest(lines: &mut mpsc::UnboundedReceiver<Value>) -> anyhow::Result<()>
     Ok(())
 }
 
-async fn device(lines: &mut mpsc::UnboundedReceiver<Value>) -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    for entry in std::fs::read_dir(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/edge-device"
-    ))? {
-        let entry = entry?;
-        std::fs::copy(entry.path(), root.join(entry.file_name()))?;
-    }
-    let manifest_path = root.join(RELEASE_MANIFEST_FILE_NAME);
-    let mut manifest: ServingManifest = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
-    manifest
-        .attachments
-        .get_mut("reading-send-anonymous")
-        .unwrap()
-        .auth_policy = Routes::new().definition.auth_policy;
-    let manifest = manifest.canonical_bytes();
-    std::fs::write(manifest_path, &manifest)?;
-    let path = root.join(BUNDLE_FILE_NAME);
-    let mut bundle: EdgeBundle = serde_json::from_slice(&std::fs::read(&path)?)?;
-    bundle.manifest = bytes_sha256(&manifest);
-    let bundle = canonical_json_bytes(&json!(bundle));
-    std::fs::write(path, &bundle)?;
-    let digest = bytes_sha256(&bundle);
-    let config = root.join("edge.toml");
-    std::fs::write(
-        &config,
-        format!(
-            r#"
-[target]
-org="org-a"
-project="plant"
-env="edge"
-[release]
-dir="{dir}"
-digest="{digest}"
-[store]
-db="{dir}/edge.db"
-[http]
-route_host="{HOST}"
-listen="127.0.0.1:0"
-[connection.platform]
-type="http"
-url="https://127.0.0.1"
-token_file="/missing"
-[connection.readings]
-type="http"
-url="https://127.0.0.1"
-token_file="/missing"
-store_and_forward=true
-{devices}
-"#,
-            devices = include_str!("support/devices.toml"),
-            dir = root.display()
-        ),
-    )?;
-    let edge = wamn_edge::serve(wamn_edge::EdgeConfig::load(&config)?).await?;
-    let start = lines.try_recv()?;
-    let fields: Value = serde_json::from_str(start["fields_json"].as_str().unwrap())?;
-    let addr = fields["addr"].as_str().unwrap().parse()?;
-    response(
-        post(addr, "/reading/send-anonymous", "accepted", "{}").await?,
-        401,
-    )
-    .await?;
-    edge.stop().await?;
-    let line = lines.try_recv()?;
-    let fields: Value = serde_json::from_str(line["fields_json"].as_str().unwrap())?;
-    assert_eq!(fields["failure"], "unbound_connection");
-    assert!(lines.is_empty());
-    Ok(())
-}
-
 #[tokio::test]
 async fn one_connection_event_per_signed_request() -> anyhow::Result<()> {
     let (tx, mut lines) = mpsc::unbounded_channel();
     let layer = JsonLayer {
-        service: "edge",
+        service: "host",
         writer: move |ref line: Vec<u8>| tx.send(serde_json::from_slice(line).unwrap()).unwrap(),
     }
     .with_filter(filter_fn(|meta| {
         meta.target() == wamn_log_event::CONNECTION_TARGET
-            || (meta.target() == "wamn_edge::serve" && meta.fields().field("addr").is_some())
     }));
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))?;
     tokio::time::timeout(Duration::from_secs(60), guest(&mut lines)).await??;
-    tokio::time::timeout(Duration::from_secs(60), device(&mut lines)).await??;
+
     Ok(())
 }

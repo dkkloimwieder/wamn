@@ -1,0 +1,23 @@
+[package]
+name = "edge-caller"
+version.workspace = true
+edition.workspace = true
+description = "Call a printer and scale through an edge connection"
+license = "Apache-2.0"
+
+[package.metadata.cargo-machete]
+# The generated operation adapters call wamn-guest.
+ignored = ["wamn-guest"]
+
+[dependencies]
+serde_json.workspace = true
+wamn-guest = { workspace = true }
+wit-bindgen = { workspace = true }
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[lints]
+workspace = true

@@ -13,7 +13,6 @@ use wamn_edge_document::ServingComponent;
 use wamn_edge_document::ServingManifest;
 use wamn_edge_document::ServingRelease;
 use wamn_edge_document::edge_bundle::GRANTS_FILE_NAME;
-use wamn_edge_document::edge_bundle::INGRESS_FILE_NAME;
 use wamn_edge_document::edge_bundle::{BUNDLE_FILE_NAME, BUNDLE_FORMAT};
 use wamn_package::PackageCoordinate;
 
@@ -32,7 +31,6 @@ const PERMISSION: &str = "scale:device/record@1.0.0";
 /// A registered export is keyed by its permission identity.
 const OPERATION: &str = PERMISSION;
 const BODY: &[u8] = b"the device component bytes";
-const INGRESS: &[u8] = b"the route guest bytes";
 
 fn manifest() -> ServingManifest {
     ServingManifest {
@@ -85,7 +83,6 @@ struct Bundle {
     manifest: Vec<u8>,
     grants: Vec<u8>,
     body: Vec<u8>,
-    ingress: Vec<u8>,
 }
 
 impl Bundle {
@@ -95,7 +92,6 @@ impl Bundle {
             grants: serde_json::to_vec(&json!({"roles": {"operator": [PERMISSION]}}))
                 .expect("grants"),
             body: BODY.to_vec(),
-            ingress: INGRESS.to_vec(),
         }
     }
 
@@ -109,12 +105,10 @@ impl Bundle {
             "format": BUNDLE_FORMAT,
             "manifest": bytes_sha256(&self.manifest),
             "grants": bytes_sha256(&self.grants),
-            "ingress": bytes_sha256(&self.ingress),
         }))
         .expect("bundle");
         write(directory.path(), RELEASE_MANIFEST_FILE_NAME, &self.manifest);
         write(directory.path(), GRANTS_FILE_NAME, &self.grants);
-        write(directory.path(), INGRESS_FILE_NAME, &self.ingress);
         let tag = bytes_sha256(BODY);
         let tag = tag.hex();
         write(directory.path(), &format!("{tag}.wasm"), &self.body);
@@ -156,7 +150,6 @@ async fn a_pinned_bundle_loads_and_grants_permissions_by_role() {
         &bytes_sha256(&bundle.manifest)
     );
     assert_eq!(release.components().as_ref(), [fact()]);
-    assert_eq!(release.ingress(), INGRESS);
     assert_eq!(
         release.grants().permissions(&["operator", "viewer"]),
         BTreeSet::from([PERMISSION.to_owned()])
@@ -196,4 +189,16 @@ async fn grants_name_only_permissions_the_release_requires() {
         let (directory, digest) = bundle.write();
         assert!(refused(directory.path(), &digest).await, "{grants}");
     }
+}
+
+#[tokio::test]
+async fn a_previous_bundle_format_is_refused_even_with_current_files() {
+    let (directory, _) = Bundle::valid().write();
+    let path = directory.path().join(BUNDLE_FILE_NAME);
+    let mut bundle: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    bundle["format"] = json!(BUNDLE_FORMAT - 1);
+    let bytes = serde_json::to_vec(&bundle).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    assert!(refused(directory.path(), &bytes_sha256(&bytes)).await);
 }

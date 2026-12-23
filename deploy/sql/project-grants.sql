@@ -3,6 +3,7 @@ GRANT USAGE ON SCHEMA catalog TO wamn_app;
 
 GRANT USAGE ON SCHEMA platform TO wamn_app;
 GRANT SELECT ON platform.external_system, platform.connection, platform.connection_generation TO wamn_app;
+REVOKE ALL ON platform.connection_app FROM wamn_app;
 REVOKE ALL ON platform.credential, platform.credential_value,
     platform.oauth_token, platform.oauth_authorization FROM wamn_app;
 REVOKE ALL ON platform.connection_event, platform.connection_event_type,

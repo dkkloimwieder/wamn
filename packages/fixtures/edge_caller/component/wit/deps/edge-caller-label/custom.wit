@@ -1,0 +1,52 @@
+interface print {
+  use wamn:node/types@0.2.0.{node-context, node-error, json-value};
+
+  record print-request {
+    device: string,
+    print-id: string,
+    text: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record transport-detail {
+    body: string,
+  }
+
+  variant print-error {
+    internal-error,
+    unbound,
+    authority-denied,
+    timeout,
+    transport(transport-detail),
+    incompatible,
+    attestation-invalid,
+    credential-unavailable,
+    unauthorized,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+  }
+
+  record print-item {
+    request-id: string,
+    input: result<print-request, invalid-input-detail>,
+  }
+
+  record print-result {
+    status: s32,
+    body: string,
+  }
+
+  record print-outcome {
+    request-id: string,
+    outcome: result<print-result, print-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<print-item>) -> result<list<print-outcome>, node-error>;
+}

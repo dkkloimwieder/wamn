@@ -27,6 +27,7 @@ pub struct NativeInvocation {
     pub input: String,
     /// The facts of this call that only the policy reads.
     pub facts: EdgeFacts,
+    pub writes: crate::writes::Writes,
     pub app: Arc<NativeApp>,
 }
 
@@ -110,7 +111,10 @@ impl GuestCall for NativeCall {
                         });
                         let lifetime = scopes.enter(
                             scope_id.to_string(),
-                            [Box::new(call) as Box<dyn std::any::Any + Send + Sync>],
+                            [
+                                Box::new(call) as Box<dyn std::any::Any + Send + Sync>,
+                                Box::new(request.writes),
+                            ],
                             InvocationTrace::capture(),
                         )?;
                         scopes.set_execution(&scope_id, execution.clone())?;

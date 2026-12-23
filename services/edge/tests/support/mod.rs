@@ -15,8 +15,6 @@ use wamn_edge_document::edge_bundle::BUNDLE_FILE_NAME;
 pub const ATTACHMENT: &str = "reading-send-http";
 /// The role of the local device caller.
 pub const ROLE: &str = "admin";
-/// The route host of the release.
-pub const HOST: &str = "receiving.localhost";
 pub const ORG: &str = "org-a";
 pub const PRINCIPAL: &str = "0b5c7f3e-9a41-4d2e-8f6a-1c2d3e4f5a6b";
 /// The project and environment of the release.
@@ -157,10 +155,6 @@ digest = "{digest}"
 
 [store]
 db = "{db}"
-
-[http]
-route_host = "{HOST}"
-listen = "127.0.0.1:0"
 
 [device]
 connection = "scale"

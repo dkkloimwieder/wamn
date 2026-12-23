@@ -103,11 +103,20 @@ The [PostgreSQL test](../../crates/env/src/tests/history_retention_live.rs) chec
 Project admins manage [edge devices](../operations/edge.md#connect-to-the-platform) in their project and environment.
 `edge_device.create` takes the device public key. The private key stays on the computer that runs the CLI.
 In one project transaction, control creates or reuses the service user, grants roles, revokes earlier tokens and issues a token.
+The same transaction creates an `edge` connection with the device name and service user.
+It allows only the apps listed in `allowed_apps`, empty by default.
+A repeat keeps the connection, its active state and existing permissions and adds the listed apps.
 Control commits and closes the connection before it asks identity to sign a NATS login with the same expiry.
 It checks the service user again before it returns the token and login.
 If a concurrent revoke disables the user, control revokes the key and refuses the request.
 
-`edge_device.revoke` disables the service user by name.
+Project admins use `connection_app.grant` and `connection_app.revoke` for one device and app name.
+Both accept repeats and work on inactive edge connections. They refuse other connection types.
+Ordinary connection create, change, copy, credential and test routes refuse type `edge`.
+Admins can deactivate and activate the connection while the device is active.
+
+`edge_device.revoke` disables the service user and deactivates the connection in one transaction.
+A revoked device cannot be activated.
 Control commits and closes the connection before it asks identity to revoke the key.
 A repeat calls identity again. Control refuses an unknown name.
 If identity fails after either commit, run the same command again.
@@ -116,6 +125,7 @@ If identity fails after either commit, run the same command again.
 `wamn create-api-service` saves that response to the selected private file and prints only its principal id.
 The response carries the raw token once. The database stores only its hash.
 `service_principal.create` and `service_principal.disable` manage local service rows.
+`service_principal.disable` refuses device users even when the connection is inactive. Use `edge_device.revoke` for devices.
 `pat.issue` and `pat.list` use the given service principal ID.
 `pat.revoke` uses the token prefix and requires an org admin.
 Each route takes `project` and `env` and uses the matching public connection file in the administration directory. The database client reads the three credential files from the named login subdirectory.

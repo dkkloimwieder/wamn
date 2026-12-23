@@ -11,12 +11,11 @@ use sqlx::sqlite::{
     SqliteSynchronous,
 };
 use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
-use tokio::sync::Mutex;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const SCHEMA: &str = "
 CREATE TABLE claim (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     partition TEXT NOT NULL,
     operation TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
@@ -25,6 +24,7 @@ CREATE TABLE claim (
     outcome TEXT,
     UNIQUE (partition, operation, idempotency_key)
 ) STRICT;
+CREATE INDEX claim_begun_at ON claim(begun_at);
 CREATE TABLE pending_request (
     id INTEGER PRIMARY KEY, connection TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL,
     headers TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -38,8 +38,6 @@ CREATE INDEX pending_request_next ON pending_request
 #[derive(Debug)]
 struct Writer {
     pool: SqlitePool,
-    revision_id: uuid::Uuid,
-    completed_claims: Mutex<u64>,
     // Keep process ownership even while SQLx replaces a failed connection.
     ownership: Arc<std::fs::File>,
     closed: tokio::sync::watch::Sender<()>,
@@ -147,6 +145,7 @@ impl EdgeStore {
                 .execute(&mut *transaction)
                 .await?;
             }
+            expire(&mut transaction).await?;
             transaction.commit().await?;
             anyhow::Ok(())
         }
@@ -158,8 +157,6 @@ impl EdgeStore {
         Ok(Self {
             writer: Arc::new(Writer {
                 pool,
-                revision_id: uuid::Uuid::new_v4(),
-                completed_claims: Mutex::new(0),
                 ownership: Arc::new(ownership),
                 closed: tokio::sync::watch::Sender::new(()),
             }),
@@ -193,12 +190,7 @@ impl EdgeStore {
         request: &[u8],
     ) -> anyhow::Result<Claim> {
         let mut transaction = self.pool().begin().await?;
-        // Retention far exceeds the maximum call duration, so late completion cannot
-        // update a replacement claim.
-        sqlx::query("DELETE FROM claim WHERE outcome IS NULL AND begun_at < ?")
-            .bind(now_ms()?.saturating_sub(30 * 24 * 60 * 60 * 1000))
-            .execute(&mut *transaction)
-            .await?;
+        expire(&mut transaction).await?;
         let operation = wamn_package::sealed_operation_reference(operation.as_str());
         // This first write serializes claims before their lookup.
         let inserted = sqlx::query("INSERT INTO claim (partition, operation, idempotency_key, request, begun_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (partition, operation, idempotency_key) DO NOTHING")
@@ -235,15 +227,8 @@ impl EdgeStore {
             .await?
             .rows_affected();
         anyhow::ensure!(changed == 1, "claim {id} is not open");
-        // Finish the commit and publish its revision even if the caller stops waiting.
-        let writer = Arc::clone(&self.writer);
-        tokio::spawn(async move {
-            let mut completed_claims = writer.completed_claims.lock().await;
-            transaction.commit().await?;
-            *completed_claims += 1;
-            Ok(())
-        })
-        .await?
+        transaction.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn release(&self, id: i64) -> anyhow::Result<()> {
@@ -255,11 +240,14 @@ impl EdgeStore {
         anyhow::ensure!(changed == 1, "claim {id} is not open");
         Ok(())
     }
+}
 
-    pub(crate) async fn revision(&self) -> String {
-        let count = *self.writer.completed_claims.lock().await;
-        format!("{}-{count}", self.writer.revision_id)
-    }
+async fn expire(connection: &mut sqlx::SqliteConnection) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM claim WHERE begun_at < ?")
+        .bind(now_ms()?.saturating_sub(30 * 24 * 60 * 60 * 1000))
+        .execute(connection)
+        .await?;
+    Ok(())
 }
 
 pub(crate) fn now_ms() -> anyhow::Result<i64> {
@@ -277,9 +265,6 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("edge.db");
         let store = EdgeStore::open(&path).await.unwrap();
-        let initial_revision = store.revision().await;
-        let (revision_id, count) = initial_revision.rsplit_once('-').unwrap();
-        assert_eq!(count, "0");
         let closed = store.closed();
         assert!(EdgeStore::open(&path).await.is_err());
         store.pool().acquire().await.unwrap().close().await.unwrap();
@@ -361,7 +346,6 @@ mod tests {
             Claim::InProgress
         ));
         assert!(store.complete(id, "key").await.is_err());
-        assert_eq!(store.revision().await, format!("{revision_id}-1"));
         drop(store);
         closed.wait().await.unwrap();
         let reopened = EdgeStore::open(&path).await.unwrap();
@@ -379,12 +363,65 @@ mod tests {
             panic!("durable outcome replays");
         };
         assert_eq!(key, "key");
-        let revision = reopened.revision().await;
-        let (reopened_id, count) = revision.rsplit_once('-').unwrap();
-        assert_ne!(reopened_id, revision_id);
-        assert_eq!(count, "0");
         drop(reopened);
         closed.wait().await.unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_ids_are_reusable_whether_or_not_the_call_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edge.db");
+        let store = EdgeStore::open(&path).await.unwrap();
+        let partition = "partition".parse().unwrap();
+        let operation = "sample:device/write@1".parse().unwrap();
+        let Claim::New(old) = store
+            .claim(&partition, &operation, "released", &[1])
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        store.release(old).await.unwrap();
+        for key in ["completed", "unfinished"] {
+            let Claim::New(id) = store
+                .claim(&partition, &operation, key, &[1])
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            if key == "completed" {
+                assert!(store.complete(old, "late").await.is_err());
+                assert!(store.release(old).await.is_err());
+                store.complete(id, "done").await.unwrap();
+            }
+        }
+        sqlx::query("UPDATE claim SET begun_at=0")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        for key in ["completed", "unfinished"] {
+            assert!(matches!(
+                store
+                    .claim(&partition, &operation, key, &[2])
+                    .await
+                    .unwrap(),
+                Claim::New(_)
+            ));
+        }
+        sqlx::query("UPDATE claim SET begun_at=0")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let closed = store.closed();
+        drop(store);
+        closed.wait().await.unwrap();
+        let store = EdgeStore::open(&path).await.unwrap();
+        let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM claim)")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(empty);
     }
 }

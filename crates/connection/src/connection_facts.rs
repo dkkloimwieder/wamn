@@ -16,6 +16,17 @@ use wamn_connection_type::http_auth::{ApiKeyLocation, AuthType};
 use wamn_connection_type::{BlobstoreDefinition, ConnectionDefinitionError, RequirementType};
 use wamn_postgres::WamnPostgres;
 
+/// One live permission check, never retained in connection memory.
+#[derive(Debug)]
+pub struct EdgeConnection {
+    pub id: uuid::Uuid,
+    pub integration: String,
+    pub active: bool,
+    pub allowed: bool,
+    pub user: wamn_identity_protocol::PrincipalId,
+    pub log_level: wamn_log_event::Severity,
+}
+
 /// The active connection facts and their generation.
 #[derive(Debug)]
 pub struct ConnectionAnswer {
@@ -158,6 +169,15 @@ impl ConnectionFacts {
     pub fn reader(&self) -> &ConnectionCredentials {
         &self.reader
     }
+    pub async fn edge_connection(
+        &self,
+        name: &str,
+        app: &wamn_registry::AppName,
+    ) -> anyhow::Result<Option<EdgeConnection>> {
+        let pools = self.reader.project_connections(&self.project, &self.env)?;
+        crate::project_connections::edge_connection(&pools, &self.project, name, app.as_str()).await
+    }
+
     /// Read the live connection fact before reusing cached generation metadata.
     pub async fn answer(&self, id: &uuid::Uuid) -> anyhow::Result<Option<Arc<ConnectionAnswer>>> {
         self.answer_from(id, &mut ConnectionSource::Pool).await

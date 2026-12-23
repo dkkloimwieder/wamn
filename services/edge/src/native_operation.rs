@@ -25,6 +25,7 @@ pub struct OperationCall<'a> {
     pub input: &'a serde_json::Value,
     /// The facts of this call that only the policy reads.
     pub facts: EdgeFacts,
+    pub writes: crate::writes::Writes,
 }
 
 impl fmt::Debug for OperationCall<'_> {
@@ -58,6 +59,7 @@ pub async fn invoke_operation(
             context: call.context,
             input: json,
             facts: call.facts,
+            writes: call.writes,
             app: Arc::clone(app),
         },
     )

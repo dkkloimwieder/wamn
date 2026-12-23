@@ -6,7 +6,7 @@ use wamn_component_policy::{PackageManifest, instance_type, normalize_component_
 use wamn_digest::bytes_sha256;
 use wamn_edge_document::edge_bundle::local_component_path;
 use wamn_edge_document::{RELEASE_MANIFEST_FILE_NAME, RouteAttachment, ServingManifest};
-use wamn_package::{AttachmentAuthPolicy, ComponentDeclaration, PackageCoordinate};
+use wamn_package::{ComponentDeclaration, PackageCoordinate};
 use wash_runtime::wasmtime::component::Component;
 
 fn read_prepared(path: &Path) -> Vec<u8> {
@@ -77,6 +77,7 @@ fn the_committed_device_guest_matches_the_prepared_build() {
                 component,
                 interface_version: declaration.interface_version,
                 operations: declaration.operations,
+                edge_connections: declaration.edge_connections,
                 connections: declaration.connections,
             },
             digest,
@@ -90,23 +91,8 @@ fn the_committed_device_guest_matches_the_prepared_build() {
         assert_eq!(descriptor.operations, expected.operations);
     }
 
-    for id in manifest
-        .attachments
-        .keys()
-        .filter(|id| !deploy.routes.contains_key(*id))
-    {
-        assert_eq!(
-            admitted.auth_policy(id),
-            Some(&AttachmentAuthPolicy::None),
-            "extra attachment {id}"
-        );
-    }
+    assert!(manifest.attachments.keys().eq(deploy.routes.keys()));
     for (id, mut attachment) in deploy.routes {
-        let anonymous = manifest.attachments.iter().any(|(name, route)| {
-            route.operation == attachment.operation
-                && admitted.auth_policy(name) == Some(&AttachmentAuthPolicy::None)
-        });
-        assert!(anonymous, "no anonymous attachment for {id}");
         let type_ = package
             .compiled_operations
             .values()

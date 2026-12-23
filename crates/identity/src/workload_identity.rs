@@ -152,7 +152,10 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
             .map(str::to_owned)
             .into(),
         ),
-        UserPurpose::HostData => ("wasmcloud-data".into(), Vec::new()),
+        UserPurpose::HostData => (
+            "wasmcloud-data".into(),
+            vec![format!("edge.{}.{}.>", request.org, request.env)],
+        ),
     };
     let name = format!(
         "{name_prefix}-{}",

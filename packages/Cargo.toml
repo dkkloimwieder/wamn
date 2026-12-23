@@ -6,6 +6,7 @@ members = [
     "guests/label-render",
     "integrations/modbus",
     "guests/transform",
+    "fixtures/edge_caller/component",
     "fixtures/edge_device/component",
     "fixtures/platform_fixture/component",
     "integrations/rest_connector/component",

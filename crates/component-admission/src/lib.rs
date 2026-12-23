@@ -562,6 +562,7 @@ mod tests {
     fn request() -> ComponentAdmissionRequest {
         ComponentAdmissionRequest {
             declaration: ComponentDeclaration {
+                edge_connections: false,
                 connections: Vec::new(),
                 target: wamn_package::PackageCoordinate::new(
                     "orders".parse().unwrap(),

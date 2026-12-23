@@ -1,12 +1,4 @@
-//! The edge host: one release bundle served behind local routes.
-//!
-//! A plain wash-runtime host, with no cluster host and no NATS, holds the
-//! engine, the two route plugins over the edge authenticator and delivery, the
-//! edge's operation host, and an ingress. The bundle's pinned ingress guest
-//! runs as its own workload. The application loads once as a native application.
-//! The status socket beside the run-state file answers what the edge holds.
-
-use std::collections::HashMap;
+//! Run one release with optional platform and device calls.
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,24 +6,15 @@ use std::sync::Arc;
 use crate::store::{EdgeStore, StoreClosed};
 use anyhow::Context as _;
 use chrono::{SecondsFormat, Utc};
-use wamn_digest::bytes_sha256;
+
+use crate::app::EdgeApp;
 use wamn_engine::engine::{
     MEMORY_CAP_BYTES, build_engine_with_host_memory_and_compilation_cache,
     core_instances_of_component, host_memory_budgets,
 };
-use wamn_engine::expected_router::expected_host_router;
-use wamn_engine::ingress::IngressRouting;
 use wash_runtime::engine::guest_memory::GuestMemoryMode;
-use wash_runtime::host::http::Ingress;
-use wash_runtime::host::{Host, HostApi as _, HostBuilder};
 use wash_runtime::sockets::policy::EgressMode;
-use wash_runtime::types::{
-    Component, LocalResources, Workload, WorkloadStartRequest, WorkloadState,
-};
-use wash_runtime::wit::WitInterface;
 
-use crate::app::EdgeApp;
-use crate::authenticator::EdgeAuthenticator;
 use crate::config::{ConnectionConfig, EdgeConfig};
 use crate::device::{self, DeviceLoop};
 use crate::operation::EdgeOperation;
@@ -40,13 +23,9 @@ use crate::release::EdgeRelease;
 
 use crate::status::{self, Facts};
 
-/// The workload that runs the route guest.
-const INGRESS_WORKLOAD: &str = "ingress";
-
 /// A started edge host.
 #[derive(Debug)]
 pub struct EdgeHost {
-    host: Arc<Host>,
     stopping: tokio::sync::watch::Sender<bool>,
     device: Option<DeviceLoop>,
     senders: Vec<tokio::task::JoinHandle<()>>,
@@ -62,7 +41,6 @@ impl EdgeHost {
     /// stop the senders and wait for the store to close.
     pub async fn stop(self) -> anyhow::Result<()> {
         let Self {
-            host,
             stopping,
             device,
             senders,
@@ -83,40 +61,28 @@ impl EdgeHost {
         for sender in senders {
             sender.await?;
         }
-        let stopped = host.stop().await;
-        // A request task of the stopped host can hold the delivery, and with
-        // it the store, a moment longer.
-
-        let closed = closed.wait().await;
-        stopped.and(closed)
+        closed.wait().await
     }
 }
 
-/// The number of route requests used to size the device engine's memory pool.
-const EDGE_POOL_SIZE: NonZeroUsize = NonZeroUsize::new(4).expect("four is not zero");
+/// The number of platform calls used to size the device engine's memory pool.
+pub(crate) const EDGE_POOL_SIZE: NonZeroUsize = NonZeroUsize::new(4).expect("four is not zero");
 /// The compile cache directory, beside the run-state file.
 const COMPILE_CACHE_DIR: &str = "compile-cache";
 
 /// Each caller uses one pool entry for each core module that it starts.
-/// A route request starts the ingress and every release component.
+/// Each platform call starts the release components.
 /// The device loop starts the release components. The pool holds
-/// [`EDGE_POOL_SIZE`] route requests and the device loop.
+/// [`EDGE_POOL_SIZE`] platform calls and the device loop.
 fn edge_engine(release: &EdgeRelease, db: &Path) -> anyhow::Result<wash_runtime::engine::Engine> {
-    let ingress = core_instances_of_component(release.ingress())
-        .context("count the core modules of the route guest")?;
     let mut app = 0;
     for (fact, bytes) in release.component_bodies() {
         app += core_instances_of_component(bytes)
             .with_context(|| format!("count the core modules of {}", fact.component_digest))?;
     }
     let requests = u32::try_from(EDGE_POOL_SIZE.get())?;
-    let core_instances = requests * (ingress + app) + app;
-    tracing::info!(
-        ingress,
-        app = app,
-        core_instances,
-        "the edge sizes its pool"
-    );
+    let core_instances = (requests + 1) * app;
+    tracing::info!(app = app, core_instances, "the edge sizes its pool");
     build_engine_with_host_memory_and_compilation_cache(
         &[],
         host_memory_budgets(MEMORY_CAP_BYTES, core_instances)?,
@@ -132,7 +98,7 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let platform = config
         .platform
         .take()
-        .map(crate::platform::Settings::prepare)
+        .map(|settings| settings.prepare(&config.target))
         .transpose()?;
     let mut release = EdgeRelease::load(
         &config.release.dir,
@@ -141,6 +107,13 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     )
     .await
     .context("load the release bundle")?;
+    if let Some(role) = platform
+        .as_ref()
+        .and_then(crate::platform::Connection::role)
+        && !release.grants().has_role(role)
+    {
+        tracing::error!(role, "platform.role is missing from grants.json");
+    }
     let scopes = Arc::new(wamn_engine::invocation_scope::InvocationScopes::default());
     let engine = Arc::new(edge_engine(&release, &config.store.db).context("build the engine")?);
     let store = EdgeStore::open(&config.store.db)
@@ -177,76 +150,39 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let app = EdgeApp::load(
         Arc::clone(&engine),
         &mut release,
-        Arc::clone(&logger),
+        logger,
         Arc::clone(&connections),
     )
     .await
     .context("load the release application")?;
 
-    let route_workload = ingress_workload(&mut release, &config.http.route_host);
     let release = Arc::new(release);
     let app = Arc::new(app);
-    let routing = IngressRouting::new(Arc::clone(&scopes), wamn_plugin::inbound::write)
-        .with_authenticator(Arc::new(EdgeAuthenticator));
     let operation = Arc::new(EdgeOperation::new(
         Arc::clone(&release),
         app,
         store,
-        config.target.org.clone(),
+        config.target.org,
         engine.host_memory().default_heap_memory,
-        Arc::clone(&scopes),
     ));
 
     let (stopping, stopped) = tokio::sync::watch::channel(false);
-    let ingress = Arc::new(
-        Ingress::builder(
-            expected_host_router(Some(&config.http.route_host), stopped.clone()),
-            config.http.listen,
-        )
-        .build()
-        .await
-        .context("bind the ingress")?,
-    );
-    let addr = ingress.addr();
-    let host = HostBuilder::default()
-        .with_engine((*engine).clone())
-        .with_plugin(Arc::clone(&scopes) as Arc<dyn wash_runtime::plugin::HostPlugin>)?
-        .with_plugin(logger)?
-        .with_plugin(Arc::new(routing))?
-        .with_plugin(Arc::clone(&operation) as _)?
-        .with_http_handler(ingress)
-        .build()
-        .context("build the host")?
-        .start()
-        .await
-        .context("start the host")?;
-
-    let started = host
-        .workload_start(route_workload)
-        .await
-        .context("start the route guest")?;
-    if started.workload_status.workload_state != WorkloadState::Running {
-        let status = started.workload_status;
-        let _ = stopping.send(true);
-        host.stop().await?;
-        anyhow::bail!("the route guest did not start: {status:?}");
-    }
     let device = match loop_settings {
-        Some((device, serial)) => {
-            match device::start(device, &serial, &release, operation, stopped.clone()) {
-                Ok(device) => Some(device),
-                Err(error) => {
-                    let _ = stopping.send(true);
-                    host.stop().await?;
-                    return Err(error.context("start the device loop"));
-                }
-            }
-        }
+        Some((device, serial)) => Some(
+            device::start(
+                device,
+                &serial,
+                &release,
+                Arc::clone(&operation),
+                stopped.clone(),
+            )
+            .context("start the device loop")?,
+        ),
         None => None,
     };
     let mut senders = connections.start(&stopped);
     let platform = platform.map(|connection| {
-        let (state, task) = connection.start(stopped);
+        let (state, task) = connection.start(stopped, operation);
         senders.push(task);
         state
     });
@@ -262,14 +198,11 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     );
     tracing::info!(
         bundle_digest = %release.bundle_digest(),
-        %addr,
         status_socket = %status_socket.display(),
         device = config.device.is_some(),
-
         "wamn-edge serves its release"
     );
     Ok(EdgeHost {
-        host,
         stopping,
         device,
         senders,
@@ -277,45 +210,4 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         status_socket,
         closed,
     })
-}
-
-/// The standalone ingress workload, with its bytes from the bundle.
-fn ingress_workload(release: &mut EdgeRelease, route_host: &str) -> WorkloadStartRequest {
-    let mut handler = WitInterface::from("wasi:http/handler@0.3.0");
-    handler
-        .config
-        .insert("host".to_owned(), route_host.to_owned());
-    let bytes = release.take_ingress();
-    let digest = bytes_sha256(&bytes).to_string();
-    WorkloadStartRequest {
-        workload_id: INGRESS_WORKLOAD.to_owned(),
-        workload: Workload {
-            namespace: release.release().target().env.to_string(),
-            name: INGRESS_WORKLOAD.to_owned(),
-            owner: None,
-            plugin_secrets: Vec::new(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![Component {
-                name: INGRESS_WORKLOAD.to_owned(),
-                bytes,
-                digest: Some(digest),
-                local_resources: LocalResources::default(),
-                pool_size: 0,
-                max_invocations: 0,
-                max_concurrency: 0,
-                reclaim_window_seconds: 0,
-                reclaim_min_instances: 0,
-            }],
-            host_interfaces: [
-                handler,
-                WitInterface::from("wamn:ingress/routing@0.1.0"),
-                WitInterface::from("wamn:operation/operation@0.1.0"),
-            ]
-            .into_iter()
-            .chain(wamn_plugin::log::interfaces())
-            .collect(),
-            volumes: Vec::new(),
-        },
-    }
 }
