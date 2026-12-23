@@ -188,6 +188,48 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
     )
     .fetch_one(&mut observer)
     .await?;
+    let principal: Uuid =
+        sqlx::query_scalar("SELECT service_principal_id FROM platform.connection WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut observer)
+            .await?;
+    let error = ProjectService {
+        operation: operation(HostOperation::ServicePrincipalDisable)?,
+        ..disable
+    }
+    .commit(
+        Request::DisablePrincipal(super::PatListRequest {
+            project: triple.project.to_string(),
+            env: triple.env.to_string(),
+            principal_id: principal.into(),
+        }),
+        connect().await?,
+    )
+    .await
+    .err()
+    .context("generic disable accepted a device user")?;
+    ensure!(
+        error
+            .downcast_ref::<wamn_connection::administration::ConnectionError>()
+            .is_some_and(|error| error.code == "edge_device")
+    );
+    ensure!(matches!(
+        crate::control_route::operation_refusal(error),
+        Refusal::Declared(error) if matches!(&*error,
+            DeclaredRefusal::InvalidInput { field, message: Some(message) }
+            if field == "principal_id" && message.contains("wamn edge-device revoke"))
+    ));
+    ensure!(
+        sqlx::query_scalar::<_, bool>(
+            r#"SELECT c.active AND u.active FROM platform.connection c
+               JOIN platform."user" u ON c.service_principal_id=u.id
+               WHERE c.id=$1 AND u.id=$2"#,
+        )
+        .bind(id)
+        .bind(principal)
+        .fetch_one(&mut observer)
+        .await?
+    );
     let mut client = connect().await?;
     let device = || json!({"project":"billing","env":"dev","name":"printer"});
     command(

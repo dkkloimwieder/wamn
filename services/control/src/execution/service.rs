@@ -323,6 +323,10 @@ impl ProjectService<'_> {
             Request::DisablePrincipal(request) => {
                 let principal = request.principal_id;
                 service::disable(&mut transaction, &principal).await?;
+                // The UPDATE blocks device creation, and this query sees any creation that committed first.
+                Administration::new(&mut transaction)
+                    .check_principal_disable(principal)
+                    .await?;
                 routes::SERVICE_PRINCIPAL_DISABLE.answer(ServicePrincipalDisableResult {
                     principal_id: principal.to_string(),
                     status: "disabled".into(),

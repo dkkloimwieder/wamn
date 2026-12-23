@@ -288,6 +288,24 @@ impl<'a, 'session> Administration<'a, 'session> {
         Ok(())
     }
 
+    pub(crate) async fn check_principal_disable(
+        &mut self,
+        principal: PrincipalId,
+    ) -> Result<(), ConnectionError> {
+        let device: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM platform.connection
+             WHERE service_principal_id=$1 AND integration_type='edge')",
+        )
+        .bind(Uuid::from(principal))
+        .fetch_one(&mut **self.project)
+        .await
+        .map_err(database_error)?;
+        if device {
+            return Err(refuse("edge_device", "principal_id"));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn create_device(
         &mut self,
         name: &str,

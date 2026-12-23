@@ -125,6 +125,7 @@ If identity fails after either commit, run the same command again.
 `wamn create-api-service` saves that response to the selected private file and prints only its principal id.
 The response carries the raw token once. The database stores only its hash.
 `service_principal.create` and `service_principal.disable` manage local service rows.
+`service_principal.disable` refuses device users even when the connection is inactive. Use `edge_device.revoke` for devices.
 `pat.issue` and `pat.list` use the given service principal ID.
 `pat.revoke` uses the token prefix and requires an org admin.
 Each route takes `project` and `env` and uses the matching public connection file in the administration directory. The database client reads the three credential files from the named login subdirectory.

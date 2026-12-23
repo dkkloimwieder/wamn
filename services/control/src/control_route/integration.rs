@@ -31,6 +31,10 @@ pub(crate) fn connection_refusal(error: ConnectionError) -> Refusal {
             field,
             message: Some("Only edge connections use app permissions".into()),
         },
+        "edge_device" if error.field == "principal_id" => DeclaredRefusal::InvalidInput {
+            field,
+            message: Some("Use wamn edge-device revoke to disable a device".into()),
+        },
         "edge_device" => DeclaredRefusal::InvalidInput {
             field,
             message: Some("Use wamn edge-device to manage edge connections".into()),
