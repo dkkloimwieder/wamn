@@ -135,6 +135,16 @@ fn options(creds: &str) -> Result<ConnectOptions> {
         .credentials(creds)?)
 }
 
+async fn refused(creds: &str, url: &str) -> Result<()> {
+    let error = options(creds)?
+        .connect(url)
+        .await
+        .err()
+        .context("NATS accepted the login")?;
+    ensure!(error.kind() == async_nats::ConnectErrorKind::AuthorizationViolation);
+    Ok(())
+}
+
 async fn device(url: &str, creds: &str) -> Result<(Client, mpsc::UnboundedReceiver<Event>)> {
     let (send, events) = mpsc::unbounded_channel();
     let client = options(creds)?
@@ -174,8 +184,8 @@ async fn device_can_only_receive_its_calls_and_reply_once() -> Result<()> {
     let key = KeyPair::new_user();
     let first = platform.sign(&key).await?;
     let (client, mut events) = device(ws, &first).await?;
-    ensure!(options(&internal)?.connect(ws).await.is_err());
-    ensure!(options(&first)?.connect(standard).await.is_err());
+    refused(&internal, ws).await?;
+    refused(&first, standard).await?;
 
     let org = ORG.parse()?;
     let env = "dev".parse()?;
@@ -214,7 +224,7 @@ async fn device_can_only_receive_its_calls_and_reply_once() -> Result<()> {
     let next = KeyPair::new_user();
     let second = platform.sign(&next).await?;
     disconnected(&mut events).await?;
-    ensure!(options(&first)?.connect(ws).await.is_err());
+    refused(&first, ws).await?;
     ensure!(platform.sign(&key).await.is_err_and(|error| {
         error
             .downcast_ref::<nats::Error>()
@@ -223,7 +233,7 @@ async fn device_can_only_receive_its_calls_and_reply_once() -> Result<()> {
     let (_replacement, mut events) = device(ws, &second).await?;
     platform.revoke().await?;
     disconnected(&mut events).await?;
-    ensure!(options(&second)?.connect(ws).await.is_err());
+    refused(&second, ws).await?;
     platform.revoke().await?;
     Ok(())
 }

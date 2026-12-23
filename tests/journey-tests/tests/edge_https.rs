@@ -66,8 +66,14 @@ common::journey! {
         let outputs = &org.cluster.outputs;
         let mut gateway = outputs.web_address;
         gateway.set_port(443);
-        let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await?);
-        let port = listener.local_addr()?.port();
+        let nats_host = format!("{NATS}.{}", outputs.base_domain);
+        // The WebSocket client dials only the first address of the name.
+        let mut relay_address = tokio::net::lookup_host((nats_host.as_str(), 0)).await?
+            .next().context("the NATS host name has no address")?;
+        ensure!(relay_address.ip().is_loopback(), "{nats_host} is not a loopback name");
+        relay_address.set_port(0);
+        let listener = Arc::new(tokio::net::TcpListener::bind(relay_address).await?);
+        let nats_url = format!("wss://{nats_host}:{}", listener.local_addr()?.port());
         let mut relay = JoinSet::new();
         relay.spawn(forward(Arc::clone(&listener), gateway));
         let ca = common::secret_key(&org.cluster.client, "hosts", "wamn-edge-ca", "tls.crt").await?;
@@ -98,7 +104,7 @@ db = "{root}/edge.db"
 route_host = "{HOST}"
 listen = "{addr}"
 [platform]
-url = "wss://{NATS}.{domain}:{port}"
+url = "{nats_url}"
 creds_file = "{root}/scale.creds"
 ca_file = "{root}/ca.pem"
 max_reconnect_wait_seconds = 2
@@ -137,7 +143,6 @@ token_file = "{root}/scale.pat"
 ca_file = "{root}/ca.pem"
 "#,
                 root = dir.display(),
-                domain = outputs.base_domain,
                 principal = Uuid::new_v4()
             ),
         )?;
@@ -197,6 +202,13 @@ ca_file = "{root}/ca.pem"
         let response = common::https_client(&ca, gateway)?.send(request).await?;
         ensure!(response.status == hyper::StatusCode::UNAUTHORIZED, "revoked device returned {}", response.status);
         ensure!(rows(db, &refused).await?.is_empty(), "revoked device created a counter");
+        let refusal = async_nats::ConnectOptions::new()
+            .add_root_certificates(dir.join("ca.pem"))
+            .credentials_file(dir.join("scale.creds")).await?
+            .connect(&nats_url).await
+            .err().context("NATS accepted the login of a revoked device")?;
+        ensure!(refusal.kind() == async_nats::ConnectErrorKind::AuthorizationViolation,
+            "NATS did not refuse the login: {}", refusal.kind());
         if let Some(result) = relay.try_join_next() {
             result??;
         }

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, bail};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::filter::{LevelFilter, filter_fn};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use wamn_edge::{CONFIG_VARIABLE, EdgeConfig, format_status, read_status, serve};
@@ -18,9 +18,11 @@ async fn main() -> ExitCode {
         .with(
             EnvFilter::builder()
                 .with_default_directive(LevelFilter::INFO.into())
-                .from_env_lossy()
-                .add_directive("async_nats=off".parse().expect("valid log directive")),
+                .from_env_lossy(),
         )
+        // async_nats traces the login. A directive for one of its modules in
+        // RUST_LOG is stronger than a directive for the crate.
+        .with(filter_fn(|event| !event.target().starts_with("async_nats")))
         .with(wamn_log_event::stderr(
             "wamn-edge",
             wamn_log_event::SERVICE_QUEUE_BYTES,

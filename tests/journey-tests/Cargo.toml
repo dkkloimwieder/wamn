@@ -51,7 +51,7 @@ k8s-openapi = { workspace = true }
 rustls.workspace = true
 rustix = { workspace = true, features = ["pty"] }
 # The host user and CDC checks connect to NATS with signed users.
-async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys"] }
+async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys", "websockets"] }
 nkeys.workspace = true
 zeroize.workspace = true
 secrecy.workspace = true

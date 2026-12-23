@@ -114,6 +114,7 @@ NATS disconnects an old key at once.
 
 Omit `[platform]` to run without a NATS connection.
 The `[connection.platform]` section in the example configures HTTP separately.
+The edge uses the first address that DNS returns for the host name.
 The edge tries to connect to NATS immediately. After a failure it waits one second.
 The delay doubles up to `platform.max_reconnect_wait_seconds`. The edge keeps trying without a limit.
 The edge does not yet listen for calls from the platform.
