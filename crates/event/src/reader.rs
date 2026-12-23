@@ -15,7 +15,8 @@ use wamn_package::{PackageName, manifest::CONTROL_OWNED_RELATION_TABLES};
 use wamn_registry::Triple;
 
 use crate::{
-    Causation, CdcIdentity, Envelope, Image, Op, SourceEvent, UnavailableColumn, msg_id, subject,
+    CdcIdentity, Envelope, Op, SourceEvent, TRANSACTION_MESSAGE, TransactionMessage, UNSENT_VALUE,
+    msg_id, subject,
 };
 
 /// The changes captured by every CDC publication.
@@ -104,7 +105,6 @@ pub enum ReplicationFrame<R> {
         new: Option<R>,
         /// Columns marked as replica identity in the WAL relation frame.
         replica_key: Arc<[Arc<str>]>,
-        unavailable: Vec<UnavailableColumn>,
     },
     Message {
         flags: u8,
@@ -178,17 +178,21 @@ fn merge_relation_counts(committed: &mut BTreeMap<String, u64>, pending: BTreeMa
     }
 }
 
-/// Read causation from a transactional `Message` frame with the prefix `wamn.causation`.
+/// Read transaction metadata from a transactional `Message` frame with the prefix `wamn.transaction`.
 /// PostgreSQL delivers transactional messages from committed transactions.
-/// The reader logs and skips payloads that fail to parse as `Causation`.
-fn parse_causation(flags: u8, prefix: &str, content: &[u8]) -> Option<Causation> {
-    if flags & 1 == 0 || prefix != "wamn.causation" {
+/// The reader logs and skips payloads that fail to parse as `TransactionMessage`.
+fn parse_transaction_message(
+    flags: u8,
+    prefix: &str,
+    content: &[u8],
+) -> Option<TransactionMessage> {
+    if flags & 1 == 0 || prefix != TRANSACTION_MESSAGE {
         return None;
     }
-    match serde_json::from_slice::<Causation>(content) {
+    match serde_json::from_slice::<TransactionMessage>(content) {
         Ok(c) => Some(c),
         Err(e) => {
-            tracing::warn!(target: "wamn_cdc_reader", error = ?e.classify(), line = e.line(), column = e.column(), "Ignoring malformed wamn.causation message");
+            tracing::warn!(target: "wamn_cdc_reader", error = ?e.classify(), line = e.line(), column = e.column(), "Ignoring malformed wamn.transaction message");
             None
         }
     }
@@ -200,14 +204,14 @@ const TRUNCATE_INCIDENT_EVENT: &str = "CDC_TRUNCATE_RECEIVED";
 /// Metadata for one transaction in the replication stream.
 ///
 /// PostgreSQL sends the commit position in `Begin` and the plugin emits
-/// causation before any captured row.
+/// transaction metadata before any captured row.
 struct Txn {
     txid: u32,
     commit_ts: chrono::DateTime<chrono::Utc>,
     commit_lsn: u64,
     system_id: u64,
     timeline: u32,
-    causation: Option<Causation>,
+    transaction_message: Option<TransactionMessage>,
     next_ordinal: u64,
     excluded_by_relation: BTreeMap<String, u64>,
 }
@@ -355,7 +359,7 @@ async fn drain_frames<I: ReplicationInput>(
             txn = None;
             continue;
         }
-        let (op, old, new, schema, table, relation_oid, replica_key, unavailable) = match frame {
+        let (op, old, new, schema, table, relation_oid, replica_key) = match frame {
             ReplicationFrame::Begin {
                 txid,
                 commit_ts,
@@ -374,7 +378,7 @@ async fn drain_frames<I: ReplicationInput>(
                     commit_lsn,
                     system_id,
                     timeline,
-                    causation: None,
+                    transaction_message: None,
                     next_ordinal: 0,
                     excluded_by_relation: BTreeMap::new(),
                 });
@@ -408,19 +412,23 @@ async fn drain_frames<I: ReplicationInput>(
                 prefix,
                 content,
             } => {
-                if let Some(causation) = parse_causation(flags, &prefix, &content) {
+                if let Some(transaction_message) =
+                    parse_transaction_message(flags, &prefix, &content)
+                {
                     match txn.as_mut() {
-                        Some(frame) if frame.next_ordinal != 0 || frame.causation.is_some() => {
+                        Some(frame)
+                            if frame.next_ordinal != 0 || frame.transaction_message.is_some() =>
+                        {
                             tracing::warn!(
                                 target: "wamn_cdc_reader",
                                 txid = frame.txid,
-                                "ignored late or repeated wamn.causation"
+                                "ignored late or repeated wamn.transaction"
                             );
                         }
-                        Some(frame) => frame.causation = Some(causation),
+                        Some(frame) => frame.transaction_message = Some(transaction_message),
                         None => tracing::warn!(
                             target: "wamn_cdc_reader",
-                            "ignored transactional wamn.causation outside Begin and Commit"
+                            "ignored transactional wamn.transaction outside Begin and Commit"
                         ),
                     }
                 }
@@ -434,17 +442,7 @@ async fn drain_frames<I: ReplicationInput>(
                 table,
                 relation_oid,
                 replica_key,
-                unavailable,
-            } => (
-                op,
-                old,
-                new,
-                schema,
-                table,
-                relation_oid,
-                replica_key,
-                unavailable,
-            ),
+            } => (op, old, new, schema, table, relation_oid, replica_key),
             ReplicationFrame::Truncate { tables } => {
                 // Count and report unexpected TRUNCATE frames. Publish events
                 // only for inserts, updates, and deletes.
@@ -498,23 +496,43 @@ async fn drain_frames<I: ReplicationInput>(
                     &args.target.org,
                     &args.target.project,
                     &args.target.env,
+                    package_id,
                     entity_id,
                     op,
                 );
                 let id = msg_id(&args.target.project, &args.target.env, &identity);
                 let decode = |row| I::decode_row(&row).map_err(|error| error.at_table(&table));
+                let old = old.map(decode).transpose()?;
+                let new = new.map(decode).transpose()?;
+                let row = old.as_ref().or(new.as_ref());
+                let missing_key = || SessionFailure {
+                    fate: SessionFate::Fatal,
+                    source: anyhow::anyhow!("Missing primary key for table {table}"),
+                };
+                if replica_key.is_empty() {
+                    return Err(missing_key());
+                }
+                let mut key = RowImage::new();
+                for name in replica_key.iter() {
+                    let value = row
+                        .and_then(|row| row.get(name.as_ref()))
+                        .ok_or_else(missing_key)?;
+                    key.insert(name.to_string(), value.clone());
+                }
+                let metadata = frame.transaction_message.as_ref();
                 let envelope = Envelope {
                     op,
-                    old: old.map(decode).transpose()?,
-                    new: new.map(decode).transpose()?,
-                    unavailable,
+                    key,
+                    old,
+                    new,
                     package_id: package_id.clone(),
                     entity: entity_id.clone(),
                     table: table.to_string(),
                     identity,
                     txid: frame.txid,
                     commit_ts: frame.commit_ts,
-                    causation: frame.causation.clone(),
+                    actor: metadata.and_then(|m| m.user),
+                    depth: metadata.map_or(0, |m| m.depth),
                 };
                 let event = SourceEvent::Cdc(envelope);
                 let mut message = PreparedEvent::new(&event, subject, id)?;
@@ -700,37 +718,29 @@ async fn trim_message(
         .key_columns(relation_oid)
         .await
         .map_err(|error| error.at_table(&envelope.table))?;
-    let unavailable_before = envelope.unavailable.len();
     let mut candidates = Vec::new();
-    for (image, values) in [(Image::Old, &envelope.old), (Image::New, &envelope.new)] {
+    for (is_old, values) in [(true, &envelope.old), (false, &envelope.new)] {
         let Some(values) = values else { continue };
-        let start = candidates.len();
         for (column, value) in values {
-            if column == "project_id"
-                || replica_key.iter().any(|name| &**name == column)
-                || key_columns.contains(column)
-            {
+            if replica_key.iter().any(|name| &**name == column) || key_columns.contains(column) {
                 continue;
             }
             encode(&mut trimmed, value)?;
-            candidates.push((Reverse(trimmed.len()), column.clone(), image));
+            if trimmed.len() > UNSENT_VALUE.len() + 2 {
+                candidates.push((Reverse(trimmed.len()), column.clone(), is_old));
+            }
         }
-        candidates[start..].sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     }
-
-    for (_, column, image) in candidates {
+    trimmed.clear();
+    candidates.sort_unstable();
+    for (_, column, is_old) in candidates {
         let SourceEvent::Cdc(envelope) = &mut event;
-        let values = match image {
-            Image::Old => &mut envelope.old,
-            Image::New => &mut envelope.new,
+        let values = if is_old {
+            &mut envelope.old
+        } else {
+            &mut envelope.new
         };
-        values
-            .as_mut()
-            .expect("trim candidates have an image")
-            .remove(&column);
-        envelope
-            .unavailable
-            .push(UnavailableColumn { image, column });
+        values.as_mut().expect("trim candidates have an image")[&column] = UNSENT_VALUE.into();
         encode(&mut trimmed, &event)?;
         if trimmed.len() <= limit {
             let SourceEvent::Cdc(envelope) = &event;
@@ -739,7 +749,6 @@ async fn trim_message(
                 %subject,
                 %id,
                 table = %envelope.table,
-                omitted_columns = ?&envelope.unavailable[unavailable_before..],
                 original_size,
                 "CDC event trimmed to fit the broker payload limit"
             );
@@ -990,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_causation_warning_omits_message_values() {
+    fn malformed_transaction_message_warning_omits_message_values() {
         use tracing_subscriber::layer::SubscriberExt as _;
         struct Warning(Arc<Mutex<String>>);
         impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warning {
@@ -1008,8 +1017,8 @@ mod tests {
         let warning = Arc::new(Mutex::new(String::new()));
         let subscriber = tracing_subscriber::registry().with(Warning(Arc::clone(&warning)));
         tracing::subscriber::with_default(subscriber, || {
-            let message = br#"{"run":"a","root":"b","depth":"private-depth"}"#;
-            assert!(parse_causation(1, "wamn.causation", message).is_none());
+            let message = br#"{"depth":"private-depth"}"#;
+            assert!(parse_transaction_message(1, "wamn.transaction", message).is_none());
         });
         let warning = warning.lock().unwrap();
         assert!(!warning.is_empty());
@@ -1109,7 +1118,7 @@ mod tests {
     struct SentRow {
         id: String,
         ordinal: u64,
-        causation: Option<Causation>,
+        depth: u32,
     }
 
     const PAYLOAD_LIMIT: usize = 1024 * 1024;
@@ -1135,7 +1144,7 @@ mod tests {
                 sent.push(SentRow {
                     id: id.into(),
                     ordinal: event.identity.row_ordinal,
-                    causation: event.causation,
+                    depth: event.depth,
                 });
                 sent.len()
             };
@@ -1164,9 +1173,8 @@ mod tests {
             table: "orders".into(),
             relation_oid: 1,
             old: None,
-            new: Some(RowImage::new()),
-            replica_key: Arc::default(),
-            unavailable: Vec::new(),
+            new: Some([("id".into(), 1.into())].into_iter().collect()),
+            replica_key: Arc::from([Arc::from("id")]),
         }
     }
 
@@ -1557,7 +1565,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_causation_does_not_stamp_later_rows() {
+    async fn late_transaction_message_does_not_stamp_later_rows() {
         let confirmed = AtomicU64::new(1);
         let mut input = Input {
             frames: [
@@ -1565,8 +1573,8 @@ mod tests {
                 row(),
                 ReplicationFrame::Message {
                     flags: 1,
-                    prefix: "wamn.causation".into(),
-                    content: Bytes::from_static(br#"{"run":"parent","root":"root","depth":3}"#),
+                    prefix: "wamn.transaction".into(),
+                    content: Bytes::from_static(br#"{"depth":3}"#),
                 },
                 row(),
                 ReplicationFrame::Commit {
@@ -1598,7 +1606,7 @@ mod tests {
         outcome.result.unwrap();
         let sent = publisher.sent.lock().unwrap();
         let later_row = sent.iter().find(|row| row.ordinal == 1).unwrap();
-        assert!(later_row.causation.is_none());
+        assert_eq!(later_row.depth, 0);
     }
 
     fn prepare_test_message(envelope: Envelope, replica_key: &[Arc<str>]) -> PreparedEvent {
@@ -1630,7 +1638,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_event_trims_old_then_new_by_encoded_value_size() {
+    fn oversized_event_trims_both_images_by_encoded_value_size() {
         let envelope = serde_json::from_value(serde_json::json!({
             "op": "update",
             "old": {
@@ -1638,8 +1646,8 @@ mod tests {
                 "serial": "12", "project_id": "acme--dev--orders",
                 "escaped": "\"".repeat(270_000), "plain": "p".repeat(330_000)
             },
-            "new": {"id": "7", "big": "b".repeat(800_000), "keep": "k".repeat(100_000), "note": null},
-            "unavailable": [{"image": "new", "column": "toasted"}],
+            "new": {"id": "7", "toasted": UNSENT_VALUE, "big": "b".repeat(800_000), "keep": "k".repeat(100_000), "note": null},
+            "key": {"id":"7"}, "depth":0,
             "package_id": "orders", "entity": "order", "table": "orders",
             "identity": {"system_id": 1, "timeline": 1, "commit_lsn": 41, "row_ordinal": 0},
             "txid": 1, "commit_ts": "2026-07-18T12:00:00Z"
@@ -1648,43 +1656,25 @@ mod tests {
         let msg = prepare_test_message(envelope, &["replica_key".into()]);
         assert!(msg.payload.len() <= PAYLOAD_LIMIT);
         let SourceEvent::Cdc(event) = SourceEvent::decode(&msg.payload).unwrap();
-        assert_eq!(
-            event
-                .unavailable
-                .iter()
-                .map(|column| (column.image, column.column.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                (Image::New, "toasted"),
-                (Image::Old, "escaped"),
-                (Image::Old, "plain"),
-                (Image::New, "big")
-            ],
-        );
         let old = event.old.as_ref().unwrap();
         assert_eq!(old["id"].as_str().unwrap().len(), 560_000);
         assert_eq!(old["replica_key"].as_str().unwrap().len(), 50_000);
         assert_eq!(old["serial"], "12");
         assert_eq!(old["project_id"], "acme--dev--orders");
-        assert!(!old.contains_key("escaped") && !old.contains_key("plain"));
+        assert_eq!(old["escaped"], UNSENT_VALUE);
+        assert_eq!(old["plain"].as_str().unwrap().len(), 330_000);
         let new = event.new.as_ref().unwrap();
-        assert!(!new.contains_key("big") && !new.contains_key("toasted"));
+        assert_eq!(new["keep"].as_str().unwrap().len(), 100_000);
+        assert_eq!(new["big"], UNSENT_VALUE);
+        assert_eq!(new["toasted"], UNSENT_VALUE);
         assert!(new["note"].is_null());
-        let input = crate::matching::event_input(&event);
-        assert_eq!(
-            input["unavailable"],
-            serde_json::json!([
-                {"image": "new", "column": "toasted"}, {"image": "old", "column": "escaped"},
-                {"image": "old", "column": "plain"}, {"image": "new", "column": "big"}
-            ])
-        );
     }
 
     #[test]
-    fn size_check_includes_unavailable_entries_and_preserves_an_absent_image() {
+    fn size_check_includes_unsent_values_and_preserves_an_absent_image() {
         let envelope: Envelope = serde_json::from_value(serde_json::json!({
-            "op": "update", "new": {"id": "7", "body": ""},
-            "unavailable": [{"image": "new", "column": "toasted"}],
+            "op": "update", "new": {"id": "7", "toasted": UNSENT_VALUE, "body": ""},
+            "key": {"id":"7"}, "depth":0,
             "package_id": "orders", "entity": "order", "table": "orders",
             "identity": {"system_id": 1, "timeline": 1, "commit_lsn": 41, "row_ordinal": 0},
             "txid": 1, "commit_ts": "2026-07-18T12:00:00Z"
@@ -1699,11 +1689,8 @@ mod tests {
         assert!(event.old.is_none());
         let new = event.new.unwrap();
         assert_eq!(new["id"], "7");
-        assert!(!new.contains_key("body"));
-        assert!(event.unavailable.contains(&UnavailableColumn {
-            image: Image::New,
-            column: "body".into()
-        }));
+        assert_eq!(new["body"], UNSENT_VALUE);
+        assert_eq!(new["toasted"], UNSENT_VALUE);
     }
 
     #[tokio::test]
@@ -1728,8 +1715,7 @@ mod tests {
                                 .into_iter()
                                 .collect(),
                         ),
-                        replica_key: Arc::default(),
-                        unavailable: Vec::new(),
+                        replica_key: Arc::from([Arc::from("id")]),
                     },
                     ReplicationFrame::Commit {
                         commit_lsn: 41,
@@ -1772,35 +1758,38 @@ mod tests {
     }
 
     #[test]
-    fn parse_causation_accepts_only_the_transactional_wamn_contract() {
-        let good = br#"{"run":"f1:evt:9","root":"f1:evt:1","depth":3}"#;
+    fn parse_transaction_message_requires_transactional_prefix_and_valid_fields() {
+        let good = br#"{"depth":3}"#;
         assert_eq!(
-            parse_causation(1, "wamn.causation", good),
-            Some(Causation {
-                run: "f1:evt:9".into(),
-                root: "f1:evt:1".into(),
+            parse_transaction_message(1, "wamn.transaction", good),
+            Some(TransactionMessage {
+                user: None,
+                traceparent: None,
+                tracestate: None,
                 depth: 3,
             }),
-            "a transactional wamn.causation frame with valid JSON is the stamp"
+            "a transactional wamn.transaction frame with valid JSON is the stamp"
         );
         // Non-transactional: ignored — the unforgeable property rides on the
         // commit, so only a transactional message counts.
-        assert_eq!(parse_causation(0, "wamn.causation", good), None);
+        assert_eq!(parse_transaction_message(0, "wamn.transaction", good), None);
         // A foreign prefix is not ours.
-        assert_eq!(parse_causation(1, "some.other.prefix", good), None);
+        assert_eq!(
+            parse_transaction_message(1, "some.other.prefix", good),
+            None
+        );
         // Malformed / incomplete / smuggling extra fields (deny_unknown_fields):
         // dropped, never a crash.
-        assert_eq!(parse_causation(1, "wamn.causation", b"not json"), None);
         assert_eq!(
-            parse_causation(1, "wamn.causation", br#"{"run":"a"}"#),
+            parse_transaction_message(1, "wamn.transaction", b"not json"),
             None
         );
         assert_eq!(
-            parse_causation(
-                1,
-                "wamn.causation",
-                br#"{"run":"a","root":"b","depth":1,"x":2}"#
-            ),
+            parse_transaction_message(1, "wamn.transaction", br#"{"run":"a"}"#),
+            None
+        );
+        assert_eq!(
+            parse_transaction_message(1, "wamn.transaction", br#"{"depth":1,"x":2}"#),
             None
         );
     }

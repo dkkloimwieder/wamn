@@ -73,7 +73,6 @@ assert_is_empty = "allow"
 
 [workspace.dependencies]
 wamn-role = { path = "crates/role", version = "0.1.0" }
-jmespath = "0.5.0"
 wamn-postgres = { path = "crates/postgres", version = "0.1.0" }
 
 quote = "1"
