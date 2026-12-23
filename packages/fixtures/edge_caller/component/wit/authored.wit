@@ -1,0 +1,6 @@
+package edge-caller:component@0.1.0;
+
+world caller {
+  include edge-caller:generated/generated;
+  import wamn:connection/http@0.1.0;
+}
