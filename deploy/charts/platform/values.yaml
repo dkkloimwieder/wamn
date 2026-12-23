@@ -79,6 +79,8 @@ nats:
       port: 8080
       tls:
         enabled: false
+      merge:
+        advertise: << $WEBSOCKET_ADVERTISE >>
     jetstream:
       enabled: true
       fileStore:
@@ -111,14 +113,6 @@ nats:
     - op: add
       path: /http
       value: 127.0.0.1:8222
-  headlessService:
-    # Only the client Service needs the WebSocket port.
-    patch:
-      - op: test
-        path: /spec/ports/1/name
-        value: websocket
-      - op: remove
-        path: /spec/ports/1
   podTemplate:
     merge:
       spec:
@@ -162,6 +156,12 @@ nats:
             volumeMounts:
               - {name: operator-claims, mountPath: /etc/wamn-nats-operator, readOnly: true}
   container:
+    env:
+      WEBSOCKET_ADVERTISE:
+        valueFrom:
+          configMapKeyRef:
+            name: wamn-nats-websocket
+            key: advertise
     merge:
       securityContext:
         allowPrivilegeEscalation: false

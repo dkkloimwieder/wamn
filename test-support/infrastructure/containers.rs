@@ -493,6 +493,9 @@ pub async fn start_nats(platform: &[Value], operator_include: &str) -> Result<Na
             let name = text(variable, "name")?;
             let value = if variable["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.name" {
                 format!("{statefulset}-{index}")
+            } else if let Some(name) = variable["valueFrom"]["configMapKeyRef"]["name"].as_str() {
+                let key = text(&variable["valueFrom"]["configMapKeyRef"], "key")?;
+                text(&rendered(platform, "ConfigMap", name)?["data"], key)?.to_owned()
             } else {
                 let value = text(variable, "value")?;
                 environment
