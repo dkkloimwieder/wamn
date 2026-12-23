@@ -45,7 +45,7 @@ The edge refuses to start if a declaration lacks settings.
 | `device.role` | Required with device | Role in `grants.json` with permission to call the operation |
 | `device.connection` | Required with device | Name of the serial connection reserved for the loop |
 | `platform.url` | Required with platform | `wss://wamn-nats.<platform domain>:443`. Use only `wss`, a host and an optional port |
-| `platform.creds_file` | Required with platform | Regular NATS credentials file with mode `0600` |
+| `platform.creds_file` | Required with platform | NATS credentials file. Only its owner can have access: mode `0400` or `0600` |
 | `platform.ca_file` | System roots only | Optional PEM file of additional trusted certificates |
 | `platform.max_reconnect_wait_seconds` | `60` | Maximum delay between attempts to connect to NATS. Use a positive number |
 | `connection.<name>.type` | Required | `"http"`, `"tcp"` or `"serial"`. The loop requires `"serial"` |
@@ -54,7 +54,7 @@ The edge refuses to start if a declaration lacks settings.
 | `connection.<name>.baud` | Required for serial | Serial speed in baud |
 | `connection.<name>.max_frame` | Required for serial, `4096` for TCP | Positive byte limit before the newline, including any carriage return |
 | `connection.<name>.url` | Required for HTTP | HTTP or HTTPS base URL, including the application path |
-| `connection.<name>.token_file` | Optional | HTTPS bearer token file, mode `0600`. Required for store and forward |
+| `connection.<name>.token_file` | Optional | HTTPS bearer token file. Only its owner can have access: mode `0400` or `0600`. Required for store and forward |
 | `connection.<name>.ca_file` | System roots only | Optional PEM file of additional trusted certificates |
 | `connection.<name>.store_and_forward` | `false` | Save writes and send them in the background over HTTPS with a token |
 | `connection.<name>.max_attempts` | `20` | Counted attempts before a request fails |
@@ -87,7 +87,7 @@ wamn edge-device create --project "$PROJECT" --env "$ENV_FILE" --name device \
 
 The CLI generates the key locally. It prints only the principal ID and the two file paths.
 Neither command replaces a file. If either file exists, `create` stops before it contacts control.
-Install both files on the device with mode `0600`, the mode that the CLI sets.
+The CLI writes both files with mode `0600`. Install them on the device so that only the user of the edge has access.
 
 - Set `token_file` on each HTTPS connection to the path of `<name>.pat`.
 - Set `creds_file` in `[platform]` to the path of `<name>.creds`. This file contains the NATS login and private key.
@@ -105,7 +105,10 @@ wamn edge-device revoke --project "$PROJECT" --env "$ENV_FILE" --name device
 
 You cannot reuse a revoked name in that project and environment.
 If identity fails during either command, run that command again.
-The old token may already be invalid.
+The old token can already be invalid.
+
+The application can accept an old token for up to `revocation_seconds` of the environment after either command.
+NATS disconnects an old key at once.
 
 ### NATS connection
 

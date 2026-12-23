@@ -353,6 +353,7 @@ Device logins allow only `WEBSOCKET` connections at `wss://wamn-nats.<platform d
 Traefik on kind or the Google load balancer on GCP terminates TLS.
 The network policy allows only that provider's proxy and its health checks to reach the NATS WebSocket listener on port 8080.
 Traffic from the proxy to this listener uses no TLS. Standard clients still use port 4222.
+NATS sends clients no list of member addresses.
 Ordinary clients reconnect through the NATS Service.
 [NATS cluster timings and known failure](../operations/deployment.md#nats-cluster-timings-and-known-failure)
 
