@@ -125,8 +125,6 @@ mod tests {
                     relation_oid: 1,
                     old: None,
                     new: Some(()),
-                    replica_key: Arc::default(),
-                    unavailable: Vec::new(),
                 },
                 1026 => ReplicationFrame::Commit {
                     commit_lsn: 10,
@@ -147,17 +145,24 @@ mod tests {
             }))
         }
 
-        fn key_columns(
+        fn row_schema(
             &mut self,
             _: u32,
-        ) -> impl Future<Output = Result<Vec<String>, SessionFailure>> + Send {
-            std::future::ready(Ok(Vec::new()))
+        ) -> impl Future<Output = Result<&wamn_event::reader::RowSchema, SessionFailure>> + Send
+        {
+            static SCHEMA: std::sync::LazyLock<wamn_event::reader::RowSchema> =
+                std::sync::LazyLock::new(|| wamn_event::reader::RowSchema {
+                    columns: vec!["id".into()],
+                    primary_key: vec!["id".into()],
+                    full: false,
+                });
+            std::future::ready(Ok(&*SCHEMA))
         }
 
         fn decode_row(
             (): &(),
         ) -> Result<serde_json::Map<String, serde_json::Value>, SessionFailure> {
-            Ok(serde_json::Map::new())
+            Ok([("id".into(), 1.into())].into_iter().collect())
         }
 
         fn origin(&self, _: u64) -> (u64, u32) {

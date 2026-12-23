@@ -274,7 +274,7 @@ pub(crate) async fn require_replica_identity(
 ) -> anyhow::Result<()> {
     if let Some((schema, table)) = unpublishable_tables(project, tables).await?.first() {
         bail!(
-            "Cannot publish {schema}.{table}. Capture requires a permanent table with a usable replica identity for UPDATE and DELETE"
+            "Cannot publish {schema}.{table}. Capture requires a permanent table with a primary key and REPLICA IDENTITY DEFAULT or FULL"
         );
     }
     Ok(())
@@ -317,12 +317,11 @@ async fn unpublishable_tables(
          WHERE NOT EXISTS (
              SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
              WHERE n.nspname=t.schema AND c.relname=t.name AND c.relkind='r'
-               AND c.relpersistence='p' AND (c.relreplident='f' OR EXISTS (
+               AND c.relpersistence='p' AND EXISTS (
                    SELECT FROM pg_index i WHERE i.indrelid=c.oid AND i.indisvalid
-                     AND i.indisready AND i.indislive AND i.indimmediate
-                     AND ((c.relreplident='d' AND i.indisprimary)
-                       OR (c.relreplident='i' AND i.indisreplident))
-               )))",
+                     AND i.indisready AND i.indislive AND i.indisprimary
+                     AND (c.relreplident='f' OR (c.relreplident='d' AND i.indimmediate))
+               ))",
     )
     .bind(sqlx::types::Json(tables))
     .fetch_all(project)

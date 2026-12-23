@@ -110,7 +110,7 @@ async fn empty_publication_keeps_its_tables_on_retry() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn publication_requires_a_usable_replica_identity() -> anyhow::Result<()> {
+async fn publication_requires_a_primary_key_and_default_or_full_identity() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let mut db = wamn_postgres::connect(postgres.admin_url()).await?;
     let tables = [wamn_package::package_schema::PublicationTable {
@@ -136,11 +136,23 @@ async fn publication_requires_a_usable_replica_identity() -> anyhow::Result<()> 
     sqlx::query("ALTER TABLE item REPLICA IDENTITY USING INDEX item_id")
         .execute(&mut db)
         .await?;
-    require_replica_identity(&mut db, &tables).await?;
+    assert!(require_replica_identity(&mut db, &tables).await.is_err());
     sqlx::query("ALTER TABLE item REPLICA IDENTITY FULL")
         .execute(&mut db)
         .await?;
+    assert!(require_replica_identity(&mut db, &tables).await.is_err());
+    sqlx::query("ALTER TABLE item ADD PRIMARY KEY (id) DEFERRABLE")
+        .execute(&mut db)
+        .await?;
     require_replica_identity(&mut db, &tables).await?;
+    sqlx::query("ALTER TABLE item REPLICA IDENTITY DEFAULT")
+        .execute(&mut db)
+        .await?;
+    assert!(require_replica_identity(&mut db, &tables).await.is_err());
+    sqlx::query("ALTER TABLE item REPLICA IDENTITY USING INDEX item_id")
+        .execute(&mut db)
+        .await?;
+    assert!(require_replica_identity(&mut db, &tables).await.is_err());
     Ok(())
 }
 

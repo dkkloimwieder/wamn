@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use pg_walstream::{
     CancellationToken, ChangeEvent, ColumnValue, EventType, LogicalReplicationStream, Lsn,
-    RelationColumn, ReplicationError, ReplicationStreamConfig, RetryConfig, RowData,
+    ReplicaIdentity, ReplicationError, ReplicationStreamConfig, RetryConfig, RowData,
     SharedLsnFeedback, StreamingMode,
 };
 use postgres_protocol::escape::escape_identifier;
@@ -21,9 +21,10 @@ use tokio::{
     time::Instant,
 };
 use wamn_event::reader::{
-    RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
+    RelationClassification, ReplicationFrame, ReplicationInput, RowSchema, SessionFailure,
+    SessionFate,
 };
-use wamn_event::{Image, Op, UnavailableColumn, valid_subject_token};
+use wamn_event::{Op, valid_subject_token};
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
 use wamn_postgres::ConnectionInput;
 
@@ -165,31 +166,9 @@ pub struct ReplicationSession<'a> {
 }
 
 struct Relation {
-    columns: Vec<RelationColumn>,
-    replica_key: Arc<[Arc<str>]>,
-}
-
-impl Relation {
-    fn unavailable(&self, old: Option<&RowData>, new: Option<&RowData>) -> Vec<UnavailableColumn> {
-        let mut unavailable = Vec::new();
-        // pg_walstream skips unchanged TOAST values. A key-only old tuple
-        // carries only replica identity values. FULL marks every column as key.
-        for (image, row) in [(Image::Old, old), (Image::New, new)] {
-            let Some(row) = row else { continue };
-            if row.len() == self.columns.len() {
-                continue;
-            }
-            for column in &self.columns {
-                if (image == Image::New || column.is_key) && row.get(&column.name).is_none() {
-                    unavailable.push(UnavailableColumn {
-                        image,
-                        column: column.name.to_string(),
-                    });
-                }
-            }
-        }
-        unavailable
-    }
+    table: Arc<str>,
+    replica_identity: ReplicaIdentity,
+    schema: RowSchema,
 }
 
 impl fmt::Debug for ReplicationSession<'_> {
@@ -240,7 +219,7 @@ impl ReplicationSession<'_> {
     }
 
     fn row(
-        relations: &HashMap<u32, Relation>,
+        relations: &mut HashMap<u32, Relation>,
         op: Op,
         schema: Arc<str>,
         table: Arc<str>,
@@ -248,20 +227,25 @@ impl ReplicationSession<'_> {
         old: Option<RowData>,
         new: Option<RowData>,
     ) -> Result<ReplicationFrame<RowData>, SessionFailure> {
-        let relation = relations.get(&relation_oid).ok_or_else(|| {
+        let relation = relations.get_mut(&relation_oid).ok_or_else(|| {
             session_failure(ReplicationError::Protocol(format!(
                 "CDC row arrived without a relation frame for {schema}.{table} (OID {relation_oid})"
             )))
         })?;
+        // pg_walstream 9957974 suppresses identical Relation events, but
+        // replaces the table Arc shared by rows on every Relation frame.
+        // Under FULL a primary key change alone leaves all column flags intact.
+        if relation.schema.full && !Arc::ptr_eq(&relation.table, &table) {
+            relation.table = Arc::clone(&table);
+            relation.schema.primary_key.clear();
+        }
         Ok(ReplicationFrame::Row {
             op,
             schema,
             table,
             relation_oid,
-            unavailable: relation.unavailable(old.as_ref(), new.as_ref()),
             old,
             new,
-            replica_key: Arc::clone(&relation.replica_key),
         })
     }
 }
@@ -300,7 +284,7 @@ impl ReplicationInput for ReplicationSession<'_> {
                     relation_oid,
                     data,
                 } => Self::row(
-                    &self.relations,
+                    &mut self.relations,
                     Op::Insert,
                     schema,
                     table,
@@ -316,7 +300,7 @@ impl ReplicationInput for ReplicationSession<'_> {
                     new_data,
                     ..
                 } => Self::row(
-                    &self.relations,
+                    &mut self.relations,
                     Op::Update,
                     schema,
                     table,
@@ -331,7 +315,7 @@ impl ReplicationInput for ReplicationSession<'_> {
                     old_data,
                     ..
                 } => Self::row(
-                    &self.relations,
+                    &mut self.relations,
                     Op::Delete,
                     schema,
                     table,
@@ -355,19 +339,28 @@ impl ReplicationInput for ReplicationSession<'_> {
                 },
                 EventType::Relation {
                     relation_id,
+                    relation_name,
+                    replica_identity,
                     columns,
                     ..
                 } => {
-                    let replica_key = columns
+                    let primary_key = columns
                         .iter()
-                        .filter(|column| column.is_key)
+                        .filter(|column| {
+                            replica_identity == ReplicaIdentity::Default && column.is_key
+                        })
                         .map(|column| Arc::clone(&column.name))
                         .collect();
                     self.relations.insert(
                         relation_id,
                         Relation {
-                            columns,
-                            replica_key,
+                            table: relation_name,
+                            replica_identity,
+                            schema: RowSchema {
+                                columns: columns.into_iter().map(|column| column.name).collect(),
+                                primary_key,
+                                full: replica_identity == ReplicaIdentity::Full,
+                            },
                         },
                     );
                     continue;
@@ -375,9 +368,9 @@ impl ReplicationInput for ReplicationSession<'_> {
                 EventType::Type { .. } | EventType::Origin { .. } => {
                     continue;
                 }
-                other => {
+                _ => {
                     // Streaming and two-phase frames are disabled.
-                    tracing::warn!(target: "wamn_cdc_reader", ?other, "unexpected replication frame — skipped");
+                    tracing::warn!(target: "wamn_cdc_reader", "skipped unexpected replication frame");
                     continue;
                 }
             };
@@ -395,35 +388,26 @@ impl ReplicationInput for ReplicationSession<'_> {
             .map_err(session_failure)
     }
 
-    async fn key_columns(&mut self, relation_oid: u32) -> Result<Vec<String>, SessionFailure> {
-        // pgoutput marks the replica identity, which can use a different index
-        // from the primary key. It does not mark generated identity columns.
-        let lookup = async {
-            let mut client = self.source.connect().await?;
-            let columns = sqlx::query_scalar(
-                "SELECT attribute.attname::text FROM pg_catalog.pg_attribute AS attribute
-                 WHERE attribute.attrelid = $1 AND attribute.attnum > 0 AND NOT attribute.attisdropped
-                   AND (attribute.attidentity <> '' OR EXISTS (
-                      SELECT FROM pg_catalog.pg_constraint AS pk
-                      WHERE pk.conrelid = attribute.attrelid AND pk.contype = 'p'
-                        AND attribute.attnum = ANY(pk.conkey)
-                   ))",
-            )
-            .bind(sqlx::postgres::types::Oid(relation_oid))
-            .fetch_all(&mut client)
-            .await?;
-            anyhow::Ok(columns)
-        };
-        tokio::time::timeout(QUERY_TIMEOUT, lookup)
-            .await
-            .map_err(anyhow::Error::from)
-            .flatten()
-            .map_err(|source| SessionFailure {
-                fate: SessionFate::Reopen,
-                source: source.context(format!(
-                    "read CDC key columns for relation OID {relation_oid}"
-                )),
-            })
+    async fn row_schema(&mut self, relation_oid: u32) -> Result<&RowSchema, SessionFailure> {
+        let relation = self
+            .relations
+            .get_mut(&relation_oid)
+            .expect("row checked its relation");
+        match relation.replica_identity {
+            ReplicaIdentity::Default => (),
+            ReplicaIdentity::Full => {
+                if relation.schema.primary_key.is_empty() {
+                    relation.schema.primary_key = primary_key(self.source, relation_oid).await?;
+                }
+            }
+            _ => {
+                return Err(SessionFailure {
+                    fate: SessionFate::Fatal,
+                    source: anyhow::anyhow!("Capture requires REPLICA IDENTITY DEFAULT or FULL"),
+                });
+            }
+        }
+        Ok(&relation.schema)
     }
 
     fn decode_row(
@@ -452,6 +436,38 @@ impl ReplicationInput for ReplicationSession<'_> {
         self.feedback.update_flushed_lsn(position);
         self.feedback.update_applied_lsn(position);
     }
+}
+
+async fn primary_key(
+    source: &ReplicationSource,
+    relation_oid: u32,
+) -> Result<Vec<Arc<str>>, SessionFailure> {
+    let lookup = async {
+        let mut client = source.connect().await?;
+        let columns = sqlx::query_scalar::<_, String>(
+                "SELECT attribute.attname::text FROM pg_catalog.pg_attribute AS attribute
+                 WHERE attribute.attrelid = $1 AND attribute.attnum > 0 AND NOT attribute.attisdropped
+                   AND EXISTS (
+                      SELECT FROM pg_catalog.pg_constraint AS pk
+                      WHERE pk.conrelid = attribute.attrelid AND pk.contype = 'p'
+                        AND attribute.attnum = ANY(pk.conkey)
+                   )",
+            )
+            .bind(sqlx::postgres::types::Oid(relation_oid))
+            .fetch_all(&mut client)
+            .await?;
+        anyhow::Ok(columns.into_iter().map(Arc::from).collect())
+    };
+    tokio::time::timeout(QUERY_TIMEOUT, lookup)
+        .await
+        .map_err(anyhow::Error::from)
+        .flatten()
+        .map_err(|source| SessionFailure {
+            fate: SessionFate::Reopen,
+            source: source.context(format!(
+                "read CDC key columns for relation OID {relation_oid}"
+            )),
+        })
 }
 
 fn session_failure(error: ReplicationError) -> SessionFailure {
@@ -723,7 +739,7 @@ async fn open_session(
             jitter: true,
         },
     )
-    // Deliver the `wamn.causation` message that the plugin emits before rows.
+    // Deliver the `wamn.transaction` message that the plugin emits before rows.
     .with_messages(true)
     .with_existing_slot_required(true);
     let mut stream = LogicalReplicationStream::new(&url, cfg)
@@ -969,7 +985,7 @@ mod tests {
     #[test]
     fn missing_relation_reports_the_table_and_oid() {
         let Err(failure) = ReplicationSession::row(
-            &HashMap::new(),
+            &mut HashMap::new(),
             Op::Insert,
             "sales".into(),
             "orders".into(),
@@ -1029,34 +1045,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(StartFailure::database(&absent), StartFailure::CaptureGap);
-    }
-
-    #[test]
-    fn relation_metadata_identifies_toast_without_marking_a_null_or_a_missing_old_image() {
-        let relation = Relation {
-            columns: [("id", true), ("memo", false), ("note", false)]
-                .into_iter()
-                .map(|(name, is_key)| RelationColumn {
-                    name: name.into(),
-                    is_key,
-                    type_id: 25,
-                    type_modifier: -1,
-                })
-                .collect(),
-            replica_key: ["id".into()].into(),
-        };
-        let new = RowData::from_pairs(vec![
-            ("id", ColumnValue::text("7")),
-            ("note", ColumnValue::Null),
-        ]);
-        let unavailable = [UnavailableColumn {
-            image: Image::New,
-            column: "memo".into(),
-        }];
-        assert_eq!(relation.unavailable(None, Some(&new)), unavailable);
-
-        let old = RowData::from_pairs(vec![("id", ColumnValue::text("6"))]);
-        assert_eq!(relation.unavailable(Some(&old), Some(&new)), unavailable);
     }
 
     #[test]
