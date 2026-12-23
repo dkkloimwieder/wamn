@@ -629,35 +629,42 @@ async fn receive(
     })
 }
 
-/// Read the PAT, and refuse a file that anyone but its owner can read.
+/// Check permissions on the open file before reading either credential.
 #[expect(
     clippy::verbose_bit_mask,
     reason = "a mode reads as octal permission bits"
 )]
-pub(super) fn authorization(path: &Path) -> anyhow::Result<HeaderValue> {
-    let file = std::fs::File::open(path).context("open token_file")?;
+pub(crate) fn read_private_file(path: &Path, limit: u64) -> anyhow::Result<String> {
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mode = file
         .metadata()
-        .with_context(|| format!("read the token file {}", path.display()))?
+        .with_context(|| format!("inspect {}", path.display()))?
         .permissions()
         .mode();
     anyhow::ensure!(
         mode & 0o077 == 0,
-        "the token file {} has mode {:o}; only its owner may read it (mode 0600)",
+        "{} has mode {:o}; only its owner may have access (mode 0400 or 0600)",
         path.display(),
         mode & 0o777
     );
-    let token = std::io::read_to_string(file.take((MAX_HEADER_BYTES + 1) as u64))
-        .with_context(|| format!("read the token file {}", path.display()))?;
-    anyhow::ensure!(token.len() <= MAX_HEADER_BYTES, "token_file too large");
+    std::io::read_to_string(file.take(limit)).with_context(|| format!("read {}", path.display()))
+}
+
+pub(super) fn authorization(path: &Path) -> anyhow::Result<HeaderValue> {
+    let token = read_private_file(path, (MAX_HEADER_BYTES + 1) as u64).context("token_file")?;
+    anyhow::ensure!(
+        token.len() <= MAX_HEADER_BYTES,
+        "token_file {} too large",
+        path.display()
+    );
     let token = token.trim();
     anyhow::ensure!(
         !token.is_empty(),
         "the token file {} is empty",
         path.display()
     );
-    let mut value =
-        HeaderValue::from_str(&format!("Bearer {token}")).context("invalid token_file")?;
+    let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+        .with_context(|| format!("invalid token_file {}", path.display()))?;
     value.set_sensitive(true);
     Ok(value)
 }

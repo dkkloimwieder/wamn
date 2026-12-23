@@ -18,7 +18,8 @@ async fn main() -> ExitCode {
         .with(
             EnvFilter::builder()
                 .with_default_directive(LevelFilter::INFO.into())
-                .from_env_lossy(),
+                .from_env_lossy()
+                .add_directive("async_nats=off".parse().expect("valid log directive")),
         )
         .with(wamn_log_event::stderr(
             "wamn-edge",

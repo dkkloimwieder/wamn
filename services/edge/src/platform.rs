@@ -1,6 +1,4 @@
 //! The outbound platform connection. Only the edge initiates traffic.
-use std::io::Read as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -8,7 +6,6 @@ use anyhow::{Context as _, ensure};
 use async_nats::{ConnectOptions, Event, ServerError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
-use tracing::dispatcher;
 
 use crate::{connection, pending::timestamp};
 
@@ -28,42 +25,26 @@ pub(crate) struct Connection {
 
 impl Settings {
     pub(crate) fn prepare(self) -> anyhow::Result<Connection> {
-        let authority = self
-            .url
-            .strip_prefix("wss://")
-            .context("platform.url requires wss")?;
+        let url = url::Url::parse(&self.url).context("invalid platform.url")?;
         ensure!(
-            !authority
-                .strip_suffix('/')
-                .unwrap_or(authority)
-                .contains(['/', '@', '?', '#', '\\'])
-                && !authority.chars().any(char::is_whitespace),
+            url.scheme() == "wss"
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none(),
             "platform.url requires a wss host and optional port"
         );
-        let url = self
-            .url
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid platform.url"))?;
+        let url = async_nats::ServerAddr::from_url(url).context("invalid platform.url")?;
         let maximum = self.max_reconnect_wait_seconds.unwrap_or(60);
         ensure!(
             maximum > 0,
             "platform.max_reconnect_wait_seconds must be positive"
         );
 
-        // Check the open file, including on replacement, without blocking on a FIFO.
-        let mut file = std::fs::File::options()
-            .read(true)
-            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-            .open(self.creds_file)
-            .context("open platform.creds_file")?;
-        let metadata = file.metadata().context("inspect platform.creds_file")?;
-        ensure!(
-            metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o600,
-            "platform.creds_file must be a regular file with mode 0600"
-        );
-        let mut creds = String::new();
-        file.read_to_string(&mut creds)
-            .context("read platform.creds_file")?;
+        let creds = connection::read_private_file(&self.creds_file, u64::MAX)
+            .context("platform.creds_file")?;
         let roots = connection::roots(self.ca_file.as_deref()).context("platform.ca_file")?;
         ensure!(
             !roots.is_empty(),
@@ -71,7 +52,9 @@ impl Settings {
         );
         let options = ConnectOptions::new()
             .credentials(&creds)
-            .map_err(|_| anyhow::anyhow!("invalid platform.creds_file"))?
+            .map_err(|_| {
+                anyhow::anyhow!("invalid platform.creds_file {}", self.creds_file.display())
+            })?
             .tls_client_config(connection::client_tls(roots)?)
             .ignore_discovered_servers()
             .ping_interval(Duration::from_secs(20))
@@ -103,11 +86,7 @@ impl Connection {
         mut stopped: watch::Receiver<bool>,
     ) -> (watch::Receiver<State>, tokio::task::JoinHandle<()>) {
         let (state, status) = watch::channel(State::default());
-        let logs = dispatcher::get_default(Clone::clone);
-        // async-nats spawns detached retries that outlive a dropped client and
-        // traces raw server replies. Isolate both until the edge stops.
-        let task = tokio::task::spawn_blocking(move || {
-            let _quiet = dispatcher::set_default(&dispatcher::Dispatch::none());
+        let task = tokio::spawn(async move {
             let (tx, mut events) = mpsc::channel(16);
             let options = self.options.event_callback(move |event| {
                 let tx = tx.clone();
@@ -115,37 +94,21 @@ impl Connection {
                     let _ = tx.send(event).await;
                 }
             });
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                dispatcher::with_default(&logs, || {
-                    down(&state, "cannot start platform runtime".into());
-                });
+            let Ok(client) = options.connect(self.url).await else {
+                down(&state, "invalid platform.url".into());
                 return;
             };
-            runtime.block_on(async {
-                let Ok(_client) = options.connect(self.url).await else {
-                    dispatcher::with_default(&logs, || down(&state, "invalid platform.url".into()));
-                    return;
-                };
-                tokio::select! {
-                    _ = stopped.wait_for(|done| *done) => {},
-                    () = monitor(&state, &mut events, &logs) => {},
-                }
-            });
-            // A name lookup can hang. The edge stop does not wait for it.
-            runtime.shutdown_background();
+            tokio::select! {
+                _ = stopped.wait_for(|done| *done) => {},
+                () = monitor(&state, &mut events) => {},
+            }
+            let _ = client.drain().await;
         });
         (status, task)
     }
 }
 
-async fn monitor(
-    state: &watch::Sender<State>,
-    events: &mut mpsc::Receiver<Event>,
-    logs: &dispatcher::Dispatch,
-) {
+async fn monitor(state: &watch::Sender<State>, events: &mut mpsc::Receiver<Event>) {
     let mut cause = None;
     let mut disconnected = false;
     loop {
@@ -155,7 +118,6 @@ async fn monitor(
             event = events.recv() => event,
             () = tokio::time::sleep(Duration::from_millis(250)), if disconnected => None,
         };
-        let _log = dispatcher::set_default(logs);
         if disconnected && !matches!(event, Some(Event::ServerError(_) | Event::ClientError(_))) {
             down(state, "connection lost".into());
         }
@@ -213,6 +175,7 @@ fn down(state: &watch::Sender<State>, reason: String) {
 mod tests {
     use super::*;
     use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
 
     fn settings(path: PathBuf) -> Settings {
         Settings {
@@ -251,10 +214,12 @@ mod tests {
         valid.ca_file = Some(file.path().join("missing"));
         assert!(valid.clone().prepare().is_err());
         valid.ca_file = None;
-        file.as_file()
-            .set_permissions(Permissions::from_mode(0o640))
-            .unwrap();
-        assert!(valid.prepare().is_err());
+        for (mode, accepted) in [(0o400, true), (0o640, false), (0o604, false)] {
+            file.as_file()
+                .set_permissions(Permissions::from_mode(mode))
+                .unwrap();
+            assert_eq!(valid.clone().prepare().is_ok(), accepted, "mode {mode:o}");
+        }
     }
 
     #[test]
