@@ -91,8 +91,8 @@ fn select_rows(root: &Path, mut paths: BTreeSet<PathBuf>) -> Result<Vec<String>>
     add_dependents(root, &workspaces, &mut selected)?;
     // Edge tests load a bundle prepared outside Cargo's dependency graph.
     let device = root.join("packages/fixtures/edge_device/component/Cargo.toml");
-    let release = root.join("crates/release/Cargo.toml");
-    if let Some(input) = [device, release]
+    let xtask = root.join("xtask/Cargo.toml");
+    if let Some(input) = [device, xtask]
         .iter()
         .find(|path| selected.contains_key(path.as_path()))
     {

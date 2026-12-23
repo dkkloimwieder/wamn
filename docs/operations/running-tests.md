@@ -85,7 +85,7 @@ A changed file selects its owner.
 A selected package also selects its normal and build dependents, transitively.
 Then each package with a development dependency on a selected package is also selected.
 Dependents count across both workspaces.
-Changes to the device guest or the release builder also select `wamn-edge`.
+Selecting the device guest or `xtask` also selects `wamn-edge` because its tests load the prepared bundle. Changes to `wamn-release` select `xtask` through Cargo.
 
 A change to a `Cargo.toml` or a `Cargo.lock` selects every package of its workspace.
 Any other file that no package owns selects every package in both workspaces.

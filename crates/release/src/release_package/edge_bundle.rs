@@ -77,6 +77,12 @@ fn write_files(verified: VerifiedPackage, grants: &Path, directory: &Path) -> Re
         "package {id} components [{}] require SQL models or migrations",
         names()
     );
+    for (name, component) in &manifest.components {
+        ensure!(
+            !component.edge_connections,
+            "package {id} component {name} declares edge_connections, but the edge cannot call other devices"
+        );
+    }
     let grants = permissions(&manifest, grants)?;
 
     let id = id.clone();
@@ -115,6 +121,11 @@ fn write_files(verified: VerifiedPackage, grants: &Path, directory: &Path) -> Re
                 "package {id} component {} needs {import}, which the edge does not provide",
                 descriptor.component
             );
+        }
+        for requirement in &descriptor.connections {
+            wamn_edge_document::edge_bundle::connection_binding(&id, requirement, None).map_err(
+                |cause| anyhow::anyhow!("package {id} component {}: {cause}", descriptor.component),
+            )?;
         }
         for operation in descriptor.operations.keys() {
             let contract = contracts
@@ -209,9 +220,11 @@ fn permissions(manifest: &PackageManifest, path: &Path) -> Result<EdgeGrants> {
         ensure!(
             role.parse::<RoleName>()
                 .is_ok_and(|parsed| parsed.as_str() == role),
-            "invalid edge role {role:?}"
+            "{}: package {} has invalid edge role {role:?}",
+            path.display(),
+            manifest.package.id
         );
-        let permissions = grants.roles.entry(role).or_default();
+        let mut permissions = BTreeSet::new();
         for name in operations {
             let description = manifest
                 .compiled_operations
@@ -221,12 +234,14 @@ fn permissions(manifest: &PackageManifest, path: &Path) -> Result<EdgeGrants> {
                 })
                 .with_context(|| {
                     format!(
-                        "package {} has no public operation {name}",
+                        "{}: package {} has no public operation {name} for role {role}",
+                        path.display(),
                         manifest.package.id
                     )
                 })?;
             permissions.insert(description.operation.operation.as_str().to_owned());
         }
+        grants.roles.insert(role, permissions);
     }
     Ok(grants)
 }

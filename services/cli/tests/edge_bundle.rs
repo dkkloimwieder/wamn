@@ -50,8 +50,17 @@ fn invalid_roles_and_unknown_operations_leave_no_bundle() {
 
 #[test]
 fn a_package_with_sql_cannot_run_on_the_edge() {
+    assert_refused("platform_fixture");
+}
+
+#[test]
+fn a_component_that_calls_other_devices_cannot_run_on_the_edge() {
+    assert_refused("edge_caller");
+}
+
+fn assert_refused(package: &str) {
     let directory = tempfile::tempdir().unwrap();
-    let package = prepared("platform_fixture");
+    let package = prepared(package);
     verify_package(&EngineComponentAdmission, &package)
         .expect("Run `cargo xtask prepare-tests` first.");
     let grants = directory.path().join("grants.yaml");
