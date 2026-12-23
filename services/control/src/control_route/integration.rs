@@ -24,9 +24,17 @@ use wamn_routes::host_wire::{
 };
 use wamn_routes::{HostAttachment, HostOperation, host_operations as routes};
 
-pub(super) fn connection_refusal(error: ConnectionError) -> Refusal {
+pub(crate) fn connection_refusal(error: ConnectionError) -> Refusal {
     let field = json!(error.field);
     Refusal::from(match error.code {
+        "edge_required" => DeclaredRefusal::InvalidInput {
+            field,
+            message: Some("Only edge connections use app permissions".into()),
+        },
+        "edge_device" => DeclaredRefusal::InvalidInput {
+            field,
+            message: Some("Use wamn edge-device to manage edge connections".into()),
+        },
         "connection_inactive" => DeclaredRefusal::ConnectionInactive { field },
         "credential_key_unavailable" => {
             tracing::warn!(%error, "connection credential encryption failed");

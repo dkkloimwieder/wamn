@@ -246,6 +246,12 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
     assert_eq!(body[0]["error"]["detail"]["field"], "public_key");
 
     // Only alpha grants this caller project administration.
+    for action in ["grant", "revoke"] {
+        let line = format!("POST /wamn_control/connection_app/{action}");
+        let body = json!([{"request_id":action,"value":{"project":"beta","env":"dev","name":"printer","app":"shop"}}]);
+        let (status, _) = request(address, &tokens[2], &line, &body.to_string()).await?;
+        assert_eq!(status, 403);
+    }
     for action in ["create", "revoke"] {
         let mut value = json!({"project":"beta","env":"dev","name":"printer"});
         if action == "create" {

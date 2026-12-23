@@ -395,9 +395,22 @@ impl std::fmt::Debug for ApiServiceCreateResult {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionAppRequest {
+    pub project: String,
+    pub env: String,
+    pub name: String,
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
+}
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeDeviceCreateRequest {
+    #[serde(default)]
+    #[schemars(with = "Vec<String>")]
+    pub allowed_apps: Vec<wamn_registry::AppName>,
     #[serde(flatten)]
     pub service: ApiServiceCreateRequest,
     pub public_key: String,

@@ -19,7 +19,11 @@ pub enum Command {
     /// Save a new token and NATS credentials in an existing directory.
     Create(Create),
     /// Disable the service user and disconnect the device.
-    Revoke(Revoke),
+    Revoke(Device),
+    /// Allow an application to call the device.
+    AllowApp(App),
+    /// Remove an application's permission to call the device.
+    RemoveApp(App),
 }
 
 #[derive(Debug, Args)]
@@ -28,16 +32,40 @@ pub struct Create {
     service: ServiceArgs,
     #[arg(long)]
     output_dir: PathBuf,
+    #[arg(long)]
+    allow_app: Vec<wamn_registry::AppName>,
 }
 
 #[derive(Debug, Args)]
-pub struct Revoke {
+pub struct Device {
     #[arg(long)]
     project: wamn_registry::ProjectId,
     #[arg(long)]
     env: PathBuf,
     #[arg(long)]
     name: String,
+}
+
+#[derive(Debug, Args)]
+pub struct App {
+    #[command(flatten)]
+    device: Device,
+    #[arg(long)]
+    app: wamn_registry::AppName,
+}
+
+impl App {
+    async fn change(self, operation: &str) -> anyhow::Result<()> {
+        let target = project_coordinate(&self.device.env, self.device.project)?;
+        let request = json!({
+            "project": target.project, "env": target.env,
+            "name": self.device.name, "app": self.app,
+        });
+        ControlHost::for_org_from_env(&target.org)?
+            .call(operation, &request)
+            .await?;
+        Ok(())
+    }
 }
 
 impl Command {
@@ -47,6 +75,7 @@ impl Command {
                 let files = Files::new(&args.output_dir, &args.service.name)?;
                 let (host, mut request) = args.service.request()?;
                 let key = nkeys::KeyPair::new_user();
+                request["allowed_apps"] = json!(args.allow_app);
                 request["public_key"] = key.public_key().into();
                 let reply = host.call("edge_device.create", &request).await?;
                 let result: EdgeDeviceCreateResult = serde_json::from_value(reply)
@@ -62,6 +91,8 @@ impl Command {
                     files.creds.display()
                 );
             }
+            Self::AllowApp(args) => args.change("connection_app.grant").await?,
+            Self::RemoveApp(args) => args.change("connection_app.revoke").await?,
             Self::Revoke(args) => {
                 let target = project_coordinate(&args.env, args.project)?;
                 ControlHost::for_org_from_env(&target.org)?

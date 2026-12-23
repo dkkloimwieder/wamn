@@ -21,7 +21,7 @@ use wamn_registry::OrgId;
 use wamn_routes::{HostOperation, HostRouteSet, host_wire::DeclaredRefusal};
 use wamn_test_infrastructure::database;
 
-async fn command(
+pub(crate) async fn command(
     project: &mut PgConnection,
     system: &mut PgConnection,
     envelope: &Arc<Envelope>,
@@ -60,7 +60,7 @@ async fn command(
     .await
 }
 
-fn command_error(refusal: Refusal) -> anyhow::Error {
+pub(crate) fn command_error(refusal: Refusal) -> anyhow::Error {
     match refusal {
         Refusal::Failed(error) => error.context("control connection operation"),
         refusal => anyhow::anyhow!("control connection operation: {refusal:?}"),
@@ -92,6 +92,51 @@ async fn is_active(project: &mut PgConnection, id: Uuid) -> sqlx::Result<bool> {
         .bind(id)
         .fetch_one(project)
         .await
+}
+
+pub(crate) async fn check_edge_refusals(
+    client: &mut PgConnection,
+    admin: &mut PgConnection,
+    envelope: &Arc<Envelope>,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let device = || json!({"project":"billing","env":"dev","name":"printer"});
+    let error = copy_source(client, "printer")
+        .await
+        .expect_err("edge copy source");
+    assert!(
+        matches!(crate::control_route::integration::connection_refusal(error),Refusal::Declared(error) if matches!(*error,DeclaredRefusal::InvalidInput{message:Some(_),..}))
+    );
+    let mut credential = device();
+    credential["credential"] = json!("{}");
+    let mut copy = device();
+    copy["source_env"] = json!("other");
+    for (route, input) in [
+        (
+            HostOperation::ConnectionWrite,
+            json!({"project":"billing","env":"dev","name":"new","integration_type":"edge","auth_type":"none","parameters":{}}),
+        ),
+        (
+            HostOperation::ConnectionWrite,
+            json!({"project":"billing","env":"dev","name":"printer","integration_type":"http","auth_type":"none","parameters":{}}),
+        ),
+        (HostOperation::ConnectionCopy, copy),
+        (HostOperation::ConnectionSetCredential, credential.clone()),
+        (HostOperation::ConnectionActivate, credential),
+    ] {
+        let result = command(client, admin, envelope, route, input, None).await;
+        assert!(
+            matches!(result,Err(Refusal::Declared(error)) if matches!(*error,DeclaredRefusal::InvalidInput{..}))
+        );
+    }
+    let error = candidate(client, admin, "dev", "printer")
+        .await
+        .err()
+        .context("accepted edge test")?;
+    assert!(
+        matches!(crate::control_route::integration::connection_refusal(error.downcast()?),Refusal::Declared(error) if matches!(*error,DeclaredRefusal::InvalidInput{message:Some(_),..}))
+    );
+    Ok(())
 }
 
 #[tokio::test]

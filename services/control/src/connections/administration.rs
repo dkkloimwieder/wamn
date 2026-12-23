@@ -126,6 +126,11 @@ pub(crate) fn request_target(
         }
         HostOperation::ConnectionWrite => {
             let request = parse_route(&routes::CONNECTION_WRITE, request)?;
+            if request.integration_type == "edge" {
+                return Err(crate::control_route::integration::connection_refusal(
+                    refuse("edge_device", "integration_type"),
+                ));
+            }
             if request.integration_type.is_empty() {
                 return Err(invalid_input("integration_type"));
             }
@@ -177,10 +182,13 @@ pub(crate) fn request_target(
         }
         _ => return Err(invalid_input("operation")),
     };
-    if name
-        .as_deref()
-        .is_some_and(|name| !wamn_registry::name::valid_env_connection_name(name))
-    {
+    if name.as_deref().is_some_and(|name| {
+        !wamn_registry::name::valid_env_connection_name(name)
+            && (matches!(
+                operation,
+                HostOperation::ExternalSystemWrite | HostOperation::ExternalSystemDelete
+            ) || !wamn_registry::identifiers::api_service_name_is_valid(name))
+    }) {
         return Err(invalid_input("name"));
     }
     Ok(RequestTarget {
@@ -198,7 +206,9 @@ pub(crate) fn validate_test_request(request: &ConnectionTestRequest) -> Result<(
     if request.version.is_some_and(|version| version <= 0) {
         return Err(invalid_input("version"));
     }
-    if !wamn_registry::name::valid_env_connection_name(&request.name) {
+    if !wamn_registry::name::valid_env_connection_name(&request.name)
+        && !wamn_registry::identifiers::api_service_name_is_valid(&request.name)
+    {
         return Err(invalid_input("name"));
     }
     if !request.parameters.is_object() {
@@ -253,6 +263,12 @@ pub(crate) fn read_system_facts<'a, 'connection>(
         if operation == HostOperation::ConnectionGet {
             facts.read_versions(system, Some(&integration)).await?;
             return Ok(facts);
+        }
+        if integration == "edge" && operation != HostOperation::ConnectionActivate {
+            return Err(refuse("edge_device", "integration_type"));
+        }
+        if new && !wamn_registry::name::valid_env_connection_name(name) {
+            return Err(refuse("invalid_input", "name"));
         }
         let testing = operation == HostOperation::ConnectionTest;
         let metadata = integration_metadata(system, &integration, &auth, operation.name()).await?;
@@ -378,6 +394,9 @@ pub(crate) async fn prepare_write(
             request.auth_type.as_str(),
         )
     };
+    if integration == "edge" && !activating {
+        return Err(refuse("edge_device", "integration_type"));
+    }
     let types = facts
         .integration
         .as_ref()
@@ -651,8 +670,21 @@ impl ConnectionWrite {
         facts: &mut SystemFacts,
         stored: Option<&EncryptedCredential>,
     ) -> Result<Outcome, ConnectionError> {
+        // Revocation locks the service first. Check it again after preparation rolled back.
+        if let Some(principal) = self.activation_principal
+            && facts
+                .integration
+                .as_ref()
+                .is_some_and(|types| types.integration == "edge")
+        {
+            database.require_active_device(principal).await?;
+        }
         let current = database.lock_connection(&self.name).await?;
-        if current.map(|row| row.state) != self.expected {
+        if current.as_ref().map(|row| &row.state) != self.expected.as_ref()
+            || self
+                .activation_principal
+                .is_some_and(|id| current.is_none_or(|row| row.service_principal_id != id))
+        {
             return Err(refuse("invalid_input", "connection"));
         }
         if self.logging_only {
