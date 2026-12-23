@@ -40,6 +40,9 @@ use wamn_test_infrastructure::{
 #[path = "nats_isolation/cdc_writer.rs"]
 mod cdc_writer;
 
+#[path = "nats_isolation/device.rs"]
+mod device;
+
 /// The org that `database::system` provisions.
 const ORG: &str = "acme";
 const SUBJECT: &str = "isolation.probe";
@@ -64,14 +67,14 @@ struct NatsSettings {
 }
 
 /// The identity database, the bootstrapped authority and the NATS server that trusts it.
-struct Platform {
+struct Platform<T = Nats> {
     system: System,
     database_login: String,
     db: PgConnection,
     envelope: Envelope,
     issuer: String,
     bootstrap: Bootstrap,
-    nats: Nats,
+    nats: T,
     resolver: Client,
 }
 
@@ -80,6 +83,23 @@ async fn platform() -> Result<Platform> {
 }
 
 async fn platform_with_nats(cluster: bool) -> Result<Platform> {
+    platform_with_server(cluster, async |rendered, bootstrap| {
+        let nats = containers::start_nats(rendered, &bootstrap.operator_include).await?;
+        let resolver = nats
+            .connect_options()
+            .credentials(&bootstrap.system_creds)?
+            .custom_inbox_prefix(&bootstrap.system_inbox)
+            .connect(nats.url())
+            .await?;
+        Ok((nats, resolver))
+    })
+    .await
+}
+
+async fn platform_with_server<T>(
+    cluster: bool,
+    start: impl AsyncFnOnce(&[Value], &Bootstrap) -> Result<(T, Client)>,
+) -> Result<Platform<T>> {
     let rendered = containers::render_platform_with(
         json!({"nats": {"config": {"cluster": {"enabled": cluster}}}}),
         &[],
@@ -97,13 +117,7 @@ async fn platform_with_nats(cluster: bool) -> Result<Platform> {
         settings.nats.nats_members,
     )
     .await?;
-    let nats = containers::start_nats(&rendered, &bootstrap.operator_include).await?;
-    let resolver = nats
-        .connect_options()
-        .credentials(&bootstrap.system_creds)?
-        .custom_inbox_prefix(&bootstrap.system_inbox)
-        .connect(nats.url())
-        .await?;
+    let (nats, resolver) = start(&rendered, &bootstrap).await?;
     Ok(Platform {
         system,
         database_login: settings.database.username,
@@ -167,7 +181,7 @@ fn local_envelope() -> Result<Envelope> {
     Ok(wamn_key::from_file(key.path())?)
 }
 
-impl Platform {
+impl<T: Sync> Platform<T> {
     async fn env(&self, env: &str) -> Result<(String, Value)> {
         self.publish(env, Some(1)).await
     }
@@ -180,33 +194,41 @@ impl Platform {
             &self.envelope,
             (&self.issuer, &ORG.parse()?, &env.parse()?),
             project_count,
-            |subject, body, _| async move {
-                let reply = self
-                    .resolver
-                    .request(subject, body.into())
-                    .await
-                    .map_err(std::io::Error::other)?;
-                Ok::<_, std::io::Error>(vec![reply.payload])
-            },
+            |subject, body, _| self.lookup(subject, body),
             async |_, _, jwt| {
                 account_claims = claims(&jwt).map_err(std::io::Error::other)?;
-                let reply = self
-                    .resolver
-                    .request(nats::UPDATE_SUBJECT, jwt.into())
-                    .await
-                    .map_err(std::io::Error::other)?;
-                let reply: Value = serde_json::from_slice(&reply.payload)?;
-                if reply["data"]["code"] != 200 {
-                    return Err(std::io::Error::other(format!(
-                        "the resolver refused the account: {reply}"
-                    )));
-                }
-                Ok(())
+                self.update(jwt).await
             },
         )
         .await?
         .context("expected an environment account publication")?;
         Ok((account, account_claims))
+    }
+
+    async fn lookup(
+        &self,
+        subject: String,
+        body: &'static [u8],
+    ) -> std::io::Result<Vec<bytes::Bytes>> {
+        let reply = self
+            .resolver
+            .request(subject, body.into())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(vec![reply.payload])
+    }
+
+    async fn update(&self, jwt: String) -> std::io::Result<()> {
+        let reply = self
+            .resolver
+            .request(nats::UPDATE_SUBJECT, jwt.into())
+            .await
+            .map_err(std::io::Error::other)?;
+        let reply: Value = serde_json::from_slice(&reply.payload)?;
+        if reply["data"]["code"] != 200 {
+            return Err(std::io::Error::other("the resolver refused the account"));
+        }
+        Ok(())
     }
 
     /// Sign a user with every subject in an environment account.
@@ -255,7 +277,9 @@ impl Platform {
         .context("the environment account is absent")?;
         Ok((claims(&jwt)?, nats::credentials(&jwt, &key)?.to_string()))
     }
+}
 
+impl Platform {
     /// Sign a user with every subject in PLATFORM.
     fn platform_user(&self) -> Result<String> {
         let key = KeyPair::new_user();
@@ -893,7 +917,7 @@ async fn env_account_limits_refuse_the_next_connection_and_subscription() -> Res
     Ok(())
 }
 
-async fn register_projects(platform: &Platform) -> Result<()> {
+async fn register_projects<T>(platform: &Platform<T>) -> Result<()> {
     let mut admin = platform.system.admin().await?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;

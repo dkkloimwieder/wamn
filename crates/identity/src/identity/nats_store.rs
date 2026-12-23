@@ -165,7 +165,7 @@ const USER_NEEDS_REVOCATION: &str = "u.revoked_at IS NULL AND (NOT e.active OR E
     SELECT FROM registry.project_env d JOIN registry.project p ON p.org = d.org AND p.id = d.project
     WHERE (d.org, d.env, d.project) = (u.org, u.env, u.project)
       AND (NOT p.active OR d.instance_suffix <> u.instance_suffix
-        OR (NOT d.active AND d.applied->>'nats_public_key' IS DISTINCT FROM u.public_key))
+        OR (NOT d.active AND (u.device IS NOT NULL OR d.applied->>'nats_public_key' IS DISTINCT FROM u.public_key)))
 ))";
 
 pub(super) async fn accounts_to_refresh(
@@ -533,18 +533,70 @@ pub(super) async fn stage_revocations(
     .await
     .map_err(database_error)?;
     if updated.rows_affected() > 0 {
-        bind_actor(&mut tx).await?;
-        sqlx::query(
-            "UPDATE identity.nats_key SET published = false,
-             issued_at = GREATEST(issued_at + 1, floor(EXTRACT(EPOCH FROM clock_timestamp()))::bigint)
-             WHERE issuer = $1 AND org = $2 AND env = $3 AND key_type = 'env'",
+        mark_unpublished(&mut tx, issuer, org, env).await?;
+    }
+    tx.commit().await.map_err(database_error)
+}
+
+async fn mark_unpublished(
+    tx: &mut Transaction<'_, Postgres>,
+    issuer: &str,
+    org: &OrgId,
+    env: &EnvName,
+) -> Result<(), Error> {
+    bind_actor(tx).await?;
+    sqlx::query(
+        "UPDATE identity.nats_key SET published = false,
+         issued_at = GREATEST(issued_at + 1, floor(EXTRACT(EPOCH FROM clock_timestamp()))::bigint)
+         WHERE issuer = $1 AND org = $2 AND env = $3 AND key_type = 'env'",
+    )
+    .bind(issuer)
+    .bind(org.as_str())
+    .bind(env.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+/// Replace the live device key or revoke it without a replacement.
+pub(super) async fn stage_device(
+    client: &mut PgConnection,
+    issuer: &str,
+    (org, env, project): (&OrgId, &EnvName, &ProjectId),
+    device: &str,
+    replacement: Option<(&str, i64)>,
+) -> Result<(), Error> {
+    let mut tx = client.begin().await.map_err(database_error)?;
+    let revoked = sqlx::query(
+        "UPDATE identity.nats_user SET revoked_at = issued_at
+         WHERE issuer = $1 AND org = $2 AND env = $3 AND project = $4 AND device = $5
+           AND revoked_at IS NULL AND public_key IS DISTINCT FROM $6",
+    )
+    .bind(issuer)
+    .bind(org.as_str())
+    .bind(env.as_str())
+    .bind(project.as_str())
+    .bind(device)
+    .bind(replacement.map(|(key, _)| key))
+    .execute(&mut *tx)
+    .await
+    .map_err(database_error)?;
+    if let Some((key, issued_at)) = replacement
+        && !record_user(
+            &mut tx,
+            issuer,
+            (org, env, Some(project)),
+            Some(device),
+            key,
+            issued_at,
         )
-        .bind(issuer)
-        .bind(org.as_str())
-        .bind(env.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
+        .await?
+    {
+        return Err(Error::scope_refused());
+    }
+    if replacement.is_some() || revoked.rows_affected() > 0 {
+        mark_unpublished(&mut tx, issuer, org, env).await?;
     }
     tx.commit().await.map_err(database_error)
 }
@@ -573,12 +625,13 @@ pub(super) async fn record_user(
     client: &mut PgConnection,
     issuer: &str,
     (org, env, project): (&OrgId, &EnvName, Option<&ProjectId>),
+    device: Option<&str>,
     public_key: &str,
     issued_at: i64,
 ) -> Result<bool, Error> {
     let updated = sqlx::query(
-        "INSERT INTO identity.nats_user (issuer, org, env, project, public_key, instance_suffix, issued_at)
-         SELECT $1, $2, $3, $4, $5, d.instance_suffix, $6
+        "INSERT INTO identity.nats_user (issuer, org, env, project, public_key, instance_suffix, issued_at, device)
+         SELECT $1, $2, $3, $4, $5, d.instance_suffix, $6, $7
          FROM registry.env e JOIN registry.org o ON o.id = e.org
          LEFT JOIN registry.project_env d ON (d.org, d.env, d.project) = (e.org, e.env, $4)
          WHERE (e.org, e.env) = ($2, $3) AND o.active
@@ -587,6 +640,7 @@ pub(super) async fn record_user(
            SET issued_at = GREATEST(identity.nats_user.issued_at, EXCLUDED.issued_at)
            WHERE identity.nats_user.project IS NOT DISTINCT FROM EXCLUDED.project
              AND identity.nats_user.instance_suffix IS NOT DISTINCT FROM EXCLUDED.instance_suffix
+             AND identity.nats_user.device IS NOT DISTINCT FROM EXCLUDED.device
              AND identity.nats_user.revoked_at IS NULL",
     )
     .bind(issuer)
@@ -595,6 +649,7 @@ pub(super) async fn record_user(
     .bind(project.map(ProjectId::as_str))
     .bind(public_key)
     .bind(issued_at)
+    .bind(device)
     .execute(client)
     .await
     .map_err(database_error)?;

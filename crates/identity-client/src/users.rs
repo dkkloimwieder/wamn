@@ -8,7 +8,10 @@ use serde::Serialize;
 use url::Url;
 use wamn_http_client::HttpResponse;
 use wamn_identity_protocol::PrincipalId;
-use wamn_identity_protocol::nats::{REFRESH_ACCOUNT_PATH, RefreshAccount};
+use wamn_identity_protocol::nats::{
+    REFRESH_ACCOUNT_PATH, REVOKE_DEVICE_PATH, RefreshAccount, RevokeDevice, SIGN_DEVICE_PATH,
+    SignDevice, SignedDevice,
+};
 use wamn_identity_protocol::wire::{PrincipalRequest, RefusalBody, UserRequest, UserResponse};
 
 use super::{IdentityHttp, TOKEN_PATH, endpoint_address, service_endpoint};
@@ -22,6 +25,8 @@ pub struct UserClient {
     invite: Url,
     reconcile: Url,
     refresh_nats: Url,
+    sign_device: Url,
+    revoke_device: Url,
 }
 
 impl fmt::Debug for UserClient {
@@ -37,6 +42,8 @@ impl UserClient {
             create: service_endpoint(endpoint, "users")?,
             invite: service_endpoint(endpoint, "invitations")?,
             reconcile: service_endpoint(endpoint, "users/disable")?,
+            sign_device: service_endpoint(endpoint, SIGN_DEVICE_PATH.trim_start_matches('/'))?,
+            revoke_device: service_endpoint(endpoint, REVOKE_DEVICE_PATH.trim_start_matches('/'))?,
             refresh_nats: service_endpoint(endpoint, REFRESH_ACCOUNT_PATH.trim_start_matches('/'))?,
             http: IdentityHttp::new(ca, Path::new(TOKEN_PATH))?,
         })
@@ -71,6 +78,16 @@ impl UserClient {
         // Drain the bounded response so the HTTPS connection can be reused.
         read_response(response, &self.invite).await?;
         Ok(())
+    }
+
+    /// Sign the device key after publishing any replacement revocation.
+    pub async fn sign_device(&self, request: &SignDevice) -> anyhow::Result<SignedDevice> {
+        super::nats::post(&self.http, &self.sign_device, request).await
+    }
+
+    /// Revoke the current device key and publish pending revocations.
+    pub async fn revoke_device(&self, request: &RevokeDevice) -> anyhow::Result<()> {
+        super::nats::post(&self.http, &self.revoke_device, request).await
     }
 
     /// Publish pending revocations of recorded NATS user keys for an environment and its projects.

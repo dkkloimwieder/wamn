@@ -7012,6 +7012,7 @@ dependencies = [
  "sha2 0.11.0",
  "sqlx",
  "tempfile",
+ "testcontainers",
  "tokio",
  "tokio-util",
  "tracing",

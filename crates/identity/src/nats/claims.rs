@@ -117,6 +117,7 @@ pub(crate) fn account_revision(jwt: &[u8]) -> Result<Option<AccountRevision>, Er
 
 #[derive(Serialize)]
 struct User<'a> {
+    allowed_connection_types: [ConnectionType; 1],
     #[serde(rename = "type")]
     claim_type: &'static str,
     version: u8,
@@ -203,7 +204,15 @@ pub(super) fn account(
     )
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub(crate) enum ConnectionType {
+    Standard,
+    WebSocket,
+}
+
 pub(super) fn user(
+    connection: ConnectionType,
     issuer: &KeyPair,
     subject: &str,
     name: &str,
@@ -220,6 +229,7 @@ pub(super) fn user(
         validity,
         User {
             claim_type: "user",
+            allowed_connection_types: [connection],
             version: 2,
             subs: UNLIMITED,
             data: UNLIMITED,

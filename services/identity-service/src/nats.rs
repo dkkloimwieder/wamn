@@ -15,7 +15,8 @@ use wamn_identity::identity::nats as key_store;
 use wamn_identity::nats::{self, Authority, Replies};
 use wamn_identity::workload_identity;
 use wamn_identity_protocol::nats::{
-    Account, EnsureAccount, RefreshAccount, SignHostUser, SignUser, SignedUser, UserPurpose,
+    Account, EnsureAccount, RefreshAccount, SIGN_DEVICE_PATH, SignHostUser, SignUser, SignedDevice,
+    SignedUser, UserPurpose,
 };
 use wamn_identity_protocol::wire::IdentityRefusalCode;
 use wamn_kubernetes::job::{ENV_OPERATION, RECOVER_OPERATION, credential_expiry};
@@ -301,6 +302,45 @@ pub(super) async fn ensure_account(
                 StatusCode::CONFLICT,
                 IdentityRefusalCode::NatsLimitsConflict,
             )
+        }
+        Err(error) => signing_error(&error),
+    }
+}
+
+pub(super) async fn change_device(
+    inner: &Inner,
+    client: PgConnection,
+    org: &OrgId,
+    route: &str,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
+    let change = if route == SIGN_DEVICE_PATH {
+        serde_json::from_slice(body).map(key_store::DeviceChange::Sign)
+    } else {
+        serde_json::from_slice(body).map(key_store::DeviceChange::Revoke)
+    };
+    let Ok(change) = change else { return invalid() };
+    let Some(state) = &inner.nats else {
+        return unavailable();
+    };
+    match key_store::change_device(
+        &state.authority,
+        client,
+        &inner.envelope,
+        (&inner.issuer, org),
+        change,
+        |subject, body, replies| state.request(subject, body, replies),
+        async |account, _, jwt| state.publish_claim(account, jwt).await,
+    )
+    .await
+    {
+        Ok(Some(jwt)) => json(&SignedDevice { jwt }),
+        Ok(None) if route == SIGN_DEVICE_PATH => {
+            response(StatusCode::NOT_FOUND, "application/json", Vec::new())
+        }
+        Ok(None) => json(&()),
+        Err(error) if error.is_scope_refused() || error.is_invalid_user_key() => {
+            super::users::forbidden()
         }
         Err(error) => signing_error(&error),
     }

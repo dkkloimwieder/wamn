@@ -34,8 +34,9 @@ zeroize.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
-async-nats = { workspace = true, features = ["aws-lc-rs", "jetstream", "nkeys"] }
+async-nats = { workspace = true, features = ["aws-lc-rs", "jetstream", "nkeys", "websockets"] }
 tempfile.workspace = true
+testcontainers.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 tokio-util.workspace = true
 tracing.workspace = true

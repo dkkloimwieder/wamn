@@ -7,6 +7,48 @@ use wamn_registry::{EnvName, OrgId, ProjectId};
 pub const ENSURE_ACCOUNT_PATH: &str = "/nats/accounts";
 /// Control requests publication of committed NATS revocations for an environment.
 pub const REFRESH_ACCOUNT_PATH: &str = "/nats/accounts/refresh";
+/// Control signs or revokes a device within its own org.
+pub const SIGN_DEVICE_PATH: &str = "/nats/devices/sign";
+pub const REVOKE_DEVICE_PATH: &str = "/nats/devices/revoke";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignDevice {
+    pub env: EnvName,
+    pub project: ProjectId,
+    pub device: String,
+    pub public_key: String,
+    /// Unix seconds, matching the service token expiry.
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for SignDevice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SignDevice").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeDevice {
+    pub env: EnvName,
+    pub project: ProjectId,
+    pub device: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SignedDevice {
+    pub jwt: String,
+}
+
+impl std::fmt::Debug for SignedDevice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SignedDevice")
+            .finish_non_exhaustive()
+    }
+}
+
 /// User JWT signing route.
 pub const SIGN_USER_PATH: &str = "/nats/users";
 /// Scheduler JWT signing route for a host pod.
