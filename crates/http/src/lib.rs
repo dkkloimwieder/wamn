@@ -437,7 +437,7 @@ impl opentelemetry::propagation::Injector for TraceContextHeaders<'_> {
 }
 
 /// Use the propagator to add the current `tracing` span's context to the headers.
-fn inject_trace_context(headers: &mut hyper::header::HeaderMap) {
+pub fn inject_trace_context(headers: &mut hyper::header::HeaderMap) {
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
     let context = tracing::Span::current().context();

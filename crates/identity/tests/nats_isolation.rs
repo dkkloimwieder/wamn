@@ -253,11 +253,30 @@ impl<T: Sync> Platform<T> {
         &self,
         caller_env: &str,
         account: &str,
-        mut request: SignUser,
+        request: SignUser,
         permissions: &Permissions,
         expires_at: Option<i64>,
     ) -> Result<(Value, String)> {
-        let key = KeyPair::new_user();
+        self.sign_with_key(
+            caller_env,
+            account,
+            request,
+            permissions,
+            expires_at,
+            KeyPair::new_user(),
+        )
+        .await
+    }
+
+    async fn sign_with_key(
+        &self,
+        caller_env: &str,
+        account: &str,
+        mut request: SignUser,
+        permissions: &Permissions,
+        expires_at: Option<i64>,
+        key: KeyPair,
+    ) -> Result<(Value, String)> {
         request.public_key = key.public_key();
         let namespace = name::env_key(&request.org, &caller_env.parse()?);
         let jwt = key_store::env_user(

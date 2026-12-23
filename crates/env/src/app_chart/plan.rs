@@ -117,6 +117,8 @@ pub fn roles(
                 .get(package_id)
                 .with_context(|| format!("missing runtime schema result for {package_id}"))?
                 .clone(),
+            edge_connections: manifest.components[component.descriptor.component.as_str()]
+                .edge_connections,
             written_join_order: manifest.components[component.descriptor.component.as_str()]
                 .written_join_order,
             operations,
@@ -629,6 +631,34 @@ mod tests {
     fn sibling(packages: &BTreeMap<PackageName, PackageManifest>, component: &str) -> String {
         let (package, _) = packages.first_key_value().unwrap();
         super::component_name(package, &component.parse().unwrap())
+    }
+
+    #[test]
+    fn only_the_declaring_sibling_can_use_edge_connections() {
+        let mut packages = packages(&[
+            component("printer", &[], &["wamn:connection/http@0.1.0"]),
+            component("other", &[], &[]),
+        ]);
+        packages
+            .values_mut()
+            .next()
+            .unwrap()
+            .components
+            .get_mut("printer")
+            .unwrap()
+            .edge_connections = true;
+        let role = render(&packages, &[]).unwrap();
+        let config: wamn_app::app_config::AppConfig = serde_json::from_str(
+            role.config[wamn_app::app_config::APP_CONFIG]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let printer = sibling(&packages, "printer");
+        for component in config.components {
+            assert_eq!(component.edge_connections, component.name == printer);
+            assert!(component.connections.is_empty());
+        }
     }
 
     #[test]

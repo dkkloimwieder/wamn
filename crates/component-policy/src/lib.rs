@@ -680,6 +680,8 @@ mod tests {
             Some(Posture::Effect)
         );
         for unregistered in [
+            "wasmcloud:nats/core@0.1.3",
+            "wasmcloud:nats/jetstream@0.1.3",
             "wamn:jetstream/consumer@0.1.0",
             "wamn:not-yet-invented/thing@0.1.0",
             "wasi:filesystem/types@0.2.12",

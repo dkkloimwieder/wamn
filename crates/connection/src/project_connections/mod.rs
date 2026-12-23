@@ -63,6 +63,19 @@ impl ProjectDatabase<'_> {
     }
 }
 
+pub(crate) async fn edge_connection(
+    pools: &WamnPostgres,
+    project: &ProjectId,
+    name: &str,
+    app: &str,
+) -> anyhow::Result<Option<crate::connection_facts::EdgeConnection>> {
+    ProjectDatabase { pools, project }
+        .read("read device permission", async |store| {
+            store.edge_connection(name, app).await
+        })
+        .await
+}
+
 pub(crate) async fn connection_fact(
     pools: &WamnPostgres,
     project: &ProjectId,

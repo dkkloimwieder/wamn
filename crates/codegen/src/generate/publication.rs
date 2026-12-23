@@ -141,6 +141,7 @@ fn component_declarations(
             CompiledComponentDeclaration {
                 interface_version: interface_version.clone(),
                 operations: declaration.exports.clone(),
+                edge_connections: declaration.edge_connections,
                 connections: manifest.component_connections(component)?,
             },
         );

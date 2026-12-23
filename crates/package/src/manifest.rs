@@ -2818,6 +2818,9 @@ impl RoutesDeclaration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentDeclaration {
+    /// Allow calls to devices permitted for this application.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_connections: bool,
     /// Apply PostgreSQL's written join order to this component's guest transactions.
     /// Defaults to false. A composed component uses the overlay's declaration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

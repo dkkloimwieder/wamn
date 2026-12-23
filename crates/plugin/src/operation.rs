@@ -80,11 +80,7 @@ impl OperationHost {
         config: Arc<AppConfig>,
     ) -> anyhow::Result<()> {
         self.authorization.bind_app(workload, &config)?;
-        let context = if config
-            .components
-            .iter()
-            .any(|component| !component.connections.is_empty())
-        {
+        let context = if config.has_component_connections() {
             Some(Arc::new(wamn_connection::invocation::ReleaseContext::new(
                 Arc::clone(&config),
                 Arc::clone(&self.authorization).facts(Arc::clone(&config))?,

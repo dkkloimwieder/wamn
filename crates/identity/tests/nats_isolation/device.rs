@@ -237,3 +237,76 @@ async fn device_can_only_receive_its_calls_and_reply_once() -> Result<()> {
     platform.revoke().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn host_data_can_only_publish_to_its_environment_devices() -> Result<()> {
+    use super::{SignUser, UserPurpose};
+    let platform = platform_with_server(false, listeners).await?;
+    register_projects(&platform).await?;
+    platform.publish("dev", Some(2)).await?;
+    let org = ORG.parse()?;
+    let env = "dev".parse()?;
+    let project = "billing".parse()?;
+    let own = name::edge_device_subject(&org, &project, &env, "printer");
+    let denied = [
+        name::edge_device_subject(&org, &project, &"prod".parse()?, "printer"),
+        name::edge_device_subject(&"other".parse()?, &project, &env, "printer"),
+        name::event_subject(&org, &project, &env, "event"),
+        super::SUBJECT.to_owned(),
+    ];
+    let key = KeyPair::new_user();
+    let request = SignUser {
+        org,
+        env,
+        purpose: UserPurpose::HostData,
+        public_key: key.public_key(),
+    };
+    let inbox = name::nats_user_inbox(&request.public_key);
+    let (_, permissions) = super::env_permissions(&request, &inbox);
+    let (_, credentials) = platform
+        .sign_with_key(
+            "dev",
+            name::ENV_WORKER_ACCOUNT,
+            request,
+            &permissions,
+            None,
+            key,
+        )
+        .await?;
+    let (errors, mut received) = mpsc::unbounded_channel();
+    let host = wamn_broker::nats::user_options(ConnectOptions::new(), &credentials)?
+        .event_callback(move |event| {
+            if matches!(event, Event::ServerError(_)) {
+                let _ = errors.send(());
+            }
+            async {}
+        })
+        .connect(&platform.nats.standard)
+        .await?;
+    let signed = platform.sign(&KeyPair::new_user()).await?;
+    let (printer, _) = device(&platform.nats.websocket, &signed).await?;
+    let mut calls = printer.subscribe(own.clone()).await?;
+    printer.flush().await?;
+    let respond = async {
+        let call = timeout(WAIT, calls.next())
+            .await?
+            .context("missing device call")?;
+        printer
+            .publish(call.reply.context("missing reply")?, "ok".into())
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (answer, ()) = tokio::try_join!(
+        async { Ok::<_, anyhow::Error>(host.request(own, "call".into()).await?) },
+        respond
+    )?;
+    assert!(answer.payload == "ok");
+    for subject in denied {
+        host.publish(subject, "denied".into()).await?;
+        timeout(WAIT, received.recv())
+            .await?
+            .context("missing server refusal")?;
+    }
+    Ok(())
+}

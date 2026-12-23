@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys"] }
 chrono = { workspace = true, features = ["std"] }
 postgres-protocol.workspace = true
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "chrono", "uuid", "json", "bigdecimal"] }
@@ -49,6 +50,7 @@ wamn-role.workspace = true
 wash-runtime = { workspace = true, features = ["wasm_component_model_implements"] }
 
 [dev-dependencies]
+nkeys.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 wamn-key.workspace = true

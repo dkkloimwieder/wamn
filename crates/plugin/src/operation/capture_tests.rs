@@ -36,6 +36,7 @@ fn throttled(
             digest: wamn_digest::bytes_sha256(b"fixture"),
             connections: Vec::new(),
             schema: None,
+            edge_connections: false,
             written_join_order: false,
             operations: [(operation, policy)].into(),
         }],

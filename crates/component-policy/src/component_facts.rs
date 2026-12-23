@@ -378,7 +378,11 @@ pub fn normalize_component_fact(
     let imports_fingerprint = imports_fingerprint(&imports);
     refuse_app_operation_imports(&imports)?;
     let effects = normalize_effects(effects, &imports)?;
-    let connections = normalize_connections(declaration.connections, &effects)?;
+    let connections = normalize_connections(
+        declaration.connections,
+        declaration.edge_connections,
+        &effects,
+    )?;
 
     Ok(ComponentDescriptor {
         component: declaration.component,
@@ -526,6 +530,7 @@ fn normalize_effects(
 /// Normalize declared connections against the effects the bytes actually show.
 fn normalize_connections(
     declarations: Vec<ComponentConnection>,
+    edge_connections: bool,
     effects: &[AdmittedComponentEffect],
 ) -> Result<Vec<ComponentConnection>, ComponentFactError> {
     let mut seen = BTreeSet::new();
@@ -554,6 +559,18 @@ fn normalize_connections(
     // than surfacing as an unresolvable effect at delivery time.
     for connection_type in CONNECTION_TYPES {
         let package = connection_type.import_package();
+        if edge_connections && connection_type == ComponentConnectionType::Http {
+            if !effects
+                .iter()
+                .flat_map(|effect| &effect.interfaces)
+                .any(|i| ComponentConnectionType::from_import(i) == Some(connection_type))
+            {
+                return Err(ComponentFactError::new(
+                    "edge connections require the HTTP import".to_owned(),
+                ));
+            }
+            continue;
+        }
         if effects.iter().any(|effect| effect.package == package)
             && !connections
                 .iter()
@@ -680,6 +697,7 @@ mod tests {
 
     fn declaration() -> ComponentDeclaration {
         ComponentDeclaration {
+            edge_connections: false,
             connections: Vec::new(),
             target: PackageCoordinate::new("orders".parse().unwrap(), "1.2.0".parse().unwrap()),
             component: "transform".parse().unwrap(),
@@ -1100,6 +1118,20 @@ mod tests {
         )
         .expect("a declared connection backed by its import admits");
         assert_eq!(facts.connections, vec![connection.clone()]);
+
+        for aliases in [Vec::new(), vec![connection.clone()]] {
+            let mut edge = declaration();
+            edge.edge_connections = true;
+            edge.connections = aliases.clone();
+            let digest = wamn_digest::bytes_sha256(b"edge");
+            assert!(
+                normalize_component_fact(edge.clone(), digest, Vec::new(), Vec::new()).is_err()
+            );
+            let admitted =
+                normalize_component_fact(edge, digest, imports.clone(), vec![http_effect.clone()])
+                    .unwrap();
+            assert_eq!(admitted.connections, aliases);
+        }
 
         // Imported authority nothing declares.
         let mut undeclared = declaration();

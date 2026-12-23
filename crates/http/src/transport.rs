@@ -49,6 +49,15 @@ pub const MAX_HEADERS: usize = 100;
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 
+/// Leave time for the guest to receive a timeout before its invocation ends.
+pub fn call_deadline(invocation: Option<&dyn InvocationLifetime>) -> Instant {
+    const INVOCATION_MARGIN: Duration = Duration::from_secs(1);
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    invocation.map_or(deadline, |execution| {
+        deadline.min(Instant::from_std(execution.deadline()) - INVOCATION_MARGIN)
+    })
+}
+
 #[derive(Clone)]
 pub struct HttpTransport {
     inner: Arc<Inner>,
@@ -141,12 +150,7 @@ impl HttpTransport {
     }
 
     pub(crate) fn deadline(&self) -> Instant {
-        // The guest needs time to receive the timeout before the invocation ends.
-        const INVOCATION_MARGIN: Duration = Duration::from_secs(1);
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        self.invocation.as_ref().map_or(deadline, |execution| {
-            deadline.min(Instant::from_std(execution.deadline()) - INVOCATION_MARGIN)
-        })
+        call_deadline(self.invocation.as_deref())
     }
 
     pub(crate) async fn cancelled(&self) {

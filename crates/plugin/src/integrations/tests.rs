@@ -54,6 +54,7 @@ async fn resolved_sibling_returns_begin_result() -> anyhow::Result<()> {
             package: "probe".parse()?,
             digest: wamn_digest::bytes_sha256(b"probe"),
             schema: None,
+            edge_connections: false,
             written_join_order: false,
             operations: std::collections::BTreeMap::new(),
             connections: vec![AppConnection {

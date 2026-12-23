@@ -251,6 +251,8 @@ schema Component:
     connections?: [str]
     exports?: {str:any}
     parameters?: {str:[any]}
+    # Allow calls to devices permitted for this app.
+    edge_connections?: bool = False
     # The deployed component's choice, including any composed base code.
     written_join_order?: bool = False
 

@@ -211,6 +211,11 @@ fn admit_components(
             declaration,
             OWNED_PLATFORM_PACKAGES
                 .into_iter()
+                .chain(
+                    manifest.components[name.as_str()]
+                        .edge_connections
+                        .then_some(wamn_package::ComponentConnectionType::Http.import_package()),
+                )
                 .chain(connection_packages)
                 .map(str::to_owned)
                 .collect(),
@@ -672,6 +677,21 @@ fn unpack_layers(
         .iter()
         .flat_map(|deploy| deploy.components.values())
     {
+        if package
+            .components
+            .get(component.descriptor.component.as_str())
+            .is_some_and(|c| c.edge_connections)
+        {
+            anyhow::ensure!(
+                component
+                    .descriptor
+                    .imports
+                    .iter()
+                    .any(|i| wamn_package::ComponentConnectionType::from_import(i)
+                        == Some(wamn_package::ComponentConnectionType::Http)),
+                "edge connections require the HTTP import"
+            );
+        }
         component
             .descriptor
             .verify_projection(&package.package.id, &package.package.version)

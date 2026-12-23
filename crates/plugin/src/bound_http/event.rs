@@ -27,6 +27,8 @@ pub(super) struct CallEvent<'a> {
     pub integration: Option<String>,
     pub connection: Option<uuid::Uuid>,
     pub answer: Option<Arc<ConnectionAnswer>>,
+    pub edge_level: Option<Severity>,
+    pub reason: Option<&'static str>,
     pub attempts: Attempts,
     pub workload: Option<String>,
     started: Instant,
@@ -82,6 +84,8 @@ impl<'a> CallEvent<'a> {
             integration: None,
             connection: None,
             answer: None,
+            edge_level: None,
+            reason: None,
             attempts: Attempts::default(),
             finished: false,
         }
@@ -116,7 +120,7 @@ impl<'a> CallEvent<'a> {
                     record.http_outcome_unknown = true;
                 });
         }
-        let uncertain = transport
+        let uncertain = (transport && (self.edge_level.is_none() || observed.dispatched))
             || ((cancelled || timeout) && (observed.dispatched || observed.partial.is_some()));
         let (name, mut level) = outcome(result);
         let failed = attempts
@@ -133,7 +137,10 @@ impl<'a> CallEvent<'a> {
             level = level.max(Severity::Error);
         }
         let answer = self.answer.as_deref();
-        if !enabled(answer, level) {
+        if self
+            .edge_level
+            .map_or_else(|| !enabled(answer, level), |threshold| level < threshold)
+        {
             return;
         }
 
@@ -156,27 +163,35 @@ impl<'a> CallEvent<'a> {
             }
             fields.insert("failed_attempt".into(), failed);
         }
-        fields.insert(
-            "target".into(),
-            json!(redacted_target(target, &self.request.path_and_query)),
-        );
-        let headers =
-            [answer, retry].map(|a| a.map_or(Ok(None), ConnectionAnswer::credential_header));
-        let unknown = answer.is_none() || headers.iter().any(Result::is_err);
-        let custom = headers.map(Result::unwrap_or_default);
+        if let Some(reason) = self.reason {
+            fields.insert("reason".into(), json!(reason));
+        }
+        let mut target = redacted_target(target, &self.request.path_and_query);
+        if self.edge_level.is_some() {
+            target.insert_str(0, self.requirement);
+        }
+        fields.insert("target".into(), target.into());
         let mut fields_cut = false;
-        let mut headers = |values: &[Header]| {
-            safe_headers(
-                values.iter().map(|h| (h.name.as_str(), h.value.as_slice())),
-                &custom,
-                unknown,
-                &mut fields_cut,
-            )
-        };
-        fields.insert("request_headers".into(), headers(&self.request.headers));
+        if self.edge_level.is_none() {
+            let headers =
+                [answer, retry].map(|a| a.map_or(Ok(None), ConnectionAnswer::credential_header));
+            let unknown = answer.is_none() || headers.iter().any(Result::is_err);
+            let custom = headers.map(Result::unwrap_or_default);
+            let mut headers = |values: &[Header]| {
+                safe_headers(
+                    values.iter().map(|h| (h.name.as_str(), h.value.as_slice())),
+                    &custom,
+                    unknown,
+                    &mut fields_cut,
+                )
+            };
+            fields.insert("request_headers".into(), headers(&self.request.headers));
+            if let Some(response) = response {
+                fields.insert("response_headers".into(), headers(&response.headers));
+            }
+        }
         if let Some(response) = response {
             fields.insert("status".into(), json!(response.status));
-            fields.insert("response_headers".into(), headers(&response.headers));
         }
         self.caller.emit(
             level,
@@ -192,12 +207,16 @@ impl<'a> CallEvent<'a> {
                 fields_cut,
                 workload: self.workload.as_deref(),
                 connection_id: self.connection,
-                request_body: self
-                    .request
-                    .body
-                    .as_deref()
-                    .map_or(Body::None, Body::Complete),
+                request_body: if self.edge_level.is_some() {
+                    Body::None
+                } else {
+                    self.request
+                        .body
+                        .as_deref()
+                        .map_or(Body::None, Body::Complete)
+                },
                 response_body: match response {
+                    _ if self.edge_level.is_some() => Body::None,
                     Some(r) if partial => Body::Partial(&r.body),
                     Some(r)
                         if r.status != 204

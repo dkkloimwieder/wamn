@@ -22,7 +22,7 @@ pub(crate) struct CallContext {
     pub invocation: Option<ConnectionInvocation>,
     binding: Option<crate::log::Binding>,
     application: Option<(Triple, AppName)>,
-    principal: Option<PrincipalId>,
+    pub(crate) principal: Option<PrincipalId>,
     run: Option<String>,
 }
 
@@ -78,7 +78,9 @@ impl CallContext {
         fields.insert("outcome".into(), json!(call.outcome));
         fields.insert(
             "policy".into(),
-            json!(if call.answer.is_some() {
+            json!(if call.answer.is_some()
+                || (call.integration == Some("edge") && call.connection_id.is_some())
+            {
                 "resolved"
             } else {
                 "unresolved"

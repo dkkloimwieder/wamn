@@ -716,11 +716,27 @@ async fn plugins(
     let integration = Arc::new(wamn_plugin::integrations::IntegrationBound::new(
         Arc::clone(&authorization),
     ));
-    let connection_http = Arc::new(wamn_plugin::bound_http::ConnectionHttp::new(
-        Arc::clone(&postgres.scopes),
-        Arc::new(wamn_http::transport::HttpTransport::new()?),
-        &wamn_plugin::host_policy::CONNECTION_HOST_POLICY,
-    ));
+    let mut options = wamn_broker::nats::tls_options(
+        async_nats::ConnectOptions::new(),
+        args.data_nats_tls_ca.as_deref(),
+    );
+    if let Some(path) = &args.data_nats_creds {
+        options = wamn_broker::nats::credentials_options(options, path).await?;
+    }
+    let edge = wamn_broker::nats::connect(
+        options,
+        &args.data_nats_url,
+        wamn_broker::nats::InitialConnect::RetryTransport,
+    )
+    .await?;
+    let connection_http = Arc::new(
+        wamn_plugin::bound_http::ConnectionHttp::new(
+            Arc::clone(&postgres.scopes),
+            Arc::new(wamn_http::transport::HttpTransport::new()?),
+            &wamn_plugin::host_policy::CONNECTION_HOST_POLICY,
+        )
+        .with_edge(edge),
+    );
     let blobstore = Arc::new(wamn_plugin::blobstore::WamnBlobstore::new(
         Arc::clone(&postgres.scopes),
         storage,

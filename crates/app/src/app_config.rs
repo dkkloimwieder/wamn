@@ -26,6 +26,14 @@ pub struct AppConfig {
     pub components: Vec<AppComponent>,
 }
 
+impl AppConfig {
+    pub fn has_component_connections(&self) -> bool {
+        self.components
+            .iter()
+            .any(|component| component.edge_connections || !component.connections.is_empty())
+    }
+}
+
 /// One component's dispatch identity, SQL schema and operation policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -37,6 +45,9 @@ pub struct AppComponent {
     pub connections: Vec<AppConnection>,
     /// Absent for a component that declares no SQL.
     pub schema: Option<String>,
+    /// Allow calls to devices permitted for this application.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_connections: bool,
     /// Use the written join order in guest transactions for this component.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub written_join_order: bool,
@@ -184,6 +195,7 @@ mod tests {
                     digest: wamn_digest::bytes_sha256(sibling.as_bytes()),
                     connections: Vec::new(),
                     schema: None,
+                    edge_connections: false,
                     written_join_order: false,
                     operations: operations
                         .iter()

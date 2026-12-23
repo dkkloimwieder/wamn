@@ -30,6 +30,8 @@ pub struct CompiledDeploy<D> {
 pub struct CompiledComponentDeclaration {
     pub interface_version: CanonicalName,
     pub operations: BTreeMap<CanonicalName, ComponentOperationDeclaration>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_connections: bool,
     pub connections: Vec<ComponentConnection>,
 }
 
