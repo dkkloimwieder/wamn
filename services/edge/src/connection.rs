@@ -306,7 +306,7 @@ impl ComponentConnections {
             .bindings
             .get_key_value(&request.requirement)
             .ok_or(Error::Unbound)?;
-        let method = request.method.to_ascii_uppercase();
+        let method = request.method;
         let read = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
         if !read && binding.read_only {
             return Err(Error::AuthorityDenied);
@@ -325,7 +325,7 @@ impl ComponentConnections {
             return Err(Error::Incompatible);
         }
         let mut outbound = connection.prepare(
-            &request.method,
+            &method,
             &request.path_and_query,
             request.body.unwrap_or_default(),
         )?;
@@ -357,7 +357,7 @@ impl ComponentConnections {
             let save = self.pending.save(
                 writes,
                 request.requirement,
-                request.method,
+                method,
                 request.path_and_query,
                 headers,
                 body,
@@ -512,10 +512,7 @@ impl Connection {
     fn restore(&self, row: &Saved) -> anyhow::Result<hyper::Request<Vec<u8>>> {
         anyhow::ensure!(
             crate::pending::valid_write(&row.body)
-                && matches!(
-                    row.method.to_ascii_uppercase().as_str(),
-                    "POST" | "PUT" | "PATCH" | "DELETE"
-                ),
+                && matches!(row.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE"),
             "invalid saved write"
         );
         let mut request = self
@@ -827,7 +824,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_only_connection_neither_sends_nor_saves_a_post() {
+    async fn read_only_connection_refuses_post_and_lowercase_get() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let token = tempfile::NamedTempFile::new().unwrap();
@@ -863,21 +860,23 @@ mod tests {
             )]),
             pending,
         };
-        let result = component
-            .send(
-                Request {
-                    requirement: "readings".into(),
-                    method: "POST".into(),
-                    path_and_query: "/counter/create".into(),
-                    headers: vec![],
-                    body: Some(br#"[{"request_id":"r"}]"#.to_vec()),
-                    idempotency_key: None,
-                },
-                Instant::now() + Duration::from_secs(1),
-                crate::writes::Writes::default(),
-            )
-            .await;
-        assert!(matches!(result, Err(Error::AuthorityDenied)));
+        for method in ["POST", "get"] {
+            let result = component
+                .send(
+                    Request {
+                        requirement: "readings".into(),
+                        method: method.into(),
+                        path_and_query: "/counter/create".into(),
+                        headers: vec![],
+                        body: Some(br#"[{"request_id":"r"}]"#.to_vec()),
+                        idempotency_key: None,
+                    },
+                    Instant::now() + Duration::from_secs(1),
+                    crate::writes::Writes::default(),
+                )
+                .await;
+            assert!(matches!(result, Err(Error::AuthorityDenied)));
+        }
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

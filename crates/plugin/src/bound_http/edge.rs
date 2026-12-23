@@ -113,7 +113,9 @@ pub(super) async fn send(
         event.reason = Some("request_too_large");
         return Err(ConnectionError::Transport(CALL_TOO_LARGE.into()));
     }
+    // A dedicated subscription is dropped on timeout, even without a reply.
     let request = Request::new()
+        .inbox(client.new_inbox())
         .headers(headers)
         .payload(body)
         .timeout(Some(remaining));

@@ -157,12 +157,17 @@ impl Broker {
     }
 }
 
-pub async fn request(client: &async_nats::Client, path: &str, body: Value, status: u16) -> Value {
+pub fn headers(path: &str, remaining_ms: u64) -> async_nats::HeaderMap {
     let mut headers = async_nats::HeaderMap::new();
     headers.insert(wire::METHOD, "POST");
     headers.insert(wire::PATH, format!("/{path}"));
     headers.insert(wire::USER, "0b5c7f3e-9a41-4d2e-8f6a-1c2d3e4f5a6b");
-    headers.insert(wire::REMAINING_MS, "30000");
+    headers.insert(wire::REMAINING_MS, remaining_ms.to_string());
+    headers
+}
+
+pub async fn request(client: &async_nats::Client, path: &str, body: Value, status: u16) -> Value {
+    let headers = headers(path, 30_000);
     let reply = client
         .request_with_headers(login::SUBJECT, headers, body.to_string().into())
         .await

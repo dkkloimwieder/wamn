@@ -1,4 +1,4 @@
-//! Build application fixtures and the workflow service.
+//! Build application fixtures and the workflow and ingress guests.
 
 use anyhow::{Context as _, Result, ensure};
 use cargo_metadata::semver::{Prerelease, Version};
@@ -233,11 +233,25 @@ pub(super) async fn run(root: &Path) -> Result<()> {
         "missing WAMN_WORKFLOW_SERVICE_COMPONENT at {}",
         workflow.display()
     );
+    let ingress = wamn_build::build_guest(
+        root,
+        &root.join("packages/Cargo.toml"),
+        "ingress",
+        GuestTarget::WasiP2,
+    )
+    .await
+    .context("build ingress component")?;
+    ensure!(
+        ingress.is_file(),
+        "missing WAMN_INGRESS_COMPONENT at {}",
+        ingress.display()
+    );
     let previous_inventory = previous_inventory_source(root, timestamp)
         .await
         .context("prepare the previous inventory source")?;
     let exports = [
         ("WAMN_WORKFLOW_SERVICE_COMPONENT", workflow),
+        ("WAMN_INGRESS_COMPONENT", ingress),
         ("WAMN_ROLLBACK_FIXTURE_SOURCE", fixture),
         ("WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE", healthy_rollout),
         ("WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE", failed_rollout),

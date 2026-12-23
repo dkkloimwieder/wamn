@@ -320,6 +320,20 @@ async fn label_print_never_saves_or_repeats_a_failed_write() {
             stream.set_linger(Some(Duration::ZERO)).unwrap();
         }
     };
+    let manifest: ServingManifest =
+        serde_json::from_str(include_str!("fixtures/edge-device/manifest.json")).unwrap();
+    let print_route = manifest
+        .attachments
+        .values()
+        .find(|attachment| attachment.definition["route"]["path"] == "/label/print")
+        .unwrap();
+    let maximum = print_route.definition["input-schema"]["maxItems"]
+        .as_u64()
+        .unwrap();
+    let oversized = (0..=maximum)
+        .map(|i| json!({"request_id":format!("extra-{i}"),"value":{"text":"extra"}}))
+        .collect();
+    request(&client, "label/print", Value::Array(oversized), 400).await;
     let (answer, ()) = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::join!(print("retry"), receive(false))
     })
@@ -328,14 +342,8 @@ async fn label_print_never_saves_or_repeats_a_failed_write() {
     assert_eq!(answer[0]["value"]["sent"], true);
     assert!(print("retry").await == answer);
     // Freeze the grace period while the peer reads and resets, even under load.
-    // A blocking task prevents Tokio from advancing paused time during socket I/O.
-    let (resume, paused) = tokio::sync::oneshot::channel();
-    let hold = tokio::task::spawn_blocking(move || paused.blocking_recv());
-    tokio::time::pause();
-    let (unknown, ()) = tokio::join!(print("lost"), receive(true));
-    tokio::time::resume();
-    resume.send(()).unwrap();
-    hold.await.unwrap().unwrap();
+    let (unknown, ()) =
+        with_paused_time(async { tokio::join!(print("lost"), receive(true)) }).await;
     assert_eq!(unknown[0]["error"]["code"], "outcome-unknown");
     assert!(print("lost").await == unknown);
     edge.stop().await.unwrap();
@@ -400,6 +408,34 @@ async fn two_edges_share_the_login_and_receive_calls_after_reconnect() {
         listener.into_std().unwrap().accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[tokio::test]
+#[ignore = "requires: WAMN_NATIVE_C_NATS_BIN"]
+async fn edge_stops_while_the_platform_is_disconnected() {
+    let mut broker = Broker::new().await;
+    let directory = tempfile::tempdir().unwrap();
+    let connections = format!("{DIRECT}{}", broker.config);
+    let edge = wamn_edge::serve(edge_config(directory.path(), &connections, DEVICES))
+        .await
+        .unwrap();
+    broker.ready(1).await;
+    drop(broker);
+
+    let db = directory.path().join("edge.db");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let status = wamn_edge::read_status(&db).await.unwrap();
+            let platform = &status["platform"];
+            if platform["last_success"].is_string() && platform["up"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        edge.stop().await.unwrap();
+    })
+    .await
+    .expect("edge should stop while NATS is unavailable");
 }
 
 #[tokio::test]
@@ -482,4 +518,105 @@ async fn weight_read_discards_old_input_limits_lines_and_recovers_after_timeout(
     assert!(recovered[0]["value"]["line"] == "3");
     drop(client);
     edge.stop().await.unwrap();
+}
+
+// Keep Tokio from advancing time during socket I/O, with an independent real-time limit.
+async fn with_paused_time<T>(work: impl Future<Output = T>) -> T {
+    let (resume, paused) = std::sync::mpsc::channel();
+    let mut hold =
+        tokio::task::spawn_blocking(move || paused.recv_timeout(Duration::from_secs(90)));
+    tokio::time::pause();
+    let result = tokio::select! {
+        result = work => result,
+        _ = &mut hold => panic!("device exchange timed out"),
+    };
+    tokio::time::resume();
+    resume.send(()).unwrap();
+    hold.await.unwrap().unwrap();
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires: WAMN_NATIVE_C_NATS_BIN"]
+async fn platform_calls_wait_expire_and_refuse_overflow_and_shutdown() {
+    use futures_util::StreamExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use wamn_routes::edge_call::STATUS;
+
+    let mut broker = Broker::new().await;
+    let directory = tempfile::tempdir().unwrap();
+    let scale = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let devices = format!(
+        "{}[connection.scale-command]\ntype = \"tcp\"\naddress = \"{}\"\n",
+        DEVICES.split_once("[connection.scale-command]").unwrap().0,
+        scale.local_addr().unwrap()
+    );
+    let edge = wamn_edge::serve(edge_config(
+        directory.path(),
+        &format!("{DIRECT}{}", broker.config),
+        &devices,
+    ))
+    .await
+    .unwrap();
+    broker.ready(1).await;
+    let client = &broker.client;
+    let submit = async |id: &str, ms| {
+        let inbox = client.new_inbox();
+        let replies = client.subscribe(inbox.clone()).await.unwrap();
+        let body = json!([{"request_id":id,"value":{"command":id}}]);
+        client
+            .publish_with_reply_and_headers(
+                login::SUBJECT,
+                inbox,
+                nats::headers("weight/read", ms),
+                body.to_string().into(),
+            )
+            .await
+            .unwrap();
+        replies
+    };
+    let busy = async |mut replies: async_nats::Subscriber| {
+        let reply = replies.next().await.unwrap();
+        assert!(reply.headers.unwrap().get(STATUS).unwrap().as_str() == "503");
+        let body: Value = serde_json::from_slice(&reply.payload).unwrap();
+        assert!(body["error"]["code"] == "device-busy");
+    };
+    let accept = async |id: u8| {
+        let (mut stream, _) = scale.accept().await.unwrap();
+        assert!(stream.read_u8().await.unwrap() == id);
+        stream
+    };
+    with_paused_time(async {
+        let mut active = Vec::new();
+        for id in b'A'..=b'D' {
+            let reply = submit(&char::from(id).to_string(), 30_000).await;
+            active.push((accept(id).await, reply));
+        }
+        let expired = submit("E", 2_000).await;
+        let mut fifth = submit("F", 30_000).await;
+        let waiting = submit("G", 30_000).await;
+        let last = submit("H", 30_000).await;
+        busy(submit("I", 30_000).await).await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let (mut first, mut reply) = active.pop().unwrap();
+        first.write_all(b"1\n").await.unwrap();
+        reply.next().await.unwrap();
+        let mut next = accept(b'F').await;
+        let stop = tokio::spawn(edge.stop());
+        busy(waiting).await;
+        busy(last).await;
+        next.write_all(b"1\n").await.unwrap();
+        fifth.next().await.unwrap();
+        for (mut stream, mut reply) in active {
+            stream.write_all(b"1\n").await.unwrap();
+            reply.next().await.unwrap();
+        }
+        stop.await.unwrap().unwrap();
+        drop(expired);
+    })
+    .await;
+    assert_eq!(
+        scale.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

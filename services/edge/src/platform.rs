@@ -66,7 +66,7 @@ impl Settings {
             })
             .transpose()?;
         let options = ConnectOptions::new()
-            .subscription_capacity(16)
+            .subscription_capacity(64)
             .credentials(&creds)
             .map_err(|_| {
                 anyhow::anyhow!("invalid platform.creds_file {}", self.creds_file.display())
@@ -167,10 +167,18 @@ impl Connection {
                 _ = stopped.wait_for(|done| *done) => {},
                 () = monitor(&state, &mut events) => {},
             }
-            if let Some(calls) = calls {
-                let _ = calls.await;
-            }
-            let _ = client.drain().await;
+            let flush_replies = calls.is_some();
+            let remaining = match calls {
+                Some(calls) => calls.await.unwrap_or_default(),
+                None => crate::calls::SHUTDOWN_TIMEOUT,
+            };
+            let _ = tokio::time::timeout(remaining, async {
+                if flush_replies {
+                    let _ = client.flush().await;
+                }
+                let _ = client.drain().await;
+            })
+            .await;
         });
         (status, task)
     }

@@ -15,7 +15,7 @@ use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
 const SCHEMA_VERSION: i64 = 4;
 const SCHEMA: &str = "
 CREATE TABLE claim (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     partition TEXT NOT NULL,
     operation TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
@@ -375,6 +375,14 @@ mod tests {
         let store = EdgeStore::open(&path).await.unwrap();
         let partition = "partition".parse().unwrap();
         let operation = "sample:device/write@1".parse().unwrap();
+        let Claim::New(old) = store
+            .claim(&partition, &operation, "released", &[1])
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        store.release(old).await.unwrap();
         for key in ["completed", "unfinished"] {
             let Claim::New(id) = store
                 .claim(&partition, &operation, key, &[1])
@@ -384,6 +392,8 @@ mod tests {
                 panic!()
             };
             if key == "completed" {
+                assert!(store.complete(old, "late").await.is_err());
+                assert!(store.release(old).await.is_err());
                 store.complete(id, "done").await.unwrap();
             }
         }

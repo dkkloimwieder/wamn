@@ -83,26 +83,34 @@ async fn refuse_busy(client: &Client, reply: Subject) {
     answer(client, reply, error_response(503, "device-busy")).await;
 }
 
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Return the time left to flush replies and drain the platform client.
 pub(crate) async fn listen(
     client: Client,
     mut subscription: Subscriber,
     operation: Arc<EdgeOperation>,
     role: String,
     mut stopped: watch::Receiver<bool>,
-) {
+) -> Duration {
     let mut active = JoinSet::new();
     let mut waiting = VecDeque::<(Subject, Call)>::new();
     let role: Arc<str> = role.into();
     let limit = EDGE_POOL_SIZE.get();
-    loop {
+    while !*stopped.borrow() {
         while active.len() < limit
             && let Some((reply, call)) = waiting.pop_front()
         {
             let operation = Arc::clone(&operation);
             let client = client.clone();
             let role = Arc::clone(&role);
+            let stopped = stopped.clone();
             active.spawn(async move {
                 if Instant::now() >= call.deadline {
+                    return;
+                }
+                if *stopped.borrow() {
+                    refuse_busy(&client, reply).await;
                     return;
                 }
                 let response = operation
@@ -140,12 +148,22 @@ pub(crate) async fn listen(
             Ok(call) => waiting.push_back((reply, call)),
         }
     }
-    drop(subscription);
-    for (reply, call) in waiting {
-        if call.deadline > Instant::now() {
-            refuse_busy(&client, reply).await;
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    let _ = tokio::time::timeout_at(deadline, async {
+        let _ = subscription.unsubscribe().await;
+        for (reply, call) in waiting {
+            if call.deadline > Instant::now() {
+                refuse_busy(&client, reply).await;
+            }
         }
-    }
+        while let Some(message) = subscription.next().await {
+            if let Some(reply) = message.reply {
+                refuse_busy(&client, reply).await;
+            }
+        }
+    })
+    .await;
+    let remaining = deadline.saturating_duration_since(Instant::now());
     while active.join_next().await.is_some() {}
-    let _ = tokio::time::timeout(Duration::from_secs(5), client.flush()).await;
+    remaining
 }

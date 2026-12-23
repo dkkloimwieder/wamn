@@ -106,22 +106,34 @@ impl<'a> CallEvent<'a> {
             .or_else(|| result.and_then(Result::err));
         let transport = matches!(error, Some(ConnectionError::Transport(_)));
         let timeout = matches!(error, Some(ConnectionError::Timeout));
-        if observed.dispatched
+        let unanswered = observed.dispatched
             && (result.is_none()
                 || transport
                 || timeout
-                || matches!(error, Some(ConnectionError::ResponseLost)))
-            && self.request.idempotency_key.is_none()
-            && (self.request.method.eq_ignore_ascii_case("POST")
-                || self.request.method.eq_ignore_ascii_case("PATCH"))
-        {
+                || matches!(error, Some(ConnectionError::ResponseLost)));
+        let method = &self.request.method;
+        let unknown = unanswered
+            && if self.edge_level.is_some() {
+                // Device calls never forward the guest's idempotency key.
+                !["GET", "HEAD", "OPTIONS"]
+                    .iter()
+                    .any(|safe| method.eq_ignore_ascii_case(safe))
+            } else {
+                self.request.idempotency_key.is_none()
+                    && (method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PATCH"))
+            };
+        if unknown {
             self.scopes
                 .update_existing::<crate::scope_registry::Authority, _>(self.scope, |record| {
                     record.http_outcome_unknown = true;
                 });
         }
-        let uncertain = (transport && (self.edge_level.is_none() || observed.dispatched))
-            || ((cancelled || timeout) && (observed.dispatched || observed.partial.is_some()));
+        let uncertain = if self.edge_level.is_some() {
+            unknown
+        } else {
+            transport
+                || ((cancelled || timeout) && (observed.dispatched || observed.partial.is_some()))
+        };
         let (name, mut level) = outcome(result);
         let failed = attempts
             .failed

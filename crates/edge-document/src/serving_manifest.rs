@@ -22,10 +22,10 @@ use wamn_component_policy::{AdmittedComponent, ComponentDescriptor};
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::package_version::PackageVersion;
 use wamn_package::{
-    AttachmentAuthPolicy, OperationType, PackageCoordinate, PackageName,
-    parse_attachment_auth_policy, validate_canonical_operation_for_package,
+    OperationType, PackageCoordinate, PackageName, parse_attachment_auth_policy,
+    validate_canonical_operation_for_package,
 };
-use wamn_routes::{HostAttachment, HostRouteSet};
+use wamn_routes::HostRouteSet;
 
 type PackageVersions<'a> = BTreeMap<&'a PackageName, &'a PackageVersion>;
 type RouteTargets<'a> = BTreeSet<(&'a str, &'a str, &'a str)>;
@@ -139,13 +139,6 @@ pub struct RouteAttachment {
     pub registered_operation: Option<wamn_package::registered_operation::RegisteredOperation>,
 }
 
-/// A package attachment or a fixed host route that the release serves.
-#[derive(Debug, Clone, Copy)]
-enum ServedAttachment {
-    Authored,
-    Host(&'static HostAttachment),
-}
-
 /// The complete release document for one application.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -163,12 +156,11 @@ pub struct ServingManifest {
     pub host_routes: BTreeSet<HostRouteSet>,
 }
 
-/// A canonical manifest with the policies parsed during admission.
+/// A canonical manifest with the policies validated during admission.
 #[derive(Debug, PartialEq)]
 pub struct AdmittedServingManifest {
     manifest: ServingManifest,
     digest: wamn_digest::Digest,
-    pub(crate) auth_policies: BTreeMap<CanonicalName, AttachmentAuthPolicy>,
 }
 
 impl AdmittedServingManifest {
@@ -180,14 +172,6 @@ impl AdmittedServingManifest {
     /// The SHA-256 digest of the canonical manifest.
     pub fn digest(&self) -> &wamn_digest::Digest {
         &self.digest
-    }
-
-    /// Return the admitted policy for an authored attachment or a fixed host route.
-    pub fn auth_policy(&self, id: &CanonicalName) -> Option<&AttachmentAuthPolicy> {
-        match self.manifest.served_attachment(id)? {
-            ServedAttachment::Authored => self.auth_policies.get(id),
-            ServedAttachment::Host(attachment) => Some(&attachment.auth_policy),
-        }
     }
 }
 
@@ -264,18 +248,6 @@ impl ServingManifest {
         })
     }
 
-    /// One host route of a set this release serves, by attachment id.
-    fn host_attachment(&self, id: &CanonicalName) -> Option<&'static HostAttachment> {
-        self.host_routes.iter().find_map(|set| set.attachment(id))
-    }
-
-    /// Find the package attachment or fixed host route that the release serves.
-    fn served_attachment(&self, id: &CanonicalName) -> Option<ServedAttachment> {
-        self.attachment(id)
-            .map(|_| ServedAttachment::Authored)
-            .or_else(|| self.host_attachment(id).map(ServedAttachment::Host))
-    }
-
     /// The RFC 8785 canonical bytes that the edge reads.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         wamn_digest::canonical_json_bytes(&self.as_value())
@@ -302,17 +274,13 @@ impl ServingManifest {
         let package_versions = manifest.validate_packages()?;
         manifest.validate_components(&package_versions)?;
         let routes = manifest.validate_routes(&package_versions)?;
-        let auth_policies = manifest.validate_attachments(&package_versions, &routes)?;
+        manifest.validate_attachments(&package_versions, &routes)?;
         if manifest.as_value() != document || wamn_digest::canonical_json_bytes(&document) != bytes
         {
             return Err(CatalogIdentityError::NonCanonicalJson);
         }
         let digest = wamn_digest::canonical_json_sha256(&document);
-        Ok(AdmittedServingManifest {
-            manifest,
-            digest,
-            auth_policies,
-        })
+        Ok(AdmittedServingManifest { manifest, digest })
     }
 
     fn as_value(&self) -> Value {
@@ -454,12 +422,11 @@ impl ServingManifest {
         &self,
         package_versions: &PackageVersions<'_>,
         routes: &RouteTargets<'_>,
-    ) -> Result<BTreeMap<CanonicalName, AttachmentAuthPolicy>, CatalogIdentityError> {
-        let mut auth_policies = BTreeMap::new();
+    ) -> Result<(), CatalogIdentityError> {
         for (attachment_id, attachment) in &self.attachments {
             validate_package_member(package_versions, &attachment.package_id)?;
             validate_route_target(routes, attachment_id, attachment)?;
-            let policy = validate_attachment(
+            validate_attachment(
                 package_versions,
                 attachment_id,
                 &attachment.package_id,
@@ -467,10 +434,9 @@ impl ServingManifest {
                 &attachment.auth_policy,
                 attachment.registered_operation.as_ref(),
             )?;
-            auth_policies.insert(attachment_id.clone(), policy);
         }
 
-        Ok(auth_policies)
+        Ok(())
     }
 }
 
@@ -524,7 +490,7 @@ fn validate_attachment(
     definition: &Value,
     auth_policy: &Value,
     registered_operation: Option<&wamn_package::registered_operation::RegisteredOperation>,
-) -> Result<AttachmentAuthPolicy, CatalogIdentityError> {
+) -> Result<(), CatalogIdentityError> {
     if !definition.is_object() {
         return invalid("attachment definition must be a JSON object");
     }
@@ -538,8 +504,7 @@ fn validate_attachment(
             attachment_id: attachment_id.to_owned(),
         });
     }
-    validate_registered_operation(package_versions, package_id, registered_operation)?;
-    Ok(policy)
+    validate_registered_operation(package_versions, package_id, registered_operation)
 }
 
 fn validate_package_member(

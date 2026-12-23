@@ -297,8 +297,11 @@ async fn host_data_can_only_publish_to_its_environment_devices() -> Result<()> {
             .await?;
         Ok::<_, anyhow::Error>(())
     };
+    let request = async_nats::Request::new()
+        .inbox(host.new_inbox())
+        .payload("call".into());
     let (answer, ()) = tokio::try_join!(
-        async { Ok::<_, anyhow::Error>(host.request(own, "call".into()).await?) },
+        async { Ok::<_, anyhow::Error>(host.send_request(own, request).await?) },
         respond
     )?;
     assert!(answer.payload == "ok");

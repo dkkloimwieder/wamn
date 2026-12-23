@@ -1,4 +1,4 @@
-//! Signed requests through the pinned ingress component on the cloud host.
+//! Signed requests through the prepared ingress component on the cloud host.
 use serde_json::{Value, json};
 use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -280,15 +280,8 @@ async fn guest(lines: &mut mpsc::UnboundedReceiver<Value>) -> anyhow::Result<()>
                 components: vec![Component {
                     name: "ingress".into(),
                     bytes: std::fs::read(
-                        std::env::var_os("CARGO_TARGET_DIR")
-                            .map_or_else(
-                                || {
-                                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                                        .join("../../packages/target")
-                                },
-                                std::path::PathBuf::from,
-                            )
-                            .join("wasm32-wasip2/release/ingress.wasm"),
+                        std::env::var_os("WAMN_INGRESS_COMPONENT")
+                            .expect("run cargo xtask prepare-tests and load its exports"),
                     )?
                     .into(),
                     ..Default::default()

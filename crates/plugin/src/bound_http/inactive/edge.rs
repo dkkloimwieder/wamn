@@ -96,7 +96,16 @@ async fn permission(project: &mut sqlx::PgConnection, id: Uuid, allow: bool) -> 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn device_permission_and_delivery() -> anyhow::Result<()> {
-    let database = wamn_test_infrastructure::database::project().await?;
+    use wamn_test_infrastructure::database;
+    let (database, other_database) = tokio::try_join!(database::project(), database::project())?;
+    {
+        let mut other = other_database.admin().await?;
+        let mut tx =
+            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut other).await?;
+        let id = fixture_connection(&mut tx, "7-printer", "edge", json!({})).await?;
+        tx.commit().await?;
+        permission(&mut other, id, true).await?;
+    }
     let mut project = database.admin().await?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut project).await?;
@@ -122,16 +131,27 @@ async fn device_permission_and_delivery() -> anyhow::Result<()> {
     let mut http =
         caller(app.clone(), Authorization::new(project_pools(&database)?))?.with_edge(host.clone());
     app.project = "another".parse()?;
-    let other_pools = project_pools_for(&database, app.project.clone())?;
+    let other_pools = project_pools_for(&other_database, app.project.clone())?;
     let other = caller(app, Authorization::new(other_pools))?.with_edge(host);
     let (_guard, lines) = capture();
     let logged = |expected: &str| -> anyhow::Result<()> {
-        let line = lines.try_recv()?;
-        ensure!(lines.try_recv().is_err());
-        ensure!(!line.to_string().contains("private-"));
+        let line = lines
+            .try_recv()
+            .with_context(|| format!("missing event for {expected}"))?;
+        ensure!(lines.try_recv().is_err(), "extra event for {expected}");
+        ensure!(
+            !line.to_string().contains("private-"),
+            "body logged for {expected}"
+        );
         let data = fields(&line);
-        ensure!(expected != "app_not_allowed" || data["target"] == "7-printer/print?id=redacted");
-        ensure!(data.get("reason").unwrap_or(&data["outcome"]) == expected);
+        ensure!(
+            expected != "app_not_allowed" || data["target"] == "7-printer/print?id=redacted",
+            "incorrect target for {expected}"
+        );
+        ensure!(
+            data.get("reason").unwrap_or(&data["outcome"]) == expected,
+            "expected {expected}"
+        );
         Ok(())
     };
     let call = || request("7-printer");
@@ -199,6 +219,14 @@ async fn device_permission_and_delivery() -> anyhow::Result<()> {
         Err(ConnectionError::AuthorityDenied)
     ));
     logged("app_not_allowed")?;
+    // Only the second project has permission, and its subject has no listener.
+    let start = Instant::now();
+    ensure!(matches!(
+        other.send("scope", call()).await,
+        Err(ConnectionError::Transport(_))
+    ));
+    ensure!(start.elapsed() < Duration::from_secs(15));
+    logged("no_responders")?;
     permission(&mut project, id, true).await?;
     let user = Uuid::new_v4();
     http.scopes
@@ -227,14 +255,10 @@ async fn device_permission_and_delivery() -> anyhow::Result<()> {
         logged(reason)?;
     }
     ensure!(http.send("scope", request("web")).await?.status == 204);
-    logged("responded")?;
-    let start = Instant::now();
-    ensure!(matches!(
-        other.send("scope", call()).await,
-        Err(ConnectionError::Transport(_))
-    ));
-    ensure!(start.elapsed() < Duration::from_secs(15));
-    logged("no_responders")?;
+    ensure!(
+        fields(&lines.try_recv()?)["outcome"] == "responded",
+        "expected web to respond"
+    );
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut project).await?;
     sqlx::query("UPDATE platform.connection SET active=false WHERE id=$1")

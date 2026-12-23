@@ -38,6 +38,7 @@ pub struct EdgeOperation {
 #[derive(Debug, Clone)]
 struct AuthorizedCall {
     component: usize,
+    envelope_maximum: u32,
     operation: CanonicalName,
     caller: Option<AuthenticatedCaller>,
 }
@@ -98,6 +99,13 @@ impl EdgeOperation {
             .map_err(|_| Refusal::GrantDenied)?;
         Ok(AuthorizedCall {
             component,
+            envelope_maximum: fact
+                .input_ports
+                .first()
+                .and_then(|port| port.schema.schema.get("maxItems"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|maximum| u32::try_from(maximum).ok())
+                .unwrap_or(wamn_package::manifest::ENVELOPE.maximum),
             operation: operation.clone(),
             caller,
         })
@@ -304,6 +312,10 @@ struct EdgeLogged<'a> {
 }
 
 impl LoggedOperation for EdgeLogged<'_> {
+    fn envelope_maximum(&self) -> Option<u32> {
+        Some(self.authorized.envelope_maximum)
+    }
+
     async fn claim(&mut self, key: &str, hash: Vec<u8>) -> Result<Claim, Refusal> {
         let claim = self
             .plugin
