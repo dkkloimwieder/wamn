@@ -98,7 +98,7 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let platform = config
         .platform
         .take()
-        .map(crate::platform::Settings::prepare)
+        .map(|settings| settings.prepare(&config.target))
         .transpose()?;
     let mut release = EdgeRelease::load(
         &config.release.dir,
@@ -107,6 +107,13 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     )
     .await
     .context("load the release bundle")?;
+    if let Some(role) = platform
+        .as_ref()
+        .and_then(crate::platform::Connection::role)
+        && !release.grants().has_role(role)
+    {
+        tracing::error!(role, "platform.role is missing from grants.json");
+    }
     let scopes = Arc::new(wamn_engine::invocation_scope::InvocationScopes::default());
     let engine = Arc::new(edge_engine(&release, &config.store.db).context("build the engine")?);
     let store = EdgeStore::open(&config.store.db)

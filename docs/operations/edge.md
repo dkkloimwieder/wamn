@@ -147,6 +147,9 @@ For example, in the calling package's `manifest.Package` declaration, enable the
 components = {orders = {edge_connections = True}}
 ```
 
+Set `transaction = None` on the operation that calls the device so no database transaction stays open during the call.
+See the [edge_caller fixture](../../packages/fixtures/edge_caller/wamn.k).
+
 Three permissions control a call.
 
 | Permission | Who sets it | What to set |
@@ -154,6 +157,9 @@ Three permissions control a call.
 | May this user print? | App admin | Give the user a role in the calling app that allows printing. |
 | May this app use this device? | Project admin | [Allow the app](#connect-to-the-platform) with `wamn edge-device allow-app` in the same project and environment. |
 | May the platform run this operation on the device? | Device operator | Set `platform.role` to a role that grants the operation in the bundle's `grants.json`. Restart the edge. Without this setting the edge receives no calls. |
+
+With `platform.role` set, the edge refuses to start unless the credentials match the organization, environment and project in `[target]`.
+If the role is missing from `grants.json`, the edge logs one error naming the role, starts and continues to send readings.
 
 The roles passed to `create --role` govern the service user's access to the platform.
 The serial loop uses `device.role` independently.
@@ -173,18 +179,20 @@ A printer that accepts the bytes and closes normally counts as a successful prin
 
 ### Retry a command
 
-Use a unique `request_id` for each command. A repeat with the same input returns the stored result.
-Changing the input under that ID causes a conflict. Finished and unfinished IDs expire after 30 days.
+Use a unique key for each command. The key is the string in the idempotency field declared by the device operation.
+If the operation declares no such field, the key is `request_id`.
+Repeat the same key and input to get the stored result. The edge ignores `request_id` and the declared key field when comparing input.
+Changing any other input under that key causes a conflict. Keys for finished and unfinished commands expire after 30 days.
 Only one machine receives each call, but two machines with the same login have separate stores.
 A repeat on another machine or after expiry can run the command again.
 
-If the command fails before sending or saving anything, the edge releases the ID. Fix the cause and retry with the same ID.
+If the command fails before sending or saving anything, the edge releases the key. Fix the cause and retry with the same key.
 If it fails after writing any device byte or sending or saving an HTTP request other than GET, HEAD or OPTIONS, the edge stores `outcome-unknown`.
-Repeating that ID in the same store returns the error without running the command.
+Repeating that key in the same store returns the error without running the command.
 An interrupted command can also return `in-progress` for 30 seconds and then `outcome-unknown`.
 
 After a timeout or `outcome-unknown`, check the device, destination and any pending requests.
-Issue a new ID only after confirming the action did not happen and cannot still run.
+Use a new key only after confirming the action did not happen and cannot still run.
 
 ## Print a label, ask a scale and call a local container
 

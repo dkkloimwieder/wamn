@@ -7,7 +7,7 @@ use async_nats::{ConnectOptions, Event, ServerError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
-use crate::{connection, pending::timestamp};
+use crate::{config::TargetConfig, connection, pending::timestamp};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,7 +26,7 @@ pub(crate) struct Connection {
 }
 
 impl Settings {
-    pub(crate) fn prepare(self) -> anyhow::Result<Connection> {
+    pub(crate) fn prepare(self, target: &TargetConfig) -> anyhow::Result<Connection> {
         let url = url::Url::parse(&self.url).context("invalid platform.url")?;
         ensure!(
             url.scheme() == "wss"
@@ -60,8 +60,13 @@ impl Settings {
                         .is_ok_and(|parsed| parsed.as_str() == role),
                     "invalid platform.role"
                 );
-                let subject = device_subject(&creds)
+                let (subject, login) = device_subject(&creds)
                     .context("platform.role requires one device subscription")?;
+                ensure!(
+                    login.org == target.org && login.env == target.env && login.project == target.project,
+                    "platform login (org {}, environment {}, project {}) differs from [target] (org {}, environment {}, project {})",
+                    login.org, login.env, login.project, target.org, target.env, target.project
+                );
                 Ok((subject, role))
             })
             .transpose()?;
@@ -86,7 +91,7 @@ impl Settings {
 }
 
 // The server verifies the signature and enforces these permissions at login.
-fn device_subject(creds: &str) -> Option<String> {
+fn device_subject(creds: &str) -> Option<(String, TargetConfig)> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     let jwt = creds
         .split_once("-----BEGIN NATS USER JWT-----")?
@@ -110,7 +115,7 @@ fn device_subject(creds: &str) -> Option<String> {
     let device = parts.next()?;
     (wamn_registry::identifiers::api_service_name_is_valid(device)
         && subject == wamn_registry::name::edge_device_subject(&org, &project, &env, device))
-    .then(|| subject.to_owned())
+    .then(|| (subject.to_owned(), TargetConfig { org, project, env }))
 }
 
 // async-nats calls this before even the first dial, and resets on success.
@@ -129,6 +134,10 @@ pub(crate) struct State {
 }
 
 impl Connection {
+    pub(crate) fn role(&self) -> Option<&str> {
+        self.calls.as_ref().map(|(_, role)| role.as_str())
+    }
+
     pub(crate) fn start(
         self,
         mut stopped: watch::Receiver<bool>,
@@ -248,10 +257,35 @@ fn down(state: &watch::Sender<State>, reason: String) {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/login.rs"]
+mod login;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt as _;
+
+    fn target() -> TargetConfig {
+        TargetConfig {
+            org: "org-a".parse().unwrap(),
+            env: "edge".parse().unwrap(),
+            project: "plant".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn platform_role_requires_a_login_for_the_target_environment() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        login::operator(file.as_file_mut()).unwrap();
+        let mut settings = settings(file.path().into());
+        settings.role = Some("operator".into());
+        let mut target = target();
+        assert!(settings.clone().prepare(&target).is_ok());
+        target.env = "staging".parse().unwrap();
+        let error = settings.prepare(&target).err().unwrap().to_string();
+        assert!(error.contains("edge") && error.contains("staging"));
+    }
 
     fn settings(path: PathBuf) -> Settings {
         Settings {
@@ -270,10 +304,10 @@ mod tests {
         let creds = wamn_identity::nats::credentials("test", &key).unwrap();
         std::fs::write(file.path(), creds.as_bytes()).unwrap();
         let mut valid = settings(file.path().into());
-        assert!(valid.clone().prepare().is_ok());
+        assert!(valid.clone().prepare(&target()).is_ok());
         let mut missing_subject = valid.clone();
         missing_subject.role = Some("admin".into());
-        assert!(missing_subject.prepare().is_err());
+        assert!(missing_subject.prepare(&target()).is_err());
         for url in [
             "ws://host",
             "https://host",
@@ -286,29 +320,37 @@ mod tests {
         ] {
             let mut invalid = valid.clone();
             invalid.url = url.into();
-            assert!(invalid.prepare().is_err());
+            assert!(invalid.prepare(&target()).is_err());
         }
         valid.max_reconnect_wait_seconds = Some(0);
-        assert!(valid.clone().prepare().is_err());
+        assert!(valid.clone().prepare(&target()).is_err());
         valid.max_reconnect_wait_seconds = None;
         valid.ca_file = Some(file.path().join("missing"));
-        assert!(valid.clone().prepare().is_err());
+        assert!(valid.clone().prepare(&target()).is_err());
         valid.ca_file = None;
         for (mode, accepted) in [(0o400, true), (0o640, false), (0o604, false)] {
             file.as_file()
                 .set_permissions(Permissions::from_mode(mode))
                 .unwrap();
-            assert_eq!(valid.clone().prepare().is_ok(), accepted, "mode {mode:o}");
+            assert_eq!(
+                valid.clone().prepare(&target()).is_ok(),
+                accepted,
+                "mode {mode:o}"
+            );
         }
     }
 
     #[test]
     fn credentials_must_exist_and_be_a_regular_file() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(settings(dir.path().into()).prepare().is_err());
-        assert!(settings(dir.path().join("missing")).prepare().is_err());
+        assert!(settings(dir.path().into()).prepare(&target()).is_err());
+        assert!(
+            settings(dir.path().join("missing"))
+                .prepare(&target())
+                .is_err()
+        );
         let file = tempfile::NamedTempFile::new().unwrap();
-        assert!(settings(file.path().into()).prepare().is_err());
+        assert!(settings(file.path().into()).prepare(&target()).is_err());
     }
 
     #[test]

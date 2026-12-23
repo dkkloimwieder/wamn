@@ -182,13 +182,28 @@ impl EdgeOperation {
     }
 }
 
-fn storage_refusal(error: &anyhow::Error) -> Refusal {
-    Refusal::Postgres(storage_error(error))
-}
-
-fn storage_error(error: &anyhow::Error) -> PgError {
-    tracing::warn!(%error, "edge storage failed");
-    PgError::QueryError(("58030".into(), error.to_string()))
+fn execution_error(operation: &str, error: &anyhow::Error) {
+    // JSON type errors can quote a value from the operation result.
+    let chain = std::fmt::from_fn(|f| {
+        for (index, cause) in error.chain().enumerate() {
+            if index != 0 {
+                f.write_str(": ")?;
+            }
+            if let Some(json) = cause.downcast_ref::<serde_json::Error>() {
+                write!(
+                    f,
+                    "JSON {:?} error at line {} column {}",
+                    json.classify(),
+                    json.line(),
+                    json.column()
+                )?;
+            } else {
+                write!(f, "{cause}")?;
+            }
+        }
+        Ok(())
+    });
+    tracing::warn!(operation, error = %chain, "edge operation execution failed");
 }
 
 impl EdgeOperation {
@@ -209,7 +224,10 @@ impl EdgeOperation {
             .ok_or_else(|| error_response(404, "route-not-found"))?;
         let denied = || permission_denied(&definition.sealed_operation_id);
         let failed = || error_response(503, "execution-failed");
-        let id = definition.attachment_id.parse().map_err(|_| failed())?;
+        let id = definition.attachment_id.parse().map_err(|error| {
+            execution_error(&definition.sealed_operation_id, &anyhow::Error::from(error));
+            failed()
+        })?;
         let route = self.route(&id).map_err(|_| denied())?;
         let caller = AuthenticatedCaller::new(
             id,
@@ -249,10 +267,14 @@ impl EdgeOperation {
             config: "null".into(),
         };
         let read = route.type_.is_read();
+        let execution_failed = |error: anyhow::Error| {
+            execution_error(route.operation.as_str(), &error);
+            failed()
+        };
         let result = if read {
             self.invoke(authorized, context, Writes::default(), &input)
                 .await
-                .map_err(|_| failed())?
+                .map_err(execution_failed)?
         } else {
             let mut write = EdgeLogged {
                 plugin: self,
@@ -273,8 +295,14 @@ impl EdgeOperation {
                 },
             )
             .await
-            .map_err(|_| failed())?
-            .map_err(|_| failed())?
+            .map_err(execution_failed)?
+            .map_err(|error| {
+                // The edge store already logged the cause of a storage refusal.
+                if !matches!(error, Refusal::Postgres(_)) {
+                    tracing::warn!(operation = %route.operation, ?error, "edge operation execution failed");
+                }
+                failed()
+            })?
         };
         match result {
             Ok(emission) if read => Ok(response(200, decode_read(&emission.payload)?.to_string())),
@@ -311,6 +339,13 @@ struct EdgeLogged<'a> {
     writes: Writes,
 }
 
+impl EdgeLogged<'_> {
+    fn storage_error(&self, error: &anyhow::Error) -> PgError {
+        tracing::warn!(operation = %self.authorized.operation, error = %format_args!("{error:#}"), "edge storage failed");
+        PgError::QueryError(("58030".into(), error.to_string()))
+    }
+}
+
 impl LoggedOperation for EdgeLogged<'_> {
     fn envelope_maximum(&self) -> Option<u32> {
         Some(self.authorized.envelope_maximum)
@@ -322,7 +357,7 @@ impl LoggedOperation for EdgeLogged<'_> {
             .store
             .claim(&self.plugin.org, &self.authorized.operation, key, &hash)
             .await
-            .map_err(|error| storage_refusal(&error))?;
+            .map_err(|error| Refusal::Postgres(self.storage_error(&error)))?;
         Ok(match claim {
             EdgeClaim::New(id) => {
                 self.claim = Some(id);
@@ -360,7 +395,7 @@ impl LoggedOperation for EdgeLogged<'_> {
                 .store
                 .complete(id, &unknown)
                 .await
-                .map_err(|error| SettlementError::Completion(storage_error(&error)))?;
+                .map_err(|error| SettlementError::Completion(self.storage_error(&error)))?;
             return Err(SettlementError::StoredUnknown);
         }
         match settlement {
@@ -369,13 +404,13 @@ impl LoggedOperation for EdgeLogged<'_> {
                 .store
                 .complete(id, &payload)
                 .await
-                .map_err(|error| SettlementError::Completion(storage_error(&error))),
+                .map_err(|error| SettlementError::Completion(self.storage_error(&error))),
             Settlement::Rollback | Settlement::Abandon => self
                 .plugin
                 .store
                 .release(id)
                 .await
-                .map_err(|error| storage_refusal(&error).into()),
+                .map_err(|error| Refusal::Postgres(self.storage_error(&error)).into()),
         }
     }
 }
