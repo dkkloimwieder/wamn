@@ -285,9 +285,14 @@ async fn host_data_can_only_publish_to_its_environment_devices() -> Result<()> {
         .connect(&platform.nats.standard)
         .await?;
     let signed = platform.sign(&KeyPair::new_user()).await?;
-    let (printer, _) = device(&platform.nats.websocket, &signed).await?;
+    let (printer, mut events) = device(&platform.nats.websocket, &signed).await?;
     let mut calls = printer.subscribe(own.clone()).await?;
-    printer.flush().await?;
+    // The refusal confirms NATS processed the earlier subscription on this connection.
+    let _denied = printer.subscribe(super::SUBJECT).await?;
+    ensure!(matches!(
+        timeout(WAIT, events.recv()).await?,
+        Some(Event::ServerError(_))
+    ));
     let respond = async {
         let call = timeout(WAIT, calls.next())
             .await?
