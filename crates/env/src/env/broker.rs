@@ -112,24 +112,17 @@ async fn ensure_user(
         purpose,
         public_key: String::new(),
     };
-    let (public_key, replacement) = issue_user(
+    let (public_key, creds) = issue_user(
         request,
         stored.as_deref().map(String::as_str),
         async |request| identity.sign_user(request).await,
     )
     .await?;
-    if let Some(creds) = replacement {
-        platform
-            .cluster
-            .client
-            .patch_namespaced_secret_data(
-                &platform.cluster.namespace,
-                secret,
-                entry,
-                creds.as_bytes(),
-            )
-            .await?;
-    }
+    platform
+        .cluster
+        .client
+        .patch_namespaced_secret_data(&platform.cluster.namespace, secret, entry, creds.as_bytes())
+        .await?;
     Ok(public_key)
 }
 
@@ -137,7 +130,7 @@ async fn issue_user(
     mut request: SignUser,
     stored: Option<&str>,
     sign: impl AsyncFn(&SignUser) -> anyhow::Result<wamn_identity_protocol::nats::SignedUser>,
-) -> anyhow::Result<(String, Option<Zeroizing<String>>)> {
+) -> anyhow::Result<(String, Zeroizing<String>)> {
     if let Some(creds) = stored {
         let inbox = credentials_inbox(creds)?;
         let (_, public_key) = inbox
@@ -146,17 +139,12 @@ async fn issue_user(
         request.public_key.push_str(public_key);
         match sign(&request).await {
             Ok(signed) => {
-                let replacement = if matches!(request.purpose, UserPurpose::Cdc { .. }) {
-                    let key = credential_key(creds)?;
-                    anyhow::ensure!(
-                        key.public_key() == request.public_key,
-                        "NATS user key does not match its JWT"
-                    );
-                    Some(credentials(&key, &signed)?)
-                } else {
-                    None
-                };
-                return Ok((request.public_key, replacement));
+                let key = credential_key(creds)?;
+                anyhow::ensure!(
+                    key.public_key() == request.public_key,
+                    "NATS user key does not match its JWT"
+                );
+                return Ok((request.public_key, credentials(&key, &signed)?));
             }
             Err(error) if error.downcast_ref::<UserRefusal>() == Some(&UserRefusal::Scope) => {
                 // The previous key stays revoked after reactivation.
@@ -167,7 +155,7 @@ async fn issue_user(
     let key = nkeys::KeyPair::new_user();
     request.public_key = key.public_key();
     let signed = sign(&request).await?;
-    Ok((request.public_key, Some(credentials(&key, &signed)?)))
+    Ok((request.public_key, credentials(&key, &signed)?))
 }
 
 fn credential_key(creds: &str) -> anyhow::Result<nkeys::KeyPair> {
@@ -242,8 +230,8 @@ mod tests {
     use wamn_identity_protocol::nats::SignedUser;
 
     #[tokio::test]
-    async fn renewing_cdc_credentials_replaces_the_signed_claim_and_keeps_the_key()
-    -> anyhow::Result<()> {
+    async fn renewing_credentials_replaces_the_signed_claim_and_keeps_the_key() -> anyhow::Result<()>
+    {
         use nkeys::KeyPair;
         use std::num::NonZeroU32;
         use wamn_identity::nats::{self, BootstrapKeys, Key, Permissions, SubjectPermission, User};
@@ -287,9 +275,7 @@ mod tests {
             SignUser {
                 org: "acme".parse()?,
                 env: "dev".parse()?,
-                purpose: UserPurpose::Cdc {
-                    project: "billing".parse()?,
-                },
+                purpose: UserPurpose::HostData,
                 public_key: String::new(),
             },
             Some(creds.as_str()),
@@ -303,7 +289,6 @@ mod tests {
         )
         .await?;
         assert_eq!(reused, public_key);
-        let refreshed = refreshed.context("return the new CDC credential for storage")?;
         assert_eq!(credential_key(&refreshed)?.public_key(), public_key);
         assert!(refreshed.lines().any(|line| line.trim() == new));
         Ok(())
