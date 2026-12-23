@@ -168,6 +168,7 @@ pub struct ReplicationSession<'a> {
 struct Relation {
     table: Arc<str>,
     replica_identity: ReplicaIdentity,
+    key_from_catalog: bool,
     schema: RowSchema,
 }
 
@@ -234,8 +235,8 @@ impl ReplicationSession<'_> {
         })?;
         // pg_walstream 9957974 suppresses identical Relation events, but
         // replaces the table Arc shared by rows on every Relation frame.
-        // Under FULL a primary key change alone leaves all column flags intact.
-        if relation.schema.full && !Arc::ptr_eq(&relation.table, &table) {
+        // Refresh catalog keys on each frame. Keep keys supplied by the flags.
+        if relation.key_from_catalog && !Arc::ptr_eq(&relation.table, &table) {
             relation.table = Arc::clone(&table);
             relation.schema.primary_key.clear();
         }
@@ -344,7 +345,7 @@ impl ReplicationInput for ReplicationSession<'_> {
                     columns,
                     ..
                 } => {
-                    let primary_key = columns
+                    let primary_key: Vec<_> = columns
                         .iter()
                         .filter(|column| {
                             replica_identity == ReplicaIdentity::Default && column.is_key
@@ -356,6 +357,7 @@ impl ReplicationInput for ReplicationSession<'_> {
                         Relation {
                             table: relation_name,
                             replica_identity,
+                            key_from_catalog: primary_key.is_empty(),
                             schema: RowSchema {
                                 columns: columns.into_iter().map(|column| column.name).collect(),
                                 primary_key,
@@ -394,8 +396,7 @@ impl ReplicationInput for ReplicationSession<'_> {
             .get_mut(&relation_oid)
             .expect("row checked its relation");
         match relation.replica_identity {
-            ReplicaIdentity::Default => (),
-            ReplicaIdentity::Full => {
+            ReplicaIdentity::Default | ReplicaIdentity::Full => {
                 if relation.schema.primary_key.is_empty() {
                     relation.schema.primary_key = primary_key(self.source, relation_oid).await?;
                 }

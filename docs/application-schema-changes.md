@@ -17,7 +17,13 @@ For example, use `ALTER TABLE shop.orders REPLICA IDENTITY FULL;`.
 PostgreSQL writes the previous row to its write-ahead log, increasing log volume and event size.
 Use `REPLICA IDENTITY DEFAULT` to return to key-only identification.
 Both settings require a primary key for capture. A captured table's primary key cannot include generated columns. Deployment refuses `USING INDEX` and `NOTHING`.
-With `FULL`, let the reader catch up before changing the primary key because it reads the key columns from the current catalog.
+
+Drop and add a primary key in one migration file.
+With `FULL`, let the reader catch up first. It reads the key columns from the current catalog.
+With `DEFAULT`, the reader also checks the catalog if the row's `Relation` frame has no key flags.
+
+If you insert a row while the table has no primary key, the reader stops at that row until a key is available.
+Add a primary key in a migration. The reader continues if the row contains all the key columns.
 
 ## Mark the package version
 

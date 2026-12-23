@@ -11,7 +11,10 @@ use wamn_event::{
     Envelope, Op, SourceEvent, TRANSACTION_MESSAGE, TransactionMessage, UNSENT_VALUE,
 };
 use wamn_registry::Triple;
-use wamn_test_infrastructure::{containers::start_postgres, database};
+use wamn_test_infrastructure::{
+    containers::{Postgres, start_postgres},
+    database,
+};
 
 struct Events(mpsc::UnboundedSender<Envelope>);
 
@@ -43,9 +46,12 @@ impl Events {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires: docker"]
-async fn postgres_row_images_follow_identity_and_primary_key_changes() -> Result<()> {
+async fn setup() -> Result<(
+    Postgres,
+    sqlx::PgConnection,
+    ReplicationSource,
+    ReaderConfig,
+)> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let postgres = start_postgres().await?;
     let mut admin = wamn_postgres::connect(postgres.admin_url()).await?;
@@ -61,14 +67,74 @@ async fn postgres_row_images_follow_identity_and_primary_key_changes() -> Result
         .execute(&mut admin)
         .await?;
     let source = ReplicationSource::prepare(postgres.admin_url(), "event_format".into()).await?;
-    let mut session = source
-        .open(CancellationToken::new())
-        .await
-        .map_err(|e| e.source)?;
     let config = ReaderConfig {
         target: Triple::new("acme".parse()?, "dev".parse()?, "orders".parse()?),
         stall_threshold: Duration::from_secs(30),
     };
+    Ok((postgres, admin, source, config))
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn default_identity_replays_insert_after_primary_key_is_added() -> Result<()> {
+    let (_postgres, mut admin, source, config) = setup().await?;
+    database::execute(
+        &mut admin,
+        "
+        ALTER TABLE item DROP CONSTRAINT item_pkey;
+        INSERT INTO item (id, code) VALUES (1, 9);
+    ",
+    )
+    .await?;
+    let ready = AtomicBool::new(true);
+    let (sender, mut events) = mpsc::unbounded_channel();
+    let publisher = Events(sender);
+    let mut session = source
+        .open(CancellationToken::new())
+        .await
+        .map_err(|e| e.source)?;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(30),
+        drain(
+            &mut session,
+            &config,
+            &publisher,
+            &ready,
+            &|| false,
+            std::future::pending(),
+        ),
+    )
+    .await?;
+    session.shutdown().await;
+    let error = outcome.result.unwrap_err().source;
+    assert!(error.to_string().contains("item"), "{error}");
+
+    database::execute(&mut admin, "ALTER TABLE item ADD PRIMARY KEY (code)").await?;
+    let mut session = source
+        .open(CancellationToken::new())
+        .await
+        .map_err(|e| e.source)?;
+    let row = tokio::select! {
+        row = tokio::time::timeout(Duration::from_secs(30), events.recv()) => row?.context("missing insert")?,
+        outcome = drain(&mut session, &config, &publisher, &ready, &|| false, std::future::pending()) => {
+            outcome.result.map_err(|e| e.source)?;
+            anyhow::bail!("reader stopped early")
+        }
+    };
+    session.shutdown().await;
+    assert_eq!(row.op, Op::Insert);
+    assert!(row.key.len() == 1 && row.key["code"] == "9");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn postgres_row_images_follow_identity_and_primary_key_changes() -> Result<()> {
+    let (_postgres, mut admin, source, config) = setup().await?;
+    let mut session = source
+        .open(CancellationToken::new())
+        .await
+        .map_err(|e| e.source)?;
     let (sender, mut events) = mpsc::unbounded_channel();
     let publisher = Events(sender);
     let ready = AtomicBool::new(true);

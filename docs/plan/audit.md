@@ -720,10 +720,10 @@ A status change is an admin turning a project or an environment on or off.
 - Retain the current INSERT/UPDATE/DELETE scope: `CDC_PUBLISH` excludes TRUNCATE, and an unexpected frame is logged and not published as a row event. Stored generated columns are currently omitted under PostgreSQL 18's default publication setting. Record whether the selected model contract needs them; any generated replica-identity column must be published for UPDATE/DELETE. Do not imply complete generated-column coverage or universally enable it without that decision. [D17]
 - Coordinate producer and consumer activation and the treatment of retained old-format events. Current envelopes reject unknown fields; an old consumer cannot consume the proposed new fields. A future decoder's behavior on old records is not yet implemented. Follow the greenfield policy with an explicit retained-history treatment and deployment check, not an automatic stream purge or a permanent dual decoder by default. This is shared with decision 18, outside Part 4's preserved wire contract. [D17]
 
-**Owner decisions 2026-12-23.** These rule where the text above differs. Built on branch `event-format` (`wamn-g4zid.3`).
+**Owner decisions 2026-12-23.** These decisions take precedence where the text above differs. Built on branch `event-format` (`wamn-g4zid.3`).
 
 - `key` holds the primary key columns and nothing else: the new key on insert, the previous key on update and delete.
-- The primary key comes from the key flags of the `Relation` frame with the default identity. With `REPLICA IDENTITY FULL` the reader reads it from the catalog after each `Relation` frame. If a key column is not in the row, the reader fails and names the table.
+- With `DEFAULT`, the reader uses the primary key flags in the `Relation` frame. With `FULL` or `DEFAULT` without key flags, it reads the primary key from the current catalog after each `Relation` frame. If the table has no primary key or the row lacks a key column, the reader stops and names the table. It can replay an insert made without a primary key after a migration adds one on columns in the row.
 - Capture accepts the default identity and FULL. The deploy refuses `USING INDEX`. A `wamn.k` setting for FULL is not part of this work.
 - `old` is on the event only with FULL.
 - `__wamn_nope` in a column means that the value was not sent. It does not mean NULL or changed. A real text with the same value looks the same. This settles DES-21 and the collision contract: the ambiguity is accepted and documented.
@@ -1289,8 +1289,8 @@ Section 27 records the capture rulings as well as the no-ordering ruling. Implem
 | 14 | Slice 4 CP-02 and OAuth completion | Implement the management transaction-cookie/proxy contract; settle CLI handoff and concurrent-flow lifetime. Preserve the accepted interrupted-flow key-rotation policy. |
 | 15 | Slice 4 CI-08, V-1; slice 6 NEW-1 | None. |
 | 16 | Slice 4 CP-01 | None. |
-| 17 | Slice 7 NEW-5, NEW-2, WF-01 part 2, NEW-4 | None. Ruled 2026-12-23 and built with 18 on branch `event-format`. |
-| 18 | Slice 7 WF-01 part 1, NEW-6 | None. Ruled 2026-12-23 and built with 17 on branch `event-format`. |
+| 17 | Slice 7 NEW-5, NEW-2, WF-01 part 2, NEW-4 | None. Decided 2026-12-23 and built with 18 on branch `event-format`. |
+| 18 | Slice 7 WF-01 part 1, NEW-6 | None. Decided 2026-12-23 and built with 17 on branch `event-format`. |
 | 19 | Slice 4 CP-03 | None. |
 | 21 | Slice 6 WP-10, V-1 | Confirm whether apps sharing an environment hostname are mutually trusted; separate app origins are outside this admin-origin fix. |
 | 22 | Small items | None. |
