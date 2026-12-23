@@ -4,8 +4,12 @@ Run `wamn-edge` on the device. See [building the binary](building.md#the-edge-de
 
 ## Serve
 
-Before upgrading, drain the old database with the old binary. Stop the edge and move the old database aside.
-Schema version 3 refuses older files. Delete an old file only if you can discard all its requests and claims.
+The edge accepts [bundle format 4](../architecture/components.md#edge-bundle) and SQLite schema 4. Neither has an in-place upgrade.
+
+1. Stop new work. Use the old binary to [drain stored requests](#manage-stored-requests). Resolve failed requests and check outstanding commands.
+2. Stop the old binary. Keep the old store for reference and choose a new, unused `store.db` path. A fresh store has no record of earlier commands.
+3. Install a format 4 bundle. Set `release.dir` and pin the SHA-256 digest of its `edge-release.json` in `release.digest`.
+4. Remove the entire `[http]` section. Configure [platform calls](#call-a-device) if needed. Start the new binary and [check status](#read-the-status-of-a-running-edge).
 
 Copy [edge.example.toml](../../services/edge/edge.example.toml) and set the release, device and platform addresses.
 Run the edge with a configuration file.
@@ -16,11 +20,12 @@ wamn-edge --config /etc/wamn-edge/edge.toml
 
 Without `--config`, set `WAMN_EDGE_CONFIG` to the file path.
 The edge derives `project_env_key` as `<org>--<env>--<project>`.
-Send SIGINT or SIGTERM to stop after the current device call finishes.
+Send SIGINT or SIGTERM to stop the edge. It lets active calls finish.
+It answers waiting calls with 503 `device-busy` if their deadlines have not passed.
 
 ## Settings
 
-Omit `[device]` to serve HTTP routes alone.
+Omit `[device]` to run without the serial loop.
 For the device loop, set `connection = "scale"` in `[device]` and configure `[connection.scale]` with `type = "serial"`.
 The edge opens this port at startup. Keep the loop connection out of `wamn.k` and use a different path for each serial connection.
 Add one `[connection.<name>]` section per connection declared in `wamn.k`.
@@ -35,15 +40,14 @@ The edge refuses to start if a declaration lacks settings.
 | `target.env` | Required | Environment name |
 | `release.dir` | Required | Directory of the release bundle |
 | `release.digest` | Required | Pinned SHA-256 digest of `edge-release.json` |
-| `store.db` | Required | SQLite file for HTTP claims and outgoing writes |
+| `store.db` | Required | SQLite file for command claims and outgoing writes |
 | `store.max_bytes` | `1073741824` | Maximum bytes in SQLite pages in use after saving a request |
 | `store.when_full` | `"refuse_new"` | Refuse the write or use `"delete_oldest"` |
-| `http.route_host` | Required | Host name for local HTTP requests |
-| `http.listen` | Required | Loopback address and port |
 | `device.attachment` | Required with device | Write attachment without an idempotency key field |
 | `device.principal` | Required with device | Local caller ID |
 | `device.role` | Required with device | Role in `grants.json` with permission to call the operation |
 | `device.connection` | Required with device | Name of the serial connection reserved for the loop |
+| `platform.role` | No incoming calls | Role in `grants.json` for calls from the platform |
 | `platform.url` | Required with platform | `wss://wamn-nats.<platform domain>:443`. Use only `wss`, a host and an optional port |
 | `platform.creds_file` | Required with platform | NATS credentials file. Only its owner can have access: mode `0400` or `0600` |
 | `platform.ca_file` | System roots only | Optional PEM file of additional trusted certificates |
@@ -82,11 +86,15 @@ Use the device name from your installation. Repeat `--role` for each application
 ```bash
 wamn edge-device create --project "$PROJECT" --env "$ENV_FILE" --name device \
   --display-name "Plant scale" --role "$ROLE" --lifetime-seconds 86400 \
-  --output-dir "$OUTPUT_DIR"
+  --allow-app orders --output-dir "$OUTPUT_DIR"
 ```
 
+This creates an `edge` connection named `device`. Repeat `--allow-app` for each calling app.
+Omit it to start with no allowed apps. Repeating `create` adds apps and keeps existing grants.
+For a device without a connection, repeat `create` and install both replacement files.
+
 The CLI generates the key locally. It prints only the principal ID and the two file paths.
-Neither command replaces a file. If either file exists, `create` stops before it contacts control.
+The CLI never replaces a file. If either file exists, `create` stops before it contacts control.
 The CLI writes both files with mode `0600`. Install them on the device so that only the user of the edge has access.
 
 - Set `token_file` on each HTTPS connection to the path of `<name>.pat`.
@@ -97,17 +105,25 @@ Before they expire, run `create` again with the same name and a new output direc
 A second successful `create` invalidates the previous token and key.
 Install both new files and restart the edge. The edge reads the credentials file only at startup.
 
-To disable the device permanently, run this command.
+To grant or remove access without rotating credentials, run the appropriate command as a project admin.
+The change applies on the next call without a deploy. Remove grants before reusing an app name.
+
+```bash
+wamn edge-device allow-app --project "$PROJECT" --env "$ENV_FILE" --name device --app orders
+wamn edge-device remove-app --project "$PROJECT" --env "$ENV_FILE" --name device --app orders
+```
+
+To disable the device permanently and deactivate its connection, run this command.
 
 ```bash
 wamn edge-device revoke --project "$PROJECT" --env "$ENV_FILE" --name device
 ```
 
 You cannot reuse a revoked name in that project and environment.
-If identity fails during either command, run that command again.
+If identity fails during `create` or `revoke`, repeat that command.
 The old token can already be invalid.
 
-The application can accept an old token for up to `revocation_seconds` of the environment after either command.
+The application can accept an old token for up to `revocation_seconds` of the environment after rotation or revocation.
 NATS disconnects an old key at once.
 
 ### NATS connection
@@ -117,11 +133,61 @@ The `[connection.platform]` section in the example configures HTTP separately.
 The edge uses the first address that DNS returns for the host name.
 The edge tries to connect to NATS immediately. After a failure it waits one second.
 The delay doubles up to `platform.max_reconnect_wait_seconds`. The edge keeps trying without a limit.
-The edge does not yet listen for calls from the platform.
+For an existing environment, apply the environment to refresh the [host NATS login](../architecture/platform-services.md#events).
+Restart any host pods that still use the old login.
+
+## Call a device
+
+The app developer imports `wamn:connection/http@0.1.0` and sets `edge_connections = True` on the calling component in `wamn.k`.
+The default is `False`.
+
+For example, in the calling package's `manifest.Package` declaration, enable the component named `orders`.
+
+```kcl
+components = {orders = {edge_connections = True}}
+```
+
+Three permissions control a call.
+
+| Permission | Who sets it | What to set |
+| --- | --- | --- |
+| May this user print? | App admin | Give the user a role in the calling app that allows printing. |
+| May this app use this device? | Project admin | [Allow the app](#connect-to-the-platform) with `wamn edge-device allow-app` in the same project and environment. |
+| May the platform run this operation on the device? | Device operator | Set `platform.role` to a role that grants the operation in the bundle's `grants.json`. Restart the edge. Without this setting the edge receives no calls. |
+
+The roles passed to `create --role` govern the service user's access to the platform.
+The serial loop uses `device.role` independently.
+
+Leave device names out of the component's connection list and `env.yaml`.
+A bound requirement always uses its binding, even if the call fails.
+For other names, the host checks the device connection and app permission on every call.
+
+To print with the [device fixture](../../packages/fixtures/edge_device/wamn.k), call `http::send` with requirement `device`, method `POST`, path `/label/print` and this JSON body.
+
+```json
+[{"request_id":"order-42-label","value":{"text":"Order 42"}}]
+```
+
+Check the [call result](../architecture/edge.md#call-results) and each item in the reply.
+A printer that accepts the bytes and closes normally counts as a successful print. Check the printer for physical output.
+
+### Retry a command
+
+Use a unique `request_id` for each command. A repeat with the same input returns the stored result.
+Changing the input under that ID causes a conflict. Finished and unfinished IDs expire after 30 days.
+Only one machine receives each call, but two machines with the same login have separate stores.
+A repeat on another machine or after expiry can run the command again.
+
+If the command fails before sending or saving anything, the edge releases the ID. Fix the cause and retry with the same ID.
+If it fails after writing any device byte or sending or saving an HTTP request other than GET, HEAD or OPTIONS, the edge stores `outcome-unknown`.
+Repeating that ID in the same store returns the error without running the command.
+An interrupted command can also return `in-progress` for 30 seconds and then `outcome-unknown`.
+
+After a timeout or `outcome-unknown`, check the device, destination and any pending requests.
+Issue a new ID only after confirming the action did not happen and cannot still run.
 
 ## Print a label, ask a scale and call a local container
 
-Today the device loop calls operations because the edge refuses routes that require a login and `wamn.k` declares only such routes.
 Declare each connection in [wamn.k](../../packages/fixtures/edge_device/wamn.k) and include its name in the component’s `connections` list.
 See the [settings](../../services/edge/edge.example.toml) and [operation code](../../packages/fixtures/edge_device/component/src/operations.rs).
 
@@ -141,7 +207,7 @@ See the [settings](../../services/edge/edge.example.toml) and [operation code](.
 
 A successful print call means the edge handed over the bytes. It cannot confirm that the printer produced a label.
 After an error the label may already be printed. Check before sending it again.
-The app cannot send a login to a local device. The edge never saves or repeats these calls.
+The app cannot send a login to a local device. The edge never queues or retries a direct device write.
 
 ## Post a reading and ask a question
 

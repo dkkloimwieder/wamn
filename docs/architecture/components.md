@@ -81,7 +81,12 @@ Base membership alone does not authorize an operation. The [execution rules](exe
 Publication records each component's imports, exports, effects and connections in `wamn.json`.
 It uses wasmCloud's stock `push_component` to push the `application/wasm` layer.
 The OCI image digest identifies the image that the operator starts. The component byte digest identifies the Wasm layer.
-The edge bundle keeps its serving manifest and admitted component descriptors.
+
+### Edge bundle
+
+In [edge bundle format 4](../../crates/edge-document/src/edge_bundle.rs), `edge-release.json` pins the serving manifest and `grants.json` by digest.
+The manifest identifies each application component by digest. Its file is `<sha256>.wasm`.
+The device runs routes directly. The bundle contains no ingress guest.
 
 
 ## Application HTTP invocation

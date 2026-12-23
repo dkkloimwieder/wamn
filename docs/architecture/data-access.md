@@ -62,6 +62,14 @@ It grants USAGE and CREATE on that schema to the migration login. These grants d
 The separate catalog connection creates platform-owned relations. The table and sequence defaults do not cover those relations.
 The worker prepares capture before model schemas exist. Each package adds its model tables after migration.
 
+Each [device permission](../../deploy/sql/project/0005_connection_app.sql) in `platform.connection_app` pairs a connection UUID with an app name.
+The project database stamps each change and records its history. The application database role has no access.
+A grant can precede deployment. It also applies to a later app with the same name.
+
+For each [edge call](edge.md#platform-connection), the host takes the project, environment and app from the invocation.
+One query reads the connection, its state, service user, log settings and app permission. The host caches no permission.
+It releases the database connection before sending the NATS request. The calling operation can still hold its own transaction.
+
 The project database retains an immutable history in `platform.connection_event`.
 The platform login can append events and read the history and its lookup tables.
 Project administrators read the history through `connection.events`.

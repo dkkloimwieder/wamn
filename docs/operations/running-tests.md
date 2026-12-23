@@ -271,7 +271,17 @@ Secret-redaction checks search for the actual supplied secret. Payload round tri
 ## Local application business tests
 
 The edge application tests in `wamn-edge` use the committed edge bundle. [Edge bundle fixture](../../services/edge/tests/fixtures/edge-device)
-The fixture contains the `edge_device` and `ingress` guests and the documents that pin their bytes.
+The [format 4 bundle](../architecture/components.md#edge-bundle) contains the `edge_device` guest, serving manifest, role grants and `edge-release.json`.
+After `cargo xtask prepare-tests`, compare the guest and its declarations with the prepared build.
+For `http_write`, set `WAMN_NATIVE_C_NATS_BIN` to the NATS server executable.
+The `platform` test uses Docker. The signed ingress route test in `wamn-plugin` reads the prepared `wasm32-wasip2/release/ingress.wasm`.
+
+```bash
+cargo test -p wamn-edge --test bundle
+cargo test -p wamn-edge --test http_write -- --include-ignored
+cargo test -p wamn-edge --test platform -- --ignored
+cargo test -p wamn-plugin --test signed_route
+```
 
 ### Local saved-edit acceptance
 
