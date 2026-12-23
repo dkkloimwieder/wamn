@@ -219,11 +219,15 @@ ca_file = "{root}/ca.pem"
 
 // Forward opaque TLS bytes so only this device loses its WebSocket.
 async fn forward(listener: Arc<tokio::net::TcpListener>, gateway: SocketAddr) -> Result<()> {
+    let mut copies = JoinSet::new();
     loop {
         let (mut edge, _) = listener.accept().await?;
         let mut server = TcpStream::connect(gateway).await?;
-        // Either endpoint can reset the stream during reconnect or revocation.
-        let _ = tokio::io::copy_bidirectional(&mut edge, &mut server).await;
+        while copies.try_join_next().is_some() {}
+        copies.spawn(async move {
+            // Either endpoint can reset the stream during reconnect or revocation.
+            let _ = tokio::io::copy_bidirectional(&mut edge, &mut server).await;
+        });
     }
 }
 
