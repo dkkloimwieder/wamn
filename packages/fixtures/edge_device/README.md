@@ -41,6 +41,5 @@ Leave `connection.platform` direct. For a counter with ID `42`, set `value.id` t
 Its answer contains the counter's `value.label`. A connection failure or missing
 answer produces an error. The edge never queues the question.
 
-The [bundle test](../../../services/edge/tests/bundle.rs) compares the committed
-[fixture](../../../services/edge/tests/fixtures/edge-device) with the prepared
-build. See [running tests](../../../docs/operations/running-tests.md).
+[Build and install the bundle](../../../docs/operations/edge.md#build-and-install-a-bundle) with [grants.yaml](grants.yaml).
+`cargo xtask prepare-tests` builds the same bundle for the [edge tests](../../../docs/operations/running-tests.md).

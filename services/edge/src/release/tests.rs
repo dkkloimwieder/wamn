@@ -202,3 +202,14 @@ async fn a_previous_bundle_format_is_refused_even_with_current_files() {
     std::fs::write(path, &bytes).unwrap();
     assert!(refused(directory.path(), &bytes_sha256(&bytes)).await);
 }
+
+#[tokio::test]
+async fn the_prepared_device_bundle_loads() {
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/target/wamn/edge-device");
+    let bytes = std::fs::read(directory.join(BUNDLE_FILE_NAME))
+        .expect("Run `cargo xtask prepare-tests` first.");
+    EdgeRelease::load(&directory, &bytes_sha256(&bytes), target())
+        .await
+        .unwrap();
+}

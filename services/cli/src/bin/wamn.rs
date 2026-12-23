@@ -62,6 +62,8 @@ enum Command {
     Org(OrgCommand),
     /// Build packages: generate every output from wamn.k into target/wamn.
     Build(wamn_cli::build_verbs::BuildArgs),
+    /// Build a local release bundle for an edge device.
+    EdgeBundle(wamn_cli::build_verbs::EdgeBundleArgs),
     /// Publish existing source build output without rebuilding.
     Publish(wamn_cli::package_verbs::PublishArgs),
     /// Copy a generated default into application source.
@@ -163,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Eject(args) => wamn_cli::build_verbs::eject(args),
         Command::Build(args) => wamn_cli::build_verbs::run(args).await,
+        Command::EdgeBundle(args) => wamn_cli::build_verbs::edge_bundle(args).await,
         Command::Publish(args) => wamn_cli::package_verbs::publish(args, registry_auth_file).await,
         Command::Integration(args) => {
             wamn_cli::integration_verbs::run(args, registry_auth_file).await

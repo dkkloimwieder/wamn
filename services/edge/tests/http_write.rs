@@ -23,20 +23,17 @@ use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
 use wamn_edge_document::edge_bundle::{BUNDLE_FILE_NAME, EdgeBundle};
 use wamn_edge_document::{RELEASE_MANIFEST_FILE_NAME, ServingManifest};
 
-const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/edge-device");
-fn copy_bundle(directory: &Path, read_only_printer: bool) -> Digest {
-    for entry in std::fs::read_dir(FIXTURE).expect("read the fixture directory") {
-        let entry = entry.expect("read a fixture entry");
-        std::fs::copy(entry.path(), directory.join(entry.file_name()))
-            .expect("copy a fixture file");
-    }
+#[path = "support/bundle.rs"]
+mod bundle;
 
+fn copy_bundle(directory: &Path, read_only_printer: bool) -> Digest {
+    let digest = bundle::copy_bundle(directory);
+    if !read_only_printer {
+        return digest;
+    }
     let manifest_path = directory.join(RELEASE_MANIFEST_FILE_NAME);
     let bytes = std::fs::read(&manifest_path).expect("read the copied manifest");
     let mut manifest: ServingManifest = serde_json::from_slice(&bytes).expect("parse the manifest");
-    if !read_only_printer {
-        return bytes_sha256(&std::fs::read(directory.join(BUNDLE_FILE_NAME)).unwrap());
-    }
     manifest.components = std::mem::take(&mut manifest.components)
         .into_iter()
         .map(|mut component| {
@@ -320,8 +317,10 @@ async fn label_print_never_saves_or_repeats_a_failed_write() {
             stream.set_linger(Some(Duration::ZERO)).unwrap();
         }
     };
-    let manifest: ServingManifest =
-        serde_json::from_str(include_str!("fixtures/edge-device/manifest.json")).unwrap();
+    let manifest: ServingManifest = serde_json::from_slice(
+        &std::fs::read(directory.path().join(RELEASE_MANIFEST_FILE_NAME)).unwrap(),
+    )
+    .unwrap();
     let print_route = manifest
         .attachments
         .values()
