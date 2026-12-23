@@ -20,8 +20,11 @@ Send SIGINT or SIGTERM to stop after the current device call finishes.
 
 ## Settings
 
-Omit both device sections to serve HTTP routes alone.
+Omit `[device]` to serve HTTP routes alone.
+For the device loop, set `connection = "scale"` in `[device]` and configure `[connection.scale]` with `type = "serial"`.
+The edge opens this port at startup. Keep the loop connection out of `wamn.k` and use a different path for each serial connection.
 Add one `[connection.<name>]` section per connection declared in `wamn.k`.
+Connection names must match `^[a-z][a-z0-9-]{0,62}$`.
 Keep settings for a removed connection until its requests drain.
 The edge refuses to start if a declaration lacks settings.
 
@@ -40,14 +43,16 @@ The edge refuses to start if a declaration lacks settings.
 | `device.attachment` | Required with device | Write attachment without an idempotency key field |
 | `device.principal` | Required with device | Local caller ID |
 | `device.role` | Required with device | Role in `grants.json` with permission to call the operation |
-| `device.serial.path` | Required with device | Serial device path |
-| `device.serial.baud` | Required with device | Serial speed in baud |
-| `device.serial.max_frame` | Required with device | Maximum bytes before the newline |
-| `connection.<name>.type` | Required | Must be `"http"` |
-| `connection.<name>.url` | Required | HTTPS base URL, including the application path |
-| `connection.<name>.token_file` | Required | Device bearer token file, mode `0600` |
+| `device.connection` | Required with device | Name of the serial connection reserved for the loop |
+| `connection.<name>.type` | Required | `"http"`, `"tcp"` or `"serial"`. The loop requires `"serial"` |
+| `connection.<name>.address` | Required for TCP | Host name or IP address and nonzero port. Enclose IPv6 addresses in brackets |
+| `connection.<name>.path` | Required for serial | Serial device path |
+| `connection.<name>.baud` | Required for serial | Serial speed in baud |
+| `connection.<name>.max_frame` | Required for serial, `4096` for TCP | Positive byte limit before the newline, including any carriage return |
+| `connection.<name>.url` | Required for HTTP | HTTP or HTTPS base URL, including the application path |
+| `connection.<name>.token_file` | Optional | HTTPS bearer token file, mode `0600`. Required for store and forward |
 | `connection.<name>.ca_file` | System roots only | Optional PEM file of additional trusted certificates |
-| `connection.<name>.store_and_forward` | `false` | Save writes and send them in the background |
+| `connection.<name>.store_and_forward` | `false` | Save writes and send them in the background over HTTPS with a token |
 | `connection.<name>.max_attempts` | `20` | Counted attempts before a request fails |
 | `connection.<name>.retry_wait_seconds` | `5` | First delay for a retry or reconnect |
 | `connection.<name>.max_retry_wait_seconds` | `900` | Longest delay for one request |
@@ -59,7 +64,35 @@ They and `max_bytes` must be positive. Neither maximum wait can be shorter than 
 Keep `timeout_seconds` above 60. The platform allows 30 seconds for a call and its web service answers within 60 seconds.
 A shorter wait can make a slow request look like a lost connection, blocking other requests on that connection.
 
-The edge reads the token before each send. Only the file owner may have access.
+For a local container, set `url` to its address, for example `http://127.0.0.1:9000/api`.
+Plain HTTP allows only direct calls. Omit `token_file` and leave `store_and_forward` off.
+Without a token file the edge sends no authorization header. The application cannot supply one.
+
+When configured, the edge reads the token before each send. Only the file owner may have access.
+
+## Print a label, ask a scale and call a local container
+
+Today the device loop calls operations because the edge refuses routes that require a login and `wamn.k` declares only such routes.
+Declare each connection in [wamn.k](../../packages/fixtures/edge_device/wamn.k) and include its name in the component’s `connections` list.
+See the [settings](../../services/edge/edge.example.toml) and [operation code](../../packages/fixtures/edge_device/component/src/operations.rs).
+
+1. **Print a label.** Declare `printer` with interface `wamn:device/bytes@0.1.0` and mode `"write"`.
+   Under `[connection.printer]`, set `type = "tcp"` and `address = "192.168.1.40:9100"`.
+   Call `bytes::write("printer".into(), text.into_bytes()).await`.
+   On success, `label.print` returns `{"sent":true}`.
+2. **Ask a scale.** Declare `"scale-command"` with interface `wamn:device/bytes@0.1.0` and mode `"write"`.
+   Under `[connection.scale-command]`, set `type = "serial"`, `path = "/dev/ttyUSB1"`, `baud = 9600` and `max_frame = 256`.
+   Reserve this port for commands. Call `bytes::ask("scale-command".into(), command.into_bytes()).await`.
+   The answer is one line. `weight.read` returns it in `value.line` without the line ending.
+3. **Call a local container.** Declare `platform` with interface `wamn:connection/http@0.1.0` and mode `"read"`.
+   Under `[connection.platform]`, set `type = "http"` and `url = "http://127.0.0.1:9000/api"`.
+   Omit `token_file` and leave `store_and_forward` off.
+   Build a GET request for `/counter/get?id=%22one%22` with `platform` as its requirement.
+   Call `http::send(request).await`. The operation `counter.ask` returns the counter label.
+
+A successful print call means the edge handed over the bytes. It cannot confirm that the printer produced a label.
+After an error the label may already be printed. Check before sending it again.
+The app cannot send a login to a local device. The edge never saves or repeats these calls.
 
 ## Post a reading and ask a question
 
@@ -100,7 +133,7 @@ Device counts and `lost` start at zero at `started_at`. Check serial settings fo
 - **Failed**. Inspect failed requests below. Correct the cause before retrying. If a connection has no sender, restore its settings and restart.
 - **Lost**. `lost` counts requests deleted or refused because the store was full. The edge logs the first deletion and first refusal for each connection. Increase `max_bytes` or restore connectivity. Recover lost readings from the source if possible.
 
-The edge checks used SQLite pages times page size plus the new request size only when saving a write.
+After inserting a request, the edge multiplies the number of used SQLite pages by the page size to check the limit.
 With `refuse_new`, the application gets an error. With `delete_oldest`, the edge deletes failed requests first, oldest first, then other requests in age order.
 If the new request still cannot fit, the edge refuses it and rolls back the deletions.
 

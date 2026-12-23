@@ -16,8 +16,9 @@ use wamn_package::{
 };
 
 /// Every connection type. A new variant does not compile until it is listed.
-const CONNECTION_TYPES: [ComponentConnectionType; 2] = [
+const CONNECTION_TYPES: [ComponentConnectionType; 3] = [
     ComponentConnectionType::Http,
+    ComponentConnectionType::Device,
     ComponentConnectionType::Blobstore,
 ];
 

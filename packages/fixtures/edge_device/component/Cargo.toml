@@ -2,7 +2,7 @@
 name = "device"
 version.workspace = true
 edition.workspace = true
-description = "Edge device commands over HTTP"
+description = "Edge device commands over HTTP, TCP and serial connections"
 license = "Apache-2.0"
 
 [package.metadata.cargo-machete]

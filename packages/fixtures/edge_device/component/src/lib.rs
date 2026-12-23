@@ -3,7 +3,7 @@
     reason = "wit-bindgen emits Vec::from_raw_parts with equal length and capacity"
 )]
 
-//! One component exports both edge device commands. It
+//! One component exports the edge device commands. It
 //! imports no `wamn:postgres`, so the edge host can load it.
 #![cfg_attr(
     target_arch = "wasm32",
@@ -15,6 +15,7 @@ wit_bindgen::generate!({
     world: "edge-device:component/device@0.1.0",
     path: [
         "../../../../wit/wamn-connection",
+        "../../../../wit/wamn-device",
         "../../../../wit/wamn-node",
         "../../../target/wamn/edge_device/wit",
         "wit/authored.wit",

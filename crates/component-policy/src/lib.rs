@@ -164,7 +164,7 @@ impl PlatformImportRow {
 /// The `wamn:*` rows and `wasi:logging` carry versions we author. Standard
 /// WASI imports come from the Rust toolchain. Their rows admit the host's
 /// supported version without rewriting the component bytes.
-pub const PLATFORM_IMPORT_REGISTRY: [PlatformImportRow; 13] = [
+pub const PLATFORM_IMPORT_REGISTRY: [PlatformImportRow; 14] = [
     // Versions we author.
     PlatformImportRow {
         package: "wamn:modbus",
@@ -192,6 +192,7 @@ pub const PLATFORM_IMPORT_REGISTRY: [PlatformImportRow; 13] = [
         posture: Posture::Effect,
     },
     PlatformImportRow::connection(wamn_package::ComponentConnectionType::Http),
+    PlatformImportRow::connection(wamn_package::ComponentConnectionType::Device),
     PlatformImportRow::connection(wamn_package::ComponentConnectionType::Blobstore),
     PlatformImportRow {
         package: "wamn:log",

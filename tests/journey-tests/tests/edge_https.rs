@@ -85,11 +85,21 @@ db = "{root}/edge.db"
 route_host = "{HOST}"
 listen = "{addr}"
 [device]
+connection = "scale"
 attachment = "reading-send-http"
 principal = "{principal}"
 role = "admin"
-[device.serial]
+[connection.scale]
+type = "serial"
 path = "{device}"
+baud = 9600
+max_frame = 256
+[connection.printer]
+type = "tcp"
+address = "127.0.0.1:9100"
+[connection.scale-command]
+type = "serial"
+path = "{root}/unused-scale"
 baud = 9600
 max_frame = 256
 [connection.readings]

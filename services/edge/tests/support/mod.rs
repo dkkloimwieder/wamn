@@ -1,12 +1,12 @@
 //! Shared fixtures for tests that run the edge.
 
-use std::fs::File;
+mod pty;
+pub use pty::pseudo_terminal;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
-use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use serde_json::Value;
 use wamn_digest::bytes_sha256;
 use wamn_edge::read_status;
@@ -47,20 +47,6 @@ pub fn copy_bundle(directory: &Path) -> wamn_digest::Digest {
 
 /// The longest wait for one step of the child.
 pub const STEP: Duration = Duration::from_secs(60);
-
-/// A pseudo-terminal pair: the controller that the test writes, and the path
-/// of the device that the edge reads.
-pub fn pseudo_terminal() -> (File, PathBuf) {
-    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
-        .expect("open a pseudo-terminal");
-    grantpt(&controller).expect("grant the device");
-    unlockpt(&controller).expect("unlock the device");
-    let device = ptsname(&controller, Vec::new())
-        .expect("name the device")
-        .into_string()
-        .expect("the device name is UTF-8");
-    (File::from(controller), PathBuf::from(device))
-}
 
 /// The running edge, observed through its status interface.
 pub struct Edge {
@@ -177,19 +163,23 @@ route_host = "{HOST}"
 listen = "127.0.0.1:0"
 
 [device]
+connection = "scale"
 attachment = "{ATTACHMENT}"
 principal = "{PRINCIPAL}"
 role = "{role}"
 
-[device.serial]
+[connection.scale]
+type = "serial"
 path = "{device}"
 baud = 9600
 max_frame = 16
+{devices}
 {connections}
 "#,
             dir = directory.display(),
             db = directory.join("edge.db").display(),
             device = device.display(),
+            devices = include_str!("devices.toml"),
         ),
     )
     .expect("write the device configuration");

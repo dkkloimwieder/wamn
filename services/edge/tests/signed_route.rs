@@ -397,8 +397,9 @@ type="http"
 url="https://127.0.0.1"
 token_file="/missing"
 store_and_forward=true
-
+{devices}
 "#,
+            devices = include_str!("support/devices.toml"),
             dir = root.display()
         ),
     )?;

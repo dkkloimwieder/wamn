@@ -3,7 +3,6 @@
 
 use crate::serving_context::ReleaseTarget;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -117,7 +116,8 @@ pub struct DeviceConfig {
     pub principal: wamn_identity_protocol::PrincipalId,
     /// The role in `grants.json` whose permissions the principal holds.
     pub role: String,
-    pub serial: SerialConfig,
+    /// The serial connection reserved for this loop.
+    pub connection: String,
 }
 
 /// A serial device that sends one frame per line.
@@ -129,14 +129,103 @@ pub struct SerialConfig {
     pub baud: u32,
     /// The most bytes in one frame before its newline. The loop drops a
     /// longer frame.
+    #[serde(deserialize_with = "frame_limit")]
     pub max_frame: usize,
 }
 
+fn frame_limit<'de, D: Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
+    std::num::NonZeroUsize::deserialize(input)
+        .map(std::num::NonZeroUsize::get)
+        .map_err(|_| de::Error::custom("max_frame must be positive"))
+}
+
 #[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "ConnectionSettings")]
-pub(crate) struct ConnectionConfig {
+#[serde(deny_unknown_fields)]
+pub(crate) struct TcpConfig {
+    #[serde(deserialize_with = "tcp_address")]
+    pub address: String,
+    #[serde(default = "default_frame_limit", deserialize_with = "frame_limit")]
+    pub max_frame: usize,
+}
+
+fn default_frame_limit() -> usize {
+    4096
+}
+
+fn tcp_address<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let address =
+        String::deserialize(input).map_err(|_| de::Error::custom("address must be a string"))?;
+    if valid_address(&address) {
+        Ok(address)
+    } else {
+        Err(de::Error::custom(
+            "address requires a host and a nonzero port",
+        ))
+    }
+}
+
+fn valid_address(address: &str) -> bool {
+    if let Ok(socket) = address.parse::<SocketAddr>() {
+        return socket.port() != 0;
+    }
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<std::num::NonZeroU16>().is_ok()
+        && host.len() <= 253
+        && !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "toml::Table")]
+pub(crate) enum ConnectionConfig {
+    Http(HttpConnectionConfig),
+    Tcp(TcpConfig),
+    Serial(SerialConfig),
+}
+
+impl TryFrom<toml::Table> for ConnectionConfig {
+    type Error = toml::de::Error;
+
+    fn try_from(mut settings: toml::Table) -> Result<Self, Self::Error> {
+        // Deserialize the selected table directly so TOML retains the field path.
+        match settings
+            .remove("type")
+            .as_ref()
+            .and_then(toml::Value::as_str)
+        {
+            Some("http") => settings.try_into().map(Self::Http),
+            Some("tcp") => settings.try_into().map(Self::Tcp),
+            Some("serial") => settings.try_into().map(Self::Serial),
+            _ => Err(de::Error::custom("type must be http, tcp or serial")),
+        }
+    }
+}
+
+impl ConnectionConfig {
+    pub(crate) fn store_and_forward(&self) -> Option<&StoreAndForward> {
+        match self {
+            Self::Http(http) => http.store_and_forward.as_ref(),
+            Self::Tcp(_) | Self::Serial(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "HttpConnectionSettings")]
+pub(crate) struct HttpConnectionConfig {
     pub url: wamn_authority::connection_authority::HttpConnectionAuthority,
-    pub token_file: PathBuf,
+    pub token_file: Option<std::sync::Arc<Path>>,
     pub ca_file: Option<PathBuf>,
     pub store_and_forward: Option<StoreAndForward>,
 }
@@ -152,35 +241,54 @@ pub(crate) struct StoreAndForward {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ConnectionSettings {
-    r#type: String,
+struct HttpConnectionSettings {
     url: String,
-    token_file: PathBuf,
+    token_file: Option<PathBuf>,
     ca_file: Option<PathBuf>,
     #[serde(default)]
     store_and_forward: bool,
-    max_attempts: Option<NonZeroU32>,
-    retry_wait_seconds: Option<NonZeroU32>,
-    max_retry_wait_seconds: Option<NonZeroU32>,
-    max_reconnect_wait_seconds: Option<NonZeroU32>,
-    timeout_seconds: Option<NonZeroU32>,
+    max_attempts: Option<u32>,
+    retry_wait_seconds: Option<u32>,
+    max_retry_wait_seconds: Option<u32>,
+    max_reconnect_wait_seconds: Option<u32>,
+    timeout_seconds: Option<u32>,
 }
 
-impl TryFrom<ConnectionSettings> for ConnectionConfig {
+impl TryFrom<HttpConnectionSettings> for HttpConnectionConfig {
     type Error = String;
 
-    fn try_from(settings: ConnectionSettings) -> Result<Self, String> {
+    fn try_from(settings: HttpConnectionSettings) -> Result<Self, String> {
         use wamn_authority::connection_authority::{TlsPolicy, parse_http_connection_authority};
-        if settings.r#type != "http" {
-            return Err("connection type must be http".into());
+        let tls = if settings
+            .url
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+        {
+            TlsPolicy::Disabled
+        } else {
+            TlsPolicy::VerifyAuthority
+        };
+        let url = parse_http_connection_authority(&settings.url, tls)
+            .map_err(|_| "url must be a valid HTTP or HTTPS base URL")?;
+        if tls == TlsPolicy::Disabled {
+            if settings.token_file.is_some() {
+                return Err("token_file requires an HTTPS url".into());
+            }
+            if settings.store_and_forward {
+                return Err("store_and_forward requires an HTTPS url".into());
+            }
         }
-        let url = parse_http_connection_authority(&settings.url, TlsPolicy::VerifyAuthority)
-            .map_err(|_| "url must be a valid HTTPS base URL")?;
-        let setting = |name: &str, value: Option<NonZeroU32>, default| {
+        if settings.store_and_forward && settings.token_file.is_none() {
+            return Err("store_and_forward requires token_file".into());
+        }
+        let setting = |name: &str, value: Option<u32>, default| {
             if value.is_some() && !settings.store_and_forward {
                 return Err(format!("{name} requires store_and_forward"));
             }
-            Ok(value.map_or(default, NonZeroU32::get))
+            if value == Some(0) {
+                return Err(format!("{name} must be positive"));
+            }
+            Ok(value.unwrap_or(default))
         };
         let retry = StoreAndForward {
             max_attempts: setting("max_attempts", settings.max_attempts, 20)?,
@@ -205,7 +313,7 @@ impl TryFrom<ConnectionSettings> for ConnectionConfig {
         }
         Ok(Self {
             url,
-            token_file: settings.token_file,
+            token_file: settings.token_file.map(Into::into),
             ca_file: settings.ca_file,
             store_and_forward: settings.store_and_forward.then_some(retry),
         })
@@ -222,13 +330,32 @@ impl EdgeConfig {
 
     /// Parse the configuration text.
     fn parse(text: &str) -> anyhow::Result<Self> {
-        toml::from_str(text)
+        let config: Self = toml::from_str(text)
             .map_err(|mut error| {
                 // Report the setting without echoing the configuration line.
                 error.set_input(None);
                 error
             })
-            .context("parse the configuration")
+            .context("parse the configuration")?;
+        let mut ports = std::collections::HashMap::new();
+        for (name, connection) in &config.connection {
+            if let ConnectionConfig::Serial(serial) = connection
+                && let Some(other) = ports.insert(serial.path.as_os_str(), name)
+            {
+                anyhow::bail!("connection.{name}.path duplicates connection.{other}.path");
+            }
+        }
+        if let Some(device) = &config.device {
+            anyhow::ensure!(
+                matches!(
+                    config.connection.get(&device.connection),
+                    Some(ConnectionConfig::Serial(_))
+                ),
+                "device.connection must name a serial connection: {}",
+                device.connection
+            );
+        }
+        Ok(config)
     }
 }
 
@@ -242,7 +369,10 @@ mod tests {
     fn the_example_file_is_a_configuration_with_a_serial_device() {
         let config = EdgeConfig::parse(EXAMPLE).expect("the example parses");
         let device = config.device.expect("the example has a device");
-        assert_eq!(device.serial.baud, 9600);
+        let super::ConnectionConfig::Serial(serial) = &config.connection[&device.connection] else {
+            panic!("expected a serial connection")
+        };
+        assert_eq!(serial.baud, 9600);
         let store: super::StoreConfig = toml::from_str(r#"db="edge.db""#).unwrap();
         assert_eq!(store.max_bytes.get(), 1 << 30);
         assert_eq!(store.when_full, super::WhenFull::RefuseNew);
@@ -261,14 +391,16 @@ token_file = "/missing"
     #[test]
     fn connections_default_to_direct_and_supply_retry_defaults_when_enabled() {
         let config = EdgeConfig::parse(&format!("{EXAMPLE}{CONNECTION}")).unwrap();
-        let direct = &config.connection["test"];
+        let super::ConnectionConfig::Http(direct) = &config.connection["test"] else {
+            panic!("expected HTTP")
+        };
         assert!(direct.store_and_forward.is_none());
         assert!(direct.ca_file.is_none());
         let config =
             EdgeConfig::parse(&format!("{EXAMPLE}{CONNECTION}store_and_forward = true")).unwrap();
         assert_eq!(
-            config.connection["test"].store_and_forward,
-            Some(super::StoreAndForward {
+            config.connection["test"].store_and_forward(),
+            Some(&super::StoreAndForward {
                 max_attempts: 20,
                 retry_wait_seconds: 5,
                 max_retry_wait_seconds: 900,
@@ -280,13 +412,33 @@ token_file = "/missing"
 
     #[test]
     fn invalid_connections_name_the_setting() {
+        for name in ["missing", "readings"] {
+            let text = EXAMPLE.replace(
+                "connection = \"scale\"",
+                &format!("connection = \"{name}\""),
+            );
+            let error = EdgeConfig::parse(&text).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("device.connection") && message.contains(name),
+                "{message}"
+            );
+        }
         let refused = |text: &str, setting: &str| {
             let error = EdgeConfig::parse(text).unwrap_err();
-            assert!(format!("{error:#}").contains(setting), "{error:#}");
+            let message = format!("{error:#}");
+            assert!(message.contains(setting), "{message}");
+            if setting != "max_bytes" {
+                assert!(message.contains("connection.test"), "{message}");
+            }
         };
         refused(
             &EXAMPLE.replace("max_bytes = 1073741824", "max_bytes = 0"),
             "max_bytes",
+        );
+        refused(
+            &format!("{EXAMPLE}{CONNECTION}store_and_forward='x'"),
+            "store_and_forward",
         );
         for name in [
             "max_attempts",
@@ -307,9 +459,58 @@ token_file = "/missing"
                 name,
             );
         }
+        let tcp = format!("{EXAMPLE}\n[connection.test]\ntype='tcp'\n");
+        refused(&tcp, "address");
+        for address in [
+            "printer",
+            "256.0.0.1:80",
+            ":80",
+            "host:0",
+            "host:65536",
+            "a b:12",
+            "::1:90",
+            "[bad]:90",
+            "http://host:80",
+        ] {
+            refused(&format!("{tcp}address='{address}'"), "address");
+        }
+        let tcp = format!("{tcp}address='[::1]:9100'\n");
+        refused(&format!("{tcp}max_frame=0"), "max_frame");
+        refused(&format!("{tcp}baud=9600"), "baud");
+        let serial = "type='serial'\npath='/dev/ttyS1'\nbaud=9600\n";
+        let port = format!("{EXAMPLE}\n[connection.test]\n{serial}");
+        refused(&port, "max_frame");
+        for field in ["path", "baud"] {
+            let missing = serial
+                .lines()
+                .filter(|line| !line.starts_with(field))
+                .collect::<Vec<_>>()
+                .join("\n");
+            refused(
+                &format!("{EXAMPLE}\n[connection.test]\n{missing}\nmax_frame=12"),
+                field,
+            );
+        }
+        refused(&format!("{port}max_frame=0"), "max_frame");
+        refused(&format!("{port}max_frame=12\naddress='host:12'"), "address");
         refused(
-            &format!("{EXAMPLE}{}", CONNECTION.replace("https://", "http://")),
-            "url",
+            &format!("{port}max_frame=12\n[connection.other]\n{serial}max_frame=16"),
+            "path",
+        );
+        refused(&format!("{EXAMPLE}{CONNECTION}max_frame=1"), "max_frame");
+        let direct = CONNECTION.split_once("token_file").unwrap().0;
+        let local = direct.replace("https://", "http://");
+        refused(
+            &format!("{EXAMPLE}{local}token_file = \"/missing\""),
+            "token_file",
+        );
+        refused(
+            &format!("{EXAMPLE}{local}store_and_forward = true"),
+            "store_and_forward",
+        );
+        refused(
+            &format!("{EXAMPLE}{direct}store_and_forward = true"),
+            "token_file",
         );
         refused(
             &format!("{EXAMPLE}{}", CONNECTION.replacen("http", "other", 1)),

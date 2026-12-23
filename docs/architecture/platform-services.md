@@ -91,6 +91,11 @@ Each [authority class](../../crates/identity-protocol/src/authority_class.rs) se
 CloudNativePG manages the [certificate logins](../../deploy/charts/project/templates/cluster.yaml), and cert-manager writes their client certificates and keys into [Secrets](../../deploy/charts/project/templates/login-certificates.yaml).
 The cluster, its consumers, and its Secrets share the org namespace. The shared SQLx constructor verifies the server certificate with the cluster CA.
 
+## Local devices
+
+Only the edge serves [`wamn:device/bytes@0.1.0`](../../wit/wamn-device/package.wit).
+Declare the connection with mode `write` to send bytes or send bytes and read one line.
+
 ## Outbound HTTP
 
 The public contract is [`wamn:connection/http@0.1.0`](../../wit/wamn-connection/package.wit).

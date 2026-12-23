@@ -27,11 +27,13 @@ pub struct ComponentParameterDeclaration {
 #[serde(rename_all = "kebab-case")]
 pub enum ComponentConnectionType {
     Http,
+    Device,
     Blobstore,
 }
 
-const HOST_CONNECTION_INTERFACES: [(&str, ComponentConnectionType); 4] = [
+const HOST_CONNECTION_INTERFACES: [(&str, ComponentConnectionType); 5] = [
     ("wamn:connection/http@0.1.0", ComponentConnectionType::Http),
+    ("wamn:device/bytes@0.1.0", ComponentConnectionType::Device),
     (
         "wasmcloud:blobstore/blobstore@0.1.0",
         ComponentConnectionType::Blobstore,
@@ -168,7 +170,7 @@ impl ConnectionMode {
 /// One portable connection the component reaches under an author-chosen alias.
 ///
 /// The alias is the author-owned half: it is the `requirement` string the guest
-/// names at the `wamn:connection` boundary, and the coordinate an environment
+/// names at the connection boundary, and the coordinate an environment
 /// binds to a concrete instance. Connection SEMANTICS are platform-owned and
 /// selected whole by `requirement-type`, never authored field by field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

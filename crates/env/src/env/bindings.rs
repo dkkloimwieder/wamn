@@ -11,6 +11,7 @@ use crate::app_chart::{binding::Binding, resolved_connection::ResolvedConnection
 use crate::env_sql_effects;
 use crate::registry::lifecycle_lock::LifecycleLock;
 use wamn_component_policy::PackageManifest;
+use wamn_package::ComponentConnectionType;
 use wamn_package::manifest::{ConnectionDeclaration, ConnectionMode};
 
 use super::document::EnvDocument;
@@ -209,7 +210,11 @@ pub fn application_bindings<'a>(
                 .parse()
                 .map_err(|error| refuse("integration_code_invalid", format!("{at}: {error}")))?;
             let exports = &row.exports;
-            if !exports_satisfy(exports, std::slice::from_ref(&declaration.interface)) {
+            // Only the edge supplies device connections, even if an integration exports bytes.
+            if ComponentConnectionType::from_import(&declaration.interface)
+                == Some(ComponentConnectionType::Device)
+                || !exports_satisfy(exports, std::slice::from_ref(&declaration.interface))
+            {
                 return Err(refuse("integration_import_unsatisfied", at));
             }
             let write_interfaces = &row.write_interfaces;

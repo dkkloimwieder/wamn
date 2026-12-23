@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
 
-use crate::config::DeviceConfig;
+use crate::config::{DeviceConfig, SerialConfig};
 use crate::operation::EdgeOperation;
 use crate::release::EdgeRelease;
 use crate::serial;
@@ -44,6 +44,7 @@ impl DeviceLoop {
 /// with an idempotency key.
 pub fn start(
     config: &DeviceConfig,
+    serial: &SerialConfig,
     release: &EdgeRelease,
     delivery: Arc<EdgeOperation>,
     stopped: watch::Receiver<bool>,
@@ -89,7 +90,7 @@ pub fn start(
             config.attachment
         );
     }
-    let port = serial::open(&config.serial).context("open the device")?;
+    let port = serial::open(serial).context("open the device")?;
     let attachment = config.attachment.clone();
     let failed = Arc::new(AtomicU64::new(0));
     let task = tokio::spawn(run(

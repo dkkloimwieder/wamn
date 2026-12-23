@@ -1,4 +1,4 @@
-//! Component HTTP connections to the platform.
+//! Component connections on the edge.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -17,10 +17,10 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 use tokio::time::{Instant, timeout_at};
-use wamn_authority::connection_authority::bound_http_target;
+use wamn_authority::connection_authority::{HttpScheme, bound_http_target};
 use wamn_authority::normalize_portable_http_target;
 use wamn_connection_type::http_auth::reserved_header;
-use wamn_engine::invocation_scope::{INVOCATION_SCOPES_ID, InvocationScopes};
+use wamn_engine::invocation_scope::{INVOCATION_SCOPES_ID, InvocationExecution, InvocationScopes};
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
 use wamn_package::{ComponentConnectionAlias, ComponentConnectionType};
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
@@ -29,7 +29,8 @@ use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::wasmtime::component::Accessor;
 use wash_runtime::wit::{WitInterface, WitWorld};
 
-use crate::config::ConnectionConfig;
+use crate::byte_stream::Device;
+use crate::config::{ConnectionConfig, HttpConnectionConfig};
 use crate::native_operation::native_workload::native_component_name;
 use crate::pending::{Pending, Saved};
 use crate::serving_context::ServingContext;
@@ -47,13 +48,13 @@ mod bindings {
 use bindings::wamn::connection::http::{self, ConnectionError as Error, Header, Request, Response};
 
 // Match the cloud limits in crates/http/src/transport.rs.
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HEADERS: usize = 100;
 
 #[derive(Debug)]
 pub(crate) struct Connection {
-    config: ConnectionConfig,
+    config: HttpConnectionConfig,
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
 
@@ -64,9 +65,10 @@ struct Binding {
 }
 
 #[derive(Debug)]
-struct ComponentHttp {
+pub(crate) struct ComponentConnections {
     pending: Arc<Pending>,
     bindings: HashMap<String, Binding>,
+    pub(crate) devices: HashMap<String, Arc<Device>>,
 }
 
 #[derive(Debug)]
@@ -74,21 +76,33 @@ pub(crate) struct Connections {
     senders: HashMap<String, Arc<Connection>>,
     pending: Arc<Pending>,
     scopes: Arc<InvocationScopes>,
-    components: HashMap<String, Arc<ComponentHttp>>,
+    components: HashMap<String, Arc<ComponentConnections>>,
 }
 
 impl Connections {
     pub(crate) fn new(
         release: &ServingContext,
         settings: HashMap<String, ConnectionConfig>,
+        loop_connection: Option<&str>,
         scopes: Arc<InvocationScopes>,
         pending: Arc<Pending>,
     ) -> anyhow::Result<Self> {
+        enum Target {
+            Http(Arc<Connection>),
+            Device(Arc<Device>),
+        }
         let mut connections = HashMap::new();
         for (name, config) in settings {
-            let connection =
-                Connection::new(config).with_context(|| format!("connection {name}"))?;
-            connections.insert(name, Arc::new(connection));
+            let target = match config {
+                ConnectionConfig::Http(config) => Target::Http(Arc::new(
+                    Connection::new(config).with_context(|| format!("connection {name}"))?,
+                )),
+                ConnectionConfig::Tcp(config) => Target::Device(Arc::new(Device::Tcp(config))),
+                ConnectionConfig::Serial(config) => {
+                    Target::Device(Arc::new(Device::serial(config)))
+                }
+            };
+            connections.insert(name, target);
         }
         let mut components = HashMap::new();
         // admitted_components preserves manifest order.
@@ -98,6 +112,7 @@ impl Connections {
             .zip(&release.manifest().components)
         {
             let mut bindings = HashMap::new();
+            let mut devices = HashMap::new();
             for requirement in &declared.descriptor.connections {
                 let name = match &requirement.store_alias {
                     ComponentConnectionAlias::Name(name) => name,
@@ -106,38 +121,58 @@ impl Connections {
                     }
                 };
                 anyhow::ensure!(
-                    requirement.requirement_type == ComponentConnectionType::Http,
-                    "connection {name} must be http"
+                    loop_connection != Some(name.as_str()),
+                    "connection {name} is reserved for the device loop"
                 );
                 let read_only = requirement
                     .mode
                     .read_only(&declared.package_id, name)
                     .with_context(|| format!("invalid mode for connection {name}"))?;
+                if requirement.requirement_type == ComponentConnectionType::Device {
+                    anyhow::ensure!(!read_only, "device connection {name} requires mode write");
+                }
                 let connection = connections
                     .get(name.as_str())
                     .with_context(|| format!("missing settings for connection {name}"))?;
-                bindings.insert(
-                    name.to_string(),
-                    Binding {
-                        connection: Arc::clone(connection),
-                        read_only,
-                    },
-                );
+                match (requirement.requirement_type, connection) {
+                    (ComponentConnectionType::Http, Target::Http(connection)) => {
+                        bindings.insert(
+                            name.to_string(),
+                            Binding {
+                                connection: Arc::clone(connection),
+                                read_only,
+                            },
+                        );
+                    }
+                    (ComponentConnectionType::Device, Target::Device(device)) => {
+                        devices.insert(name.to_string(), Arc::clone(device));
+                    }
+                    _ => anyhow::bail!("connection {name} type does not match its interface"),
+                }
             }
             components.insert(
                 native_component_name(fact)?,
-                Arc::new(ComponentHttp {
+                Arc::new(ComponentConnections {
                     bindings,
+                    devices,
                     pending: Arc::clone(&pending),
                 }),
             );
         }
-        connections.retain(|_, connection| connection.config.store_and_forward.is_some());
+        let senders = connections
+            .into_iter()
+            .filter_map(|(name, target)| match target {
+                Target::Http(connection) if connection.config.store_and_forward.is_some() => {
+                    Some((name, connection))
+                }
+                _ => None,
+            })
+            .collect();
         Ok(Self {
+            senders,
+            pending,
             scopes,
             components,
-            senders: connections,
-            pending,
         })
     }
     pub(crate) fn start(
@@ -171,11 +206,15 @@ impl Connections {
 #[async_trait::async_trait]
 impl HostPlugin for Connections {
     fn id(&self) -> &'static str {
-        "wamn-edge-http"
+        "wamn-edge-connections"
     }
     fn world(&self) -> WitWorld {
         WitWorld {
-            imports: HashSet::from([WitInterface::from("wamn:connection/http@0.1.0")]),
+            imports: ComponentConnectionType::Http
+                .interfaces()
+                .chain(ComponentConnectionType::Device.interfaces())
+                .map(WitInterface::from)
+                .collect(),
             exports: HashSet::new(),
         }
     }
@@ -185,24 +224,26 @@ impl HostPlugin for Connections {
         _: WitInterfaces<'_>,
     ) -> anyhow::Result<()> {
         let WorkloadItem::Component(component) = &*item else {
-            anyhow::bail!("HTTP connection requires an application component");
+            anyhow::bail!("connection requires an application component");
         };
         let bound = self
             .components
             .get(component.name())
-            .context("unknown HTTP component")?;
+            .context("unknown component")?;
         item.add_plugin(bound.id(), Arc::clone(bound) as _);
         item.add_plugin(INVOCATION_SCOPES_ID, Arc::clone(&self.scopes) as _);
-        http::add_to_linker::<_, SharedCtx>(item.linker()?, extract_active_ctx)?;
+        let linker = item.linker()?;
+        http::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
+        crate::byte_stream::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
         Ok(())
     }
 }
 
-const COMPONENT_HTTP: &str = "wamn-edge-component-http";
+const COMPONENT_CONNECTIONS: &str = "wamn-edge-component-connections";
 
-impl HostPlugin for ComponentHttp {
+impl HostPlugin for ComponentConnections {
     fn id(&self) -> &'static str {
-        COMPONENT_HTTP
+        COMPONENT_CONNECTIONS
     }
     fn world(&self) -> WitWorld {
         WitWorld {
@@ -212,26 +253,34 @@ impl HostPlugin for ComponentHttp {
     }
 }
 
+pub(crate) fn invocation<T: Send + 'static>(
+    accessor: &Accessor<T, SharedCtx>,
+) -> wash_runtime::wasmtime::Result<(Arc<ComponentConnections>, Option<InvocationExecution>)> {
+    accessor.with(|mut access| {
+        let ctx = access.get();
+        let scopes = ctx.try_get_plugin::<InvocationScopes>(INVOCATION_SCOPES_ID)?;
+        Ok::<_, wash_runtime::wasmtime::Error>((
+            ctx.try_get_plugin::<ComponentConnections>(COMPONENT_CONNECTIONS)?,
+            scopes.execution(&ctx.component_id),
+        ))
+    })
+}
+
+pub(crate) fn direct_deadline(execution: &InvocationExecution) -> Instant {
+    (execution.deadline() - Duration::from_secs(1)).min(Instant::now() + Duration::from_secs(30))
+}
+
 impl http::Host for ActiveCtx<'_> {}
 impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
     async fn send(
         accessor: &Accessor<T, Self>,
         request: Request,
     ) -> wash_runtime::wasmtime::Result<Result<Response, Error>> {
-        let (component, execution) = accessor.with(|mut access| {
-            let ctx = access.get();
-            let scopes = ctx.try_get_plugin::<InvocationScopes>(INVOCATION_SCOPES_ID)?;
-            Ok::<_, wash_runtime::wasmtime::Error>((
-                ctx.try_get_plugin::<ComponentHttp>(COMPONENT_HTTP)?,
-                scopes.execution(&ctx.component_id),
-            ))
-        })?;
+        let (component, execution) = invocation(accessor)?;
         let Some(execution) = execution else {
             return Ok(Err(Error::AttestationInvalid));
         };
-        let now = Instant::now();
-        let deadline =
-            (execution.deadline() - Duration::from_secs(1)).min(now + Duration::from_secs(30));
+        let deadline = direct_deadline(&execution);
         Ok(execution
             .run(component.send(request, deadline))
             .await
@@ -239,7 +288,7 @@ impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
     }
 }
 
-impl ComponentHttp {
+impl ComponentConnections {
     async fn send(&self, request: Request, deadline: Instant) -> Result<Response, Error> {
         let (name, binding) = self
             .bindings
@@ -359,8 +408,8 @@ pub(crate) enum Delivery {
 }
 
 impl Connection {
-    pub(crate) fn new(config: ConnectionConfig) -> anyhow::Result<Self> {
-        let tls = connector(config.ca_file.as_deref())?;
+    pub(crate) fn new(config: HttpConnectionConfig) -> anyhow::Result<Self> {
+        let tls = connector(&config)?;
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(10))
             .pool_timer(TokioTimer::new())
@@ -374,22 +423,24 @@ impl Connection {
         self: &Arc<Self>,
         mut outbound: hyper::Request<Vec<u8>>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, (Error, String)> {
-        let source = Arc::clone(self);
-        let token = tokio::task::spawn_blocking(move || authorization(&source.config.token_file))
-            .await
-            .map_err(|_| {
-                (
-                    Error::CredentialUnavailable,
-                    "token reader unavailable".into(),
-                )
-            })?
-            .map_err(|error| {
-                (
-                    Error::CredentialUnavailable,
-                    cause("token unavailable", error),
-                )
-            })?;
-        outbound.headers_mut().insert(AUTHORIZATION, token);
+        if let Some(path) = &self.config.token_file {
+            let path = Arc::clone(path);
+            let token = tokio::task::spawn_blocking(move || authorization(&path))
+                .await
+                .map_err(|_| {
+                    (
+                        Error::CredentialUnavailable,
+                        "token reader unavailable".into(),
+                    )
+                })?
+                .map_err(|error| {
+                    (
+                        Error::CredentialUnavailable,
+                        cause("token unavailable", error),
+                    )
+                })?;
+            outbound.headers_mut().insert(AUTHORIZATION, token);
+        }
         check_headers(outbound.headers(), (0, 0))
             .ok_or_else(|| (Error::Incompatible, "header limit exceeded".into()))?;
         self.client
@@ -611,11 +662,11 @@ pub(super) fn authorization(path: &Path) -> anyhow::Result<HeaderValue> {
     Ok(value)
 }
 
-/// An HTTPS-only connector that trusts the system roots and `ca_file`.
-pub(super) fn connector(ca_file: Option<&Path>) -> anyhow::Result<HttpsConnector<HttpConnector>> {
+/// Allow plain HTTP only for an HTTP URL. HTTPS requires system roots or `ca_file`.
+fn connector(config: &HttpConnectionConfig) -> anyhow::Result<HttpsConnector<HttpConnector>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    if let Some(ca_file) = ca_file {
+    if let Some(ca_file) = &config.ca_file {
         for certificate in CertificateDer::pem_file_iter(ca_file)
             .with_context(|| format!("read the ca file {}", ca_file.display()))?
         {
@@ -624,7 +675,13 @@ pub(super) fn connector(ca_file: Option<&Path>) -> anyhow::Result<HttpsConnector
                 .context("trust the ca file")?;
         }
     }
-    anyhow::ensure!(!roots.is_empty(), "the HTTPS client trusts no certificate");
+    let schemes = match config.url.authority().scheme() {
+        HttpScheme::Http => Schemes::HttpAndHttps,
+        HttpScheme::Https => {
+            anyhow::ensure!(!roots.is_empty(), "the HTTPS client trusts no certificate");
+            Schemes::HttpsOnly
+        }
+    };
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -635,7 +692,7 @@ pub(super) fn connector(ca_file: Option<&Path>) -> anyhow::Result<HttpsConnector
     Ok(http_transport::tls_connector(
         tls,
         HttpConnector::new(),
-        Schemes::HttpsOnly,
+        schemes,
         Protocols::Http1,
     ))
 }
@@ -656,7 +713,8 @@ mod tests {
         let pending = Pending::new(store, &settings.store, &settings.connection)
             .await
             .unwrap();
-        let component = ComponentHttp {
+        let component = ComponentConnections {
+            devices: HashMap::new(),
             bindings: HashMap::new(),
             pending,
         };
@@ -698,8 +756,12 @@ mod tests {
         let pending = Pending::new(store.clone(), &settings.store, &settings.connection)
             .await
             .unwrap();
-        let connection = Connection::new(settings.connection.remove("readings").unwrap()).unwrap();
-        let component = ComponentHttp {
+        let ConnectionConfig::Http(config) = settings.connection.remove("readings").unwrap() else {
+            panic!("expected HTTP")
+        };
+        let connection = Connection::new(config).unwrap();
+        let component = ComponentConnections {
+            devices: HashMap::new(),
             bindings: HashMap::from([(
                 "readings".into(),
                 Binding {

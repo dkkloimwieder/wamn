@@ -1,1 +1,1 @@
-{"roles":{"admin":["edge-device:counter/ask@3.0.0","edge-device:reading/send@3.0.0"]}}
+{"roles":{"admin":["edge-device:counter/ask@4.0.0","edge-device:label/print@4.0.0","edge-device:reading/send@4.0.0","edge-device:weight/read@4.0.0"]}}

@@ -1,12 +1,22 @@
 # Edge device
 
-The [device component](component/) uses two HTTP connections declared in
-[wamn.k](wamn.k). It has no SQL. The edge supplies the bearer token and trusts
-the configured CA. Set both URLs to the platform application's HTTPS API root,
-including the app mount and ending in `/api`. See [edge settings](../../../docs/operations/edge.md).
+The [device component](component/) declares two HTTP connections and two device connections in [wamn.k](wamn.k).
+It uses no SQL. Set both HTTP URLs to the platform HTTPS API root, including the application mount and ending in `/api`.
+The edge supplies any configured bearer token and trusts the configured CA.
+
+## Print a label and read a weight
+
+Configure `printer` for TCP and `scale-command` for a serial port reserved for commands.
+The `label.print` command sends `value.text` unchanged as UTF-8 and returns `{"sent":true}` after handing over the bytes.
+The `weight.read` command sends `value.command` unchanged and returns one UTF-8 line in `value.line`.
+Include any required line ending in each input.
+See [local device calls](../../../docs/operations/edge.md#print-a-label-ask-a-scale-and-call-a-local-container) for examples and limits.
 
 ## Post a reading
 
+Set `device.connection` to `scale` and configure the serial path, baud rate and
+`max_frame` under `[connection.scale]` with `type = "serial"`. Only the loop uses
+this connection. Leave it out of `wamn.k`.
 Set `device.attachment` to `reading-send-http` and enable `store_and_forward`
 on `connection.readings`. For each serial line the edge calls `reading.send`
 with a request ID, `value.frame` and `value.captured_at`. The command trims the
@@ -26,13 +36,7 @@ reconnecting after 30 days can create a duplicate.
 
 ## Ask a question
 
-Leave `connection.platform` direct. POST the following list to the local
-`/counter/ask` route with the ID of an existing counter.
-
-```json
-[{"request_id":"question-1","value":{"id":"42"}}]
-```
-
+Leave `connection.platform` direct. For a counter with ID `42`, set `value.id` to `"42"` in the operation input.
 `counter.ask` sends `GET /counter/get?id=%2242%22` on the read-only connection.
 Its answer contains the counter's `value.label`. A connection failure or missing
 answer produces an error. The edge never queues the question.

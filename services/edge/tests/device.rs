@@ -104,3 +104,38 @@ async fn a_missing_connection_refuses_start() {
     let error = wamn_edge::serve(config).await.unwrap_err();
     assert!(error.to_string().contains("readings"), "{error:#}");
 }
+
+#[tokio::test]
+async fn incompatible_or_shared_connections_refuse_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_input, device) = pseudo_terminal();
+    let path = write_config(dir.path(), copy_bundle(dir.path()), &device, ROLE, OFFLINE);
+    let settings: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for (name, source) in [
+        ("platform", "printer"),
+        ("platform", "scale-command"),
+        ("scale-command", "platform"),
+        ("scale-command", "scale"),
+    ] {
+        let mut invalid = settings.clone();
+        invalid["store"]["db"] = dir
+            .path()
+            .join(format!("{name}-{source}.db"))
+            .to_str()
+            .unwrap()
+            .into();
+        if source == "scale" {
+            invalid["device"]["connection"] = name.into();
+        } else {
+            invalid["connection"][name] = settings["connection"][source].clone();
+            if source == "scale-command" {
+                invalid["connection"][name]["path"] = "/another-port".into();
+            }
+        }
+        std::fs::write(&path, toml::to_string(&invalid).unwrap()).unwrap();
+        let error = wamn_edge::serve(wamn_edge::EdgeConfig::load(&path).unwrap())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(name), "{error:#}");
+    }
+}
