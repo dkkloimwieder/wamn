@@ -1,4 +1,4 @@
-import { createSignal, lazy, onCleanup, Show, Loading, type Component } from "solid-js";
+import { createEffect, createSignal, lazy, onCleanup, Show, Loading, type Component } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { DashboardPanel, type DashboardShellProps } from "@wfe/components/layout";
 import { Button } from "@wfe/components/fields";
@@ -8,6 +8,7 @@ import { createAddress, type Address } from "./address";
 import { orgAudience, type Config } from "./config";
 import { canAdministerControl } from "./host-client";
 import { identityPage, SignInForm } from "./identity";
+import { Appearance } from "./appearance";
 import { Landing } from "./landing";
 import { EntryPage, Frame, NotFound, NotFoundBoundary } from "./page";
 import { errorMessage, value } from "./outcome";
@@ -15,6 +16,7 @@ import { errorMessage, value } from "./outcome";
 const Layout = lazy(() => import("./layout"));
 
 export interface ScreenProps {
+  readonly reportPrincipal?: (record: { display_name: string; email: string }) => void;
   readonly transport: Transport;
   readonly holds: Holds;
   readonly controlMine?: Pick<ControlMineResult, "org_admin" | "projects">;
@@ -84,19 +86,21 @@ export function Shell(props: ShellProps): JSX.Element {
     return path === "/" || path.split("/")[1] === control ? control : undefined;
   };
   return (
-    <Loading>
-      <Show
-        when={identityPage(address.url().pathname)}
-        keyed
-        fallback={
-          <Show when={route()} keyed fallback={<NotFound />}>
-            {(aud) => <Session {...props} aud={aud} address={address} />}
-          </Show>
-        }
-      >
-        {(Identity) => <Identity />}
-      </Show>
-    </Loading>
+    <Appearance>
+      <Loading>
+        <Show
+          when={identityPage(address.url().pathname)}
+          keyed
+          fallback={
+            <Show when={route()} keyed fallback={<NotFound />}>
+              {(aud) => <Session {...props} aud={aud} address={address} />}
+            </Show>
+          }
+        >
+          {(Identity) => <Identity />}
+        </Show>
+      </Loading>
+    </Appearance>
   );
 }
 
@@ -125,7 +129,7 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
   const openApp = props.openApp ?? ((url: string) => window.location.replace(url));
   let active = true;
   let generation = 0;
-  let signedIn = false;
+  let signedInUserId: string | undefined;
   let returning = false;
   function show(shown: View): void {
     setView(shown);
@@ -147,7 +151,7 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
     aud: props.aud,
     onState: (next) => {
       if (returning) return;
-      if (next.status === "signedIn" && !signedIn) {
+      if (next.status === "signedIn" && signedInUserId === undefined) {
         const path = signInReturn(props.address.url());
         if (path) {
           returning = true;
@@ -157,14 +161,11 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
       }
       setState(next);
       if (next.status === "unreachable") return;
-      if (next.status !== "signedIn") {
-        signedIn = false;
-        generation += 1;
-        setView(undefined);
-      } else {
-        if (signedIn) return;
-        signedIn = true;
-        const current = ++generation;
+      if (next.status === "signedIn" && next.userId === signedInUserId) return;
+      signedInUserId = next.status === "signedIn" ? next.userId : undefined;
+      const current = ++generation;
+      setView(undefined);
+      if (next.status === "signedIn") {
         setTrouble(undefined);
         setSignOutError(undefined);
         controlView(transport, sections).then(
@@ -191,6 +192,12 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
       signingOut = false;
     }
   };
+  createEffect(
+    () => state()?.status === "signedIn" && props.address.url().pathname !== "/" && !view(),
+    (pending) => {
+      if (pending) document.title = "Control | WAMN";
+    },
+  );
   if (props.address.url().pathname !== "/") void Layout.preload();
   onCleanup(() => {
     active = false;
@@ -198,7 +205,8 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
   });
   return (
     <Show
-      when={state()?.status === "signedIn"}
+      when={userId()}
+      keyed
       fallback={
         <EntryPage title="Sign in">
           <Show when={state() !== null}>
@@ -211,62 +219,62 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
         </EntryPage>
       }
     >
-      <Show
-        when={props.address.url().pathname !== "/"}
-        fallback={
-          <Landing
-            page={props.address.url()}
-            aud={props.aud}
-            transport={transport}
-            orgAdmin={view()?.controlMine?.org_admin === true}
-            controlError={trouble()}
-            signOut={signOut}
-            signOutError={signOutError()}
-            openApp={openApp}
-          />
-        }
-      >
+      {(id) => (
         <Show
-          when={view()}
+          when={props.address.url().pathname !== "/"}
           fallback={
-            <Frame header={<span>{props.title}</span>}>
-              <DashboardPanel>
-                <Show when={trouble()}>
-                  {(text) => (
-                    <>
-                      <p role="alert">{text()}</p>
-                      <Show when={signOutError()}>{(message) => <p role="alert">{message()}</p>}</Show>
-                      <Button onClick={() => void signOut()}>Sign out</Button>
-                    </>
-                  )}
-                </Show>
-              </DashboardPanel>
-            </Frame>
+            <Show when={view() || trouble()}>
+              <Landing
+                page={props.address.url()}
+                aud={props.aud}
+                transport={transport}
+                orgAdmin={view()?.controlMine?.org_admin === true}
+                controlError={trouble()}
+                signOut={signOut}
+                signOutError={signOutError()}
+                openApp={openApp}
+              />
+            </Show>
           }
         >
-          {(shown) => (
-            // A different user mounts the screens again, so no screen keeps the old user's state.
-            <Show when={userId()} keyed>
-              {(_userId) => (
-                <NotFoundBoundary home={homePath} path={props.address.url().pathname}>
-                  <Layout
-                    title={props.org}
-                    aud={props.aud}
-                    sections={shown().sections}
-                    holds={shown().holds}
-                    controlMine={shown().controlMine}
-                    transport={transport}
-                    address={props.address}
-                    signOut={signOut}
-                    signOutError={signOutError()}
-                    routes={sections}
-                  />
-                </NotFoundBoundary>
-              )}
-            </Show>
-          )}
+          <Show
+            when={view()}
+            fallback={
+              <Frame header={<span>{props.title}</span>}>
+                <DashboardPanel>
+                  <Show when={trouble()}>
+                    {(text) => (
+                      <>
+                        <p role="alert">{text()}</p>
+                        <Show when={signOutError()}>{(message) => <p role="alert">{message()}</p>}</Show>
+                        <Button onClick={() => void signOut()}>Sign out</Button>
+                      </>
+                    )}
+                  </Show>
+                </DashboardPanel>
+              </Frame>
+            }
+          >
+            {(shown) => (
+              <NotFoundBoundary home={homePath} path={props.address.url().pathname}>
+                <Layout
+                  user={id}
+                  title={props.org}
+                  aud={props.aud}
+                  sections={shown().sections}
+                  holds={shown().holds}
+                  controlMine={shown().controlMine}
+                  transport={transport}
+                  address={props.address}
+                  signOut={signOut}
+                  signOutError={signOutError()}
+                  routes={sections}
+                />
+              </NotFoundBoundary>
+            )}
+          </Show>
         </Show>
-      </Show>
+      )}
     </Show>
   );
 }

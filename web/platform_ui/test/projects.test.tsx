@@ -206,7 +206,7 @@ describe("Projects and Project", () => {
     render(() => <Shell title="WAMN" org="acme" controlSections={controlSections} />);
     await screen.findByRole("heading", { name: "Create project" });
     const location = within(screen.getByRole("navigation", { name: "Platform location" }));
-    expect(location.getByRole("link", { name: "PROJECTS" })).toBeTruthy();
+    expect(location.getByRole("link", { name: "Projects" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await screen.findByRole("table", { name: "Projects" });
     expect(window.location.pathname).toBe(`/${CONTROL}/projects`);
@@ -266,7 +266,7 @@ describe("Projects and Project", () => {
 
     expect(within(members).getByText("alex@example.invalid")).toBeTruthy();
     expect(within(members).getAllByRole("img", { name: "Yes" })).toBeTruthy();
-    expect(within(members).getByTitle(principalId)).toBeTruthy();
+    expect(within(members).getByRole("img", { name: principalId }).getAttribute("title")).toBe(principalId);
     expect(screen.queryByRole("table", { name: "Memberships for alex@example.invalid" })).toBeNull();
     {
       const observed = calls.sort();
@@ -419,8 +419,8 @@ describe("Project member", () => {
     expect(table.closest("td")).toBeNull();
     expect(screen.queryByRole("table", { name: "Members" })).toBeNull();
     const breadcrumbs = within(screen.getByRole("navigation", { name: "Platform location" }));
-    expect(breadcrumbs.getByRole("link", { name: "MEMBERS" })).toBeTruthy();
-    expect(breadcrumbs.getByRole("link", { name: "WIDGETS" })).toBeTruthy();
+    expect(breadcrumbs.getByRole("link", { name: "Members" })).toBeTruthy();
+    expect(breadcrumbs.getByRole("link", { name: "widgets" })).toBeTruthy();
     const revoke = within(table).getByRole("button", { name: "Revoke membership" });
 
     fireEvent.click(revoke);

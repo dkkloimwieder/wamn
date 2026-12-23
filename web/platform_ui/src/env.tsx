@@ -1,6 +1,6 @@
 import { createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { AlertDialog } from "@wfe/components";
+import { AlertDialog, FormActions } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
 import { createForm } from "@wfe/form";
 import { FormView, type FormDescription } from "@wfe/generator";
@@ -14,10 +14,10 @@ import {
 } from "./control-client";
 import { EnvironmentProjects } from "./env-projects";
 import { JobStatus } from "./job-status";
-import { MissingPage, Page } from "./page";
+import { RecordPage, MissingPage } from "./page";
 import { DashboardPanel } from "@wfe/components/layout";
 import { EnvironmentTiles } from "./status-tiles";
-import { createLoad, Records } from "./records";
+import { StateBadge, createLoad, Records } from "./records";
 import { errorMessage, value } from "./outcome";
 import type { ScreenProps } from "./shell";
 
@@ -116,17 +116,18 @@ function OperationControls(props: ScreenProps) {
   };
   return (
     <Show when={Object.values(actions).some((entry) => props.holds(entry.route.operation, config.project))}>
-      <DashboardPanel role="region" aria-label="Deployment controls">
-        <h2>Application and schema operations</h2>
-        <For each={Object.entries(actions)}>
-          {([key, entry]) => (
-            <Show when={props.holds(entry.route.operation, config.project)}>
-              <Button disabled={busy()} onClick={() => setAction(key as keyof typeof actions)}>
-                {entry.label}
-              </Button>
-            </Show>
-          )}
-        </For>
+      <DashboardPanel role="region" aria-label="Deployment controls" title="Application and schema operations">
+        <FormActions align="start">
+          <For each={Object.entries(actions)}>
+            {([key, entry]) => (
+              <Show when={props.holds(entry.route.operation, config.project)}>
+                <Button disabled={busy()} onClick={() => setAction(key as keyof typeof actions)}>
+                  {entry.label}
+                </Button>
+              </Show>
+            )}
+          </For>
+        </FormActions>
         <Show when={action()} keyed>
           {(selected) => {
             const entry = actions[selected];
@@ -185,6 +186,7 @@ function OperationControls(props: ScreenProps) {
                   description={
                     {
                       id: "env-operation",
+                      layout: { columns: 2 },
                       title: entry.label,
                       fields: [
                         ...(appField ? [{ field: "app", label: appField.title, control: "text" } as const] : []),
@@ -307,8 +309,13 @@ export function Environment(
     <Show when={!missing() || (manageProjects() && !documentMissing())} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <Show when={!props.table}>
-        <Page
-          title={`${config.project}/${config.env}`}
+        <RecordPage
+          title="Environment details"
+          fields={[
+            ["Project", config.project],
+            ["Environment", config.env],
+            [controlFields.env.state.title, <Show when={state()}>{(value) => <StateBadge value={value()} />}</Show>],
+          ]}
           actions={
             <Show
               when={
@@ -324,11 +331,6 @@ export function Environment(
             </Show>
           }
         >
-          <Show when={state()}>
-            <p>
-              {controlFields.env.state.title}: {state()}
-            </p>
-          </Show>
           <Show when={!missing()}>
             <EnvironmentTiles status={status()} />
           </Show>
@@ -343,66 +345,68 @@ export function Environment(
           <Show when={!missing()}>
             <OperationControls {...props} />
           </Show>
-        </Page>
+        </RecordPage>
       </Show>
       <Show when={props.table === "workloads" && status()}>
-        <div class="platform-table-screen">
-          <Records
-            refresh={refresh}
-            id="workloads"
-            title="Workloads"
-            rows={status()?.workloads ?? []}
-            rowKey={(entry) => entry.name}
-            columns={[
-              { id: "name", header: workloadFields.name.title, accessorKey: "name" },
-              {
-                id: "conditions",
-                header: workloadFields.conditions.title,
-                accessorFn: (entry) => entry.conditions.length,
-                size: 350,
-              },
-            ]}
-            details={(cell) => (
-              <Records
-                refresh={refresh}
-                id="conditions"
-                title={`Conditions for ${cell.row.name}`}
-                rows={cell.row.conditions}
-                rowKey={(entry) => entry.type}
-                columns={[
-                  { id: "type", header: workloadFields.conditions.items.properties.type.title, accessorKey: "type" },
-                  {
-                    id: "status",
-                    header: workloadFields.conditions.items.properties.status.title,
-                    accessorKey: "status",
-                  },
-                ]}
-              />
-            )}
-          />
-        </div>
+        <Records
+          refresh={refresh}
+          alignment={{ conditions: "right" }}
+          title="Workloads"
+          rows={status()?.workloads ?? []}
+          rowKey={(entry) => entry.name}
+          columns={[
+            { id: "name", size: 340, header: workloadFields.name.title, accessorKey: "name" },
+            {
+              id: "conditions",
+              header: workloadFields.conditions.title,
+              accessorFn: (entry) => entry.conditions.length,
+              size: 140,
+            },
+          ]}
+          details={(cell) => (
+            <Records
+              refresh={refresh}
+              formats={{ status: "badge" }}
+              title={`Conditions for ${cell.row.name}`}
+              rows={cell.row.conditions}
+              rowKey={(entry) => entry.type}
+              columns={[
+                { id: "type", header: workloadFields.conditions.items.properties.type.title, accessorKey: "type" },
+                {
+                  id: "status",
+                  header: workloadFields.conditions.items.properties.status.title,
+                  accessorKey: "status",
+                },
+              ]}
+            />
+          )}
+        />
       </Show>
       <Show when={props.table === "live-releases" && status()}>
-        <div class="platform-table-screen">
-          <Records
-            refresh={refresh}
-            id="live-releases"
-            title="Live releases"
-            rows={status()?.workloads ?? []}
-            rowKey={(entry) => entry.name}
-            columns={[
-              { id: "app", header: workloadFields.app.title, accessorKey: "app" },
-              {
-                id: "package_digest",
-                header: workloadFields.package_digest.title,
-                accessorKey: "package_digest",
-                size: 150,
-              },
-              { id: "revision", header: workloadFields.revision.title, accessorKey: "revision" },
-            ]}
-            formats={{ package_digest: "short-hash" }}
-          />
-        </div>
+        <Records
+          refresh={refresh}
+          alignment={{ revision: "right" }}
+          title="Live releases"
+          rows={status()?.workloads ?? []}
+          rowKey={(entry) => entry.name}
+          columns={[
+            { id: "app", header: workloadFields.app.title, accessorKey: "app" },
+            {
+              id: "package_digest",
+              header: workloadFields.package_digest.title,
+              accessorKey: "package_digest",
+              size: 150,
+            },
+            { id: "revision", size: 120, header: workloadFields.revision.title, accessorKey: "revision" },
+          ]}
+          cells={{
+            package_digest: (cell) => (
+              <span role="img" aria-label={cell.row.package_digest} title={cell.row.package_digest}>
+                {cell.row.package_digest.replace(/^sha256:/, "").slice(0, 8)}
+              </span>
+            ),
+          }}
+        />
       </Show>
     </Show>
   );

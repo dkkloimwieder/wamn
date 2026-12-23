@@ -132,7 +132,7 @@ export function Tracker(props: { org: string; mount: string }) {
   );
 
   return (
-    <Theme class="tracker-theme" mode={mode()}>
+    <Theme class="tracker-theme" preset="clean-alt" mode={mode()}>
       <div class="tracker-app" onClick={follow}>
         <Show when={sessionNotice()}>
           {(notice) => (

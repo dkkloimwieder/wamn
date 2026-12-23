@@ -1,16 +1,17 @@
-import { createMemo, For, Show } from "solid-js";
+import { createEffect, onCleanup, untrack, createSignal, createMemo, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { Breadcrumbs, DropdownMenu, Theme } from "@wfe/components";
+import { Breadcrumbs } from "@wfe/components";
 import { ControlNavigation } from "./control-navigation";
 import type { Transport } from "@wamn/web-runtime";
-import { defineShell, ShellView } from "@wfe/shell";
-import { EntryPage, MissingPage, NavigationLink, Page } from "./page";
+import { AccountMenu } from "./appearance";
+import { EntryPage, MissingPage, NavigationLink, Frame } from "./page";
 import { matchPath, queryValues, type Address } from "./address";
 import type { ScreenProps, ShellSection } from "./shell";
 
 /** Load the layout only after the session and its permissions are ready. */
 export default function Layout(props: {
   title: string;
+  user: string;
   aud: string;
   sections: readonly ShellSection[];
   holds: ScreenProps["holds"];
@@ -21,7 +22,7 @@ export default function Layout(props: {
   signOutError?: string;
   routes: readonly ShellSection[];
 }): JSX.Element {
-  const mine = props.controlMine;
+  const mine = untrack(() => props.controlMine);
   if (!mine)
     return (
       <EntryPage title="Org console">
@@ -45,26 +46,20 @@ export default function Layout(props: {
       }
     return undefined;
   });
-  const description = createMemo(() =>
-    defineShell({
-      id: "platform",
-      audiences: [{ id: props.aud, label: props.title }],
-      routes: [
-        {
-          id: props.address.url().pathname,
-          label: selected()?.route.label ?? (selected() ? props.title : "No screens available"),
-          view: "page",
-          audience: props.aud,
-        },
-      ],
-    }),
-  );
+  const [principal, setPrincipal] = createSignal<{ id: string; name: string }>();
+  const [collapsed, setCollapsed] = createSignal(false);
+  let main: HTMLElement | undefined;
+  let heading: HTMLHeadingElement | undefined;
   function Destination(): JSX.Element {
-    const current = selected();
-    if (!current) return <Page title="No screens available" />;
+    const current = untrack(selected);
+    if (!current) return <p>No screens available</p>;
     const { route, params } = current;
+    onCleanup(() => setPrincipal(undefined));
     return (
       <route.component
+        reportPrincipal={(record) =>
+          setPrincipal({ id: params.principal!, name: record.display_name.trim() || record.email })
+        }
         transport={props.transport}
         holds={(operation, project) => props.holds(operation, project ?? params.project)}
         controlMine={mine}
@@ -79,7 +74,7 @@ export default function Layout(props: {
     const entries = [{ label: props.title, href: root() }];
     const parts = path().split("/").filter(Boolean);
     const routes = props.sections.flatMap((section) => [...section.screens, ...(section.routes ?? [])]);
-    const selected = routes.find((route) => matchPath(route.path, parts.join("/")));
+    const destination = routes.find((route) => matchPath(route.path, parts.join("/")));
     for (let index = 0; index < parts.length; index += 1) {
       const path = parts.slice(0, index + 1).join("/");
       const route = routes.find((route) => {
@@ -87,7 +82,7 @@ export default function Layout(props: {
         return (
           params &&
           props.holds(route.operation, params.project) &&
-          (!selected || selected.path === route.path || selected.path.startsWith(`${route.path}/`))
+          (!destination || destination.path === route.path || destination.path.startsWith(`${route.path}/`))
         );
       });
       if (route) {
@@ -101,96 +96,108 @@ export default function Layout(props: {
         const segment = route.path.split("/").at(-1)!;
         const params = matchPath(route.path, path)!;
         entries.push({
-          label: label ?? params[segment.slice(1)] ?? parts[index]!,
+          label:
+            segment === ":principal"
+              ? principal()?.id === params.principal
+                ? principal()!.name
+                : params.principal!.slice(0, 8)
+              : (label ?? params[segment.slice(1)] ?? parts[index]!),
           href: `${base()}${path}`,
         });
       } else if (index === parts.length - 1) {
         entries.push({ label: "No page here", href: `${base()}${path}` });
       }
     }
+    if (!parts.length && selected()) entries.push({ label: "Control", href: root() });
     return entries;
   };
+  const trail = createMemo(breadcrumbs);
+  const title = () => trail().at(-1)!.label;
+  createEffect(title, (label) => {
+    document.title = label + " | WAMN";
+  });
+  createEffect(path, () => {
+    heading?.focus({ preventScroll: true });
+    if (main) main.scrollTop = 0;
+  });
   return (
     <Show when={selected() || path() === ""} fallback={<MissingPage />}>
-      <Theme>
-        <ShellView
-          description={description()}
-          bindings={{
-            audience: () => props.aud,
-            route: () => props.address.url().pathname,
-            href: (route) => route,
-            views: { page: Destination },
-            onAudienceChange: () => props.address.navigate(root()),
-            onNavigate: props.address.navigate,
-          }}
-          style={{ height: "100dvh" }}
-          scroll={scroll()}
-          header={
-            <>
-              <Breadcrumbs aria-label="Platform location">
-                <Breadcrumbs.List>
-                  <For each={breadcrumbs()}>
-                    {(entry, index) => (
-                      <Breadcrumbs.Item>
-                        <Show when={index() > 0}>
-                          <Breadcrumbs.Separator />
-                        </Show>
-                        <Show
-                          when={index() < breadcrumbs().length - 1}
-                          fallback={
-                            <Breadcrumbs.Current data-ui-text="system">{entry.label.toUpperCase()}</Breadcrumbs.Current>
-                          }
-                        >
-                          <NavigationLink
-                            as={Breadcrumbs.Link}
-                            href={entry.href}
-                            navigate={props.address.navigate}
-                            data-ui-text="system"
+      <Frame
+        navigationLabel="Primary navigation"
+        toggleLabel="Navigation"
+        closeLabel="Close sidebar"
+        mainLabel={title()}
+        mainRef={(node) => {
+          main = node;
+        }}
+        navigationCollapsed={collapsed()}
+        onNavigationCollapsedChange={setCollapsed}
+        navigationHeader={(controls) => (
+          <AccountMenu user={props.user} compact={controls.compact()} signOut={props.signOut} />
+        )}
+        footer="WAMN"
+        mainPadding={scroll() === "content" ? "none" : undefined}
+        scroll={scroll()}
+        header={
+          <>
+            <Breadcrumbs aria-label="Platform location" separator="/">
+              <Breadcrumbs.List>
+                <For each={trail()} keyed={false}>
+                  {(entry, index) => (
+                    <Breadcrumbs.Item>
+                      <Show when={index > 0}>
+                        <Breadcrumbs.Separator />
+                      </Show>
+                      <Show
+                        when={index < trail().length - 1}
+                        fallback={
+                          <h1
+                            class="ui-dashboard-title"
+                            tabindex={-1}
+                            ref={(node) => {
+                              heading = node;
+                            }}
                           >
-                            {entry.label.toUpperCase()}
-                          </NavigationLink>
-                        </Show>
-                      </Breadcrumbs.Item>
-                    )}
-                  </For>
-                </Breadcrumbs.List>
-              </Breadcrumbs>
-              <div class="ui-dashboard-header-actions">
-                <Show when={props.signOutError}>{(text) => <p role="alert">{text()}</p>}</Show>
-                <DropdownMenu>
-                  <DropdownMenu.Trigger aria-label="User menu">
-                    User
-                    <DropdownMenu.Icon />
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content>
-                      <DropdownMenu.Item onSelect={() => void props.signOut()} data-ui-text="system">
-                        Sign out
-                      </DropdownMenu.Item>
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu>
-              </div>
-            </>
-          }
-          navigation={
-            props.sections.length
-              ? (navigation) => (
-                  <ControlNavigation
-                    org={props.title}
-                    aud={props.aud}
-                    mine={mine}
-                    holds={props.holds}
-                    params={selected()?.params ?? {}}
-                    address={props.address}
-                    transport={props.transport}
-                    navigation={navigation}
-                  />
-                )
-              : false
-          }
-        />
-      </Theme>
+                            <Breadcrumbs.Current>{entry().label}</Breadcrumbs.Current>
+                          </h1>
+                        }
+                      >
+                        <NavigationLink
+                          as={Breadcrumbs.Link}
+                          href={entry().href}
+                          navigate={props.address.navigate}
+                          data-ui-text="system"
+                        >
+                          {entry().label}
+                        </NavigationLink>
+                      </Show>
+                    </Breadcrumbs.Item>
+                  )}
+                </For>
+              </Breadcrumbs.List>
+            </Breadcrumbs>
+            <Show when={props.signOutError}>{(text) => <p role="alert">{text()}</p>}</Show>
+          </>
+        }
+        navigation={(navigation) =>
+          props.sections.length ? (
+            <ControlNavigation
+              org={props.title}
+              aud={props.aud}
+              mine={mine}
+              holds={props.holds}
+              params={selected()?.params ?? {}}
+              address={props.address}
+              transport={props.transport}
+              navigation={navigation}
+            />
+          ) : null
+        }
+      >
+        <Show when={props.address.url().pathname} keyed>
+          {(_path) => <Destination />}
+        </Show>
+      </Frame>
     </Show>
   );
 }

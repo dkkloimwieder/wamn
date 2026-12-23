@@ -17,12 +17,22 @@ const projectDocument: EnvironmentDocument = {
   readiness_budget_seconds: 400,
   revocation_seconds: 30,
   connections: { payments: { version: 2 } },
-  projects: [{
-    name: "billing",
-    database: { instances: 2, storage: "20Gi", cpu: "1", memory: "2Gi", backup: { cadence: "0 0 0 * * *", retention: "1w" } },
-    schema: { mode: "migrate" },
-    apps: { orders: { connections: { vendor: "payments" }, client: { package: "orders", web: `sha256:${"b".repeat(64)}` } } },
-  }],
+  projects: [
+    {
+      name: "billing",
+      database: {
+        instances: 2,
+        storage: "20Gi",
+        cpu: "1",
+        memory: "2Gi",
+        backup: { cadence: "0 0 0 * * *", retention: "1w" },
+      },
+      schema: { mode: "migrate" },
+      apps: {
+        orders: { connections: { vendor: "payments" }, client: { package: "orders", web: `sha256:${"b".repeat(64)}` } },
+      },
+    },
+  ],
 };
 
 function fixture(initial: "active" | "inactive" = "active", digest: string | null = "sha256:release", refuse = false) {
@@ -45,34 +55,34 @@ function fixture(initial: "active" | "inactive" = "active", digest: string | nul
       ? { members: [] }
       : path.includes("/env/document")
         ? projectDocument
-      : path.includes("/env/list")
-        ? { envs: [{ name: "dev", state }] }
-        : path.includes("/env/status")
-          ? {
-              users_with_role: 3,
-              roles: 4,
-              memberships: 5,
-              rollout: { replicas: 2, updated_replicas: 1, ready_replicas: 1, available_replicas: 1 },
-              workloads: digest
-                ? [
-                    {
-                      name: "http",
-                      app: "orders",
-                      package_digest: digest,
-                      revision: 2,
-                      conditions: [{ type: "Ready", status: "True" }],
-                    },
-                    {
-                      name: "worker",
-                      app: "receiving",
-                      package_digest: "sha256:other",
-                      revision: 1,
-                      conditions: [],
-                    },
-                  ]
-                : [],
-            }
-          : undefined;
+        : path.includes("/env/list")
+          ? { envs: [{ name: "dev", state }] }
+          : path.includes("/env/status")
+            ? {
+                users_with_role: 3,
+                roles: 4,
+                memberships: 5,
+                rollout: { replicas: 2, updated_replicas: 1, ready_replicas: 1, available_replicas: 1 },
+                workloads: digest
+                  ? [
+                      {
+                        name: "http",
+                        app: "orders",
+                        package_digest: digest,
+                        revision: 2,
+                        conditions: [{ type: "Ready", status: "True" }],
+                      },
+                      {
+                        name: "worker",
+                        app: "receiving",
+                        package_digest: "sha256:other",
+                        revision: 1,
+                        conditions: [],
+                      },
+                    ]
+                  : [],
+              }
+            : undefined;
     return new Response(JSON.stringify([{ value }]));
   };
   return { fetch, calls, writes };
@@ -195,12 +205,7 @@ describe("Environment", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Deactivate environment" }));
     await screen.findByRole("alert");
     expect(screen.queryByRole("button", { name: "Activate environment" })).toBeNull();
-    expect(
-      screen
-        .getByText(/^State:/)
-        .textContent?.split(":")[1]
-        ?.trim(),
-    ).toBe("active");
+    expect(screen.getByLabelText("State").textContent).toBe("active");
   });
 
   it("shows no workloads when no release is installed", async () => {
@@ -239,6 +244,10 @@ describe("Environment", () => {
 });
 
 describe("Projects in this environment", () => {
+  async function projectAction(scope: ReturnType<typeof within>, name: string) {
+    fireEvent.keyDown(await scope.findByRole("button", { name: /^Actions for / }), { key: "Enter" });
+    fireEvent.keyDown(await screen.findByRole("menuitem", { name }), { key: "Enter" });
+  }
   const panel = async () => within(await screen.findByRole("region", { name: "Projects in this environment" }));
 
   function setup(initial = projectDocument, path = "projects/widgets/dev", failure?: string) {
@@ -259,15 +268,18 @@ describe("Projects in this environment", () => {
         return found(document);
       }
       if (action.endsWith("/project/list")) {
-        return found({ projects: ["billing", "widgets", "retired"].map((name) => ({ name, active: name !== "retired" })) });
+        return found({
+          projects: ["billing", "widgets", "retired"].map((name) => ({ name, active: name !== "retired" })),
+        });
       }
       if (document.projects.length === 0 && action.endsWith("/env/status")) {
         return new Response(JSON.stringify([{ error: { code: "env_not_found", detail: { field: "env" } } }]));
       }
       if (action.endsWith("/env/operation_status")) {
-        calls.push({ action, request: Object.fromEntries(
-          [...address.searchParams].map(([key, value]) => [key, JSON.parse(value)]),
-        ) });
+        calls.push({
+          action,
+          request: Object.fromEntries([...address.searchParams].map(([key, value]) => [key, JSON.parse(value)])),
+        });
         return found({ job: "op-env-project", state: failure ? "failed" : "succeeded", log: failure ?? "" });
       }
       if (action.endsWith("/env/configure") || action.endsWith("/project_env/deactivate")) {
@@ -284,7 +296,9 @@ describe("Projects in this environment", () => {
     });
     return {
       request: (action: string) => calls.find((entry) => entry.action.endsWith(`/${action}`))?.request,
-      failDocumentReload: () => { failNextDocument = true; },
+      failDocumentReload: () => {
+        failNextDocument = true;
+      },
     };
   }
 
@@ -293,8 +307,15 @@ describe("Projects in this environment", () => {
     const scope = await panel();
     const entry = projectDocument.projects[0]!;
     const row = within(await scope.findByRole("row", { name: new RegExp(entry.name) }));
-    for (const setting of [entry.database.instances, entry.database.storage, entry.database.cpu, entry.database.memory,
-      entry.database.backup!.cadence, entry.database.backup!.retention, ...Object.keys(entry.apps)]) {
+    for (const setting of [
+      entry.database.instances,
+      entry.database.storage,
+      entry.database.cpu,
+      entry.database.memory,
+      entry.database.backup!.cadence,
+      entry.database.backup!.retention,
+      ...Object.keys(entry.apps),
+    ]) {
       expect(row.getByRole("cell", { name: String(setting) })).toBeTruthy();
     }
     expect(data.request("env/document")).toEqual({ env: projectDocument.env });
@@ -305,7 +326,7 @@ describe("Projects in this environment", () => {
     input(await screen.findByLabelText("Environment name"), projectDocument.env);
     fireEvent.click(screen.getByRole("button", { name: "Open environment" }));
     const scope = await panel();
-    expect((await scope.findByRole("button", { name: "Apply" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(((await scope.findByRole("button", { name: "Apply" })) as HTMLButtonElement).disabled).toBe(true);
     await scope.findByText(/Add a project before applying/);
   });
 
@@ -319,7 +340,12 @@ describe("Projects in this environment", () => {
     expect(screen.queryByRole("option", { name: "billing" })).toBeNull();
     fireEvent.keyDown(choice, { key: "Enter" });
     for (const [label, setting] of Object.entries({
-      Instances: "3", Storage: "30Gi", CPU: "2", Memory: "4Gi", "Backup cadence": "0 0 1 * * *", "Backup retention": "2w",
+      Instances: "3",
+      Storage: "30Gi",
+      CPU: "2",
+      Memory: "4Gi",
+      "Backup cadence": "0 0 1 * * *",
+      "Backup retention": "2w",
     })) {
       input(form.getByLabelText(label), setting);
     }
@@ -328,11 +354,26 @@ describe("Projects in this environment", () => {
     fireEvent.click(form.getByRole("button", { name: "Save project" }));
     await scope.findByRole("row", { name: /widgets/ });
     fireEvent.click(scope.getByRole("button", { name: "Apply" }));
-    await waitFor(() => expect(data.request("env/configure")).toMatchObject({ document: { projects: [
-      projectDocument.projects[0],
-      { name: "widgets", database: { instances: 3, storage: "30Gi", cpu: "2", memory: "4Gi",
-        backup: { cadence: "0 0 1 * * *", retention: "2w" } }, apps: { receiving: {} } },
-    ] } }));
+    await waitFor(() =>
+      expect(data.request("env/configure")).toMatchObject({
+        document: {
+          projects: [
+            projectDocument.projects[0],
+            {
+              name: "widgets",
+              database: {
+                instances: 3,
+                storage: "30Gi",
+                cpu: "2",
+                memory: "4Gi",
+                backup: { cadence: "0 0 1 * * *", retention: "2w" },
+              },
+              apps: { receiving: {} },
+            },
+          ],
+        },
+      }),
+    );
   });
 
   it("applies the whole edited document and observes the environment Job", async () => {
@@ -341,11 +382,11 @@ describe("Projects in this environment", () => {
     const data = setup(initial);
     const scope = await panel();
     const row = within(await scope.findByRole("row", { name: new RegExp(entry.name) }));
-    fireEvent.click(row.getByRole("button", { name: "Edit" }));
+    await projectAction(row, "Edit");
     const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
     input(form.getByLabelText("Storage"), "25Gi");
     fireEvent.click(form.getByRole("button", { name: "Add application" }));
-    const next = within(await form.findByRole("group", { name: `Applications ${Object.keys(entry.apps).length + 1}` }));
+    const next = within(await form.findByRole("group", { name: String(Object.keys(entry.apps).length + 1) }));
     input(next.getByLabelText("Application name"), "audit");
     fireEvent.click(form.getByRole("button", { name: "Save project" }));
     await scope.findByRole("row", { name: /audit/ });
@@ -353,21 +394,32 @@ describe("Projects in this environment", () => {
     const status = within(await scope.findByRole("region", { name: "Operation status" }));
     await status.findByText(/succeeded/);
     expect(data.request("env/configure")).toEqual({
-      env: initial.env, project: entry.name, app: null,
-      document: { ...initial, projects: [{ ...entry, database: { ...entry.database, storage: "25Gi" },
-        apps: { ...entry.apps, audit: {} } }, initial.projects[1]] },
+      env: initial.env,
+      project: entry.name,
+      app: null,
+      document: {
+        ...initial,
+        projects: [
+          { ...entry, database: { ...entry.database, storage: "25Gi" }, apps: { ...entry.apps, audit: {} } },
+          initial.projects[1],
+        ],
+      },
     });
-    expect(data.request("env/operation_status")).toEqual({ env: initial.env, project: entry.name, job: "op-env-project" });
+    expect(data.request("env/operation_status")).toEqual({
+      env: initial.env,
+      project: entry.name,
+      job: "op-env-project",
+    });
   });
 
   it("saves a trimmed client pin for a new application", async () => {
     const data = setup();
     const scope = await panel();
     const entry = projectDocument.projects[0]!;
-    fireEvent.click(await scope.findByRole("button", { name: "Edit" }));
+    await projectAction(scope, "Edit");
     const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
     fireEvent.click(form.getByRole("button", { name: "Add application" }));
-    const row = within(await form.findByRole("group", { name: `Applications ${Object.keys(entry.apps).length + 1}` }));
+    const row = within(await form.findByRole("group", { name: String(Object.keys(entry.apps).length + 1) }));
     const client = { package: "reporting", web: releaseDigest };
     input(row.getByLabelText("Application name"), "reports");
     input(await row.findByLabelText("Client package"), ` ${client.package} `);
@@ -386,7 +438,7 @@ describe("Projects in this environment", () => {
     const scope = await panel();
     const entry = projectDocument.projects[0]!;
     const { client, ...settings } = entry.apps.orders!;
-    fireEvent.click(await scope.findByRole("button", { name: "Edit" }));
+    await projectAction(scope, "Edit");
     const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
     const packageField = form.getByLabelText<HTMLInputElement>("Client package");
     const digestField = form.getByLabelText<HTMLInputElement>("Client release digest");
@@ -408,12 +460,17 @@ describe("Projects in this environment", () => {
   it.each([
     { problem: "blank package", clientPackage: " ", web: releaseDigest, field: "Client package" },
     { problem: "blank digest", clientPackage: "orders", web: " ", field: "Client release digest" },
-    { problem: "uppercase digest", clientPackage: "orders", web: `sha256:${"A".repeat(64)}`, field: "Client release digest" },
+    {
+      problem: "uppercase digest",
+      clientPackage: "orders",
+      web: `sha256:${"A".repeat(64)}`,
+      field: "Client release digest",
+    },
   ])("refuses a client pin with a $problem", async ({ clientPackage, web, field }) => {
     const data = setup();
     const scope = await panel();
     const entry = projectDocument.projects[0]!;
-    fireEvent.click(await scope.findByRole("button", { name: "Edit" }));
+    await projectAction(scope, "Edit");
     const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
     input(form.getByLabelText("Client package"), clientPackage);
     input(await form.findByLabelText("Client release digest"), web);
@@ -438,11 +495,20 @@ describe("Projects in this environment", () => {
   it("removes the project while retaining its data", async () => {
     const data = setup();
     const scope = await panel();
-    fireEvent.click(await scope.findByRole("button", { name: "Remove from environment" }));
-    await waitFor(() => expect(data.request("project_env/deactivate")).toEqual({
-      project: projectDocument.projects[0]!.name, env: projectDocument.env, data: false,
-    }));
-    await waitFor(() => expect(scope.queryByRole("button", { name: "Remove from environment" })).toBeNull());
+    await projectAction(scope, "Remove from environment");
+    const dialog = within(await screen.findByRole("alertdialog"));
+    expect(data.request("project_env/deactivate")).toBeUndefined();
+    fireEvent.click(dialog.getByRole("button", { name: "Remove from environment" }));
+    await waitFor(() =>
+      expect(data.request("project_env/deactivate")).toEqual({
+        project: projectDocument.projects[0]!.name,
+        env: projectDocument.env,
+        data: false,
+      }),
+    );
+    await waitFor(() =>
+      expect(scope.queryByRole("row", { name: new RegExp(projectDocument.projects[0]!.name) })).toBeNull(),
+    );
   });
 
   it("disables Apply after removal until the environment document reloads", async () => {
@@ -454,23 +520,28 @@ describe("Projects in this environment", () => {
     const apply = scope.getByRole<HTMLButtonElement>("button", { name: "Apply" });
     expect(apply.disabled).toBe(false);
     data.failDocumentReload();
-    fireEvent.click(row.getByRole("button", { name: "Remove from environment" }));
+    await projectAction(row, "Remove from environment");
+    const dialog = within(await screen.findByRole("alertdialog"));
+    expect(data.request("project_env/deactivate")).toBeUndefined();
+    fireEvent.click(dialog.getByRole("button", { name: "Remove from environment" }));
     await scope.findByRole("alert");
     expect(apply.disabled).toBe(true);
 
     fireEvent.click(scope.getByRole("button", { name: "Refresh results" }));
     await waitFor(() => expect(apply.disabled).toBe(false));
     fireEvent.click(apply);
-    await waitFor(() => expect(data.request("env/configure")).toMatchObject({
-      document: { projects: [retained] },
-    }));
+    await waitFor(() =>
+      expect(data.request("env/configure")).toMatchObject({
+        document: { projects: [retained] },
+      }),
+    );
   });
 
   it("requires the typed project name to remove the project and delete its data", async () => {
     const data = setup();
     const scope = await panel();
     const name = projectDocument.projects[0]!.name;
-    fireEvent.click(await scope.findByRole("button", { name: "Remove and delete data" }));
+    await projectAction(scope, "Remove and delete data");
     const dialog = within(await screen.findByRole("alertdialog"));
     const confirm = dialog.getByRole<HTMLButtonElement>("button", { name: "Delete data" });
     input(dialog.getByLabelText("Project name"), `${name}-other`);
@@ -479,9 +550,13 @@ describe("Projects in this environment", () => {
     input(dialog.getByLabelText("Project name"), name);
     expect(confirm.disabled).toBe(false);
     fireEvent.click(confirm);
-    await waitFor(() => expect(data.request("project_env/deactivate")).toEqual({
-      project: name, env: projectDocument.env, data: true,
-    }));
+    await waitFor(() =>
+      expect(data.request("project_env/deactivate")).toEqual({
+        project: name,
+        env: projectDocument.env,
+        data: true,
+      }),
+    );
   });
 });
 
@@ -562,7 +637,8 @@ describe("environment operation controls", () => {
           if (fields.includes("app")) expect(scope.textContent).toContain("receiving");
           fireEvent.click(dialog.getByRole("button", { name: /^Confirm / }));
         }
-        await waitFor(() => expect(screen.getByRole("status").textContent).toContain(data.statuses.at(-1)!.state!));
+        const operation = within(await screen.findByRole("region", { name: "Operation status" }));
+        await waitFor(() => expect(operation.getByRole("status").textContent).toContain(data.statuses.at(-1)!.state!));
         const write = data.writes[0]!;
         expect(write.route).toBe(path);
         expect(Object.keys(write.body[0]!).sort()).toEqual(Object.keys(properties).sort());
@@ -627,13 +703,14 @@ describe("environment operation controls", () => {
     const states = ["pending", "running", terminal];
     const data = operationsFixture({ states });
     await openOperation("deploy");
+    const operation = within(await screen.findByRole("region", { name: "Operation status" }));
     for (const state of states) {
       await waitFor(
         () => {
           const observed = data.statuses.find((status) => status.state === state);
           expect(observed).toBeDefined();
           expect(screen.getByLabelText("Log tail").textContent).toBe(observed!.log);
-          expect(screen.getByRole("status").textContent).toContain(state);
+          expect(operation.getByRole("status").textContent).toContain(state);
         },
         { timeout: 3000 },
       );
