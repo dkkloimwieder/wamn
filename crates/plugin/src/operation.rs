@@ -176,7 +176,7 @@ impl OpenOperation {
             .scopes
             .update_existing::<crate::scope_registry::Authority, _>(self.scope(), |record| {
                 record.identity = SessionIdentity::default();
-                record.causation = None;
+                record.workflow_run = None;
                 record.read = false;
                 record.transaction.take()
             });
@@ -645,7 +645,7 @@ async fn invoke_http_write(
         let delivery = postgres
             .scopes
             .read::<scope_registry::Authority, _>(&scope, |record| {
-                record.causation.as_ref().map(|cause| cause.run.clone())
+                record.workflow_run.as_ref().map(|run| run.id.clone())
             })
             .flatten()
             .unwrap_or_default();
@@ -773,9 +773,8 @@ fn authorize_entry(
             identity,
             caller: caller.cloned(),
             registered_operation: grant.as_ref(),
-            causation: Some(wamn_event::Causation {
-                run: delivery.clone(),
-                root: delivery,
+            workflow_run: Some(crate::invocation::WorkflowRun {
+                id: delivery,
                 depth: 0,
             }),
             invocation: Some(
@@ -1089,7 +1088,7 @@ struct SiblingAuthority<'a> {
     entry: InvocationEntry,
     operation: &'a CanonicalName,
     grant: Option<&'a RegisteredOperation>,
-    causation: Option<wamn_event::Causation>,
+    workflow_run: Option<crate::invocation::WorkflowRun>,
     read: bool,
 }
 
@@ -1125,7 +1124,7 @@ impl OperationWorkload {
                 caller: Some(request.caller),
                 context: self.context.as_ref().map(Arc::clone),
                 registered_operation: request.grant,
-                causation: request.causation,
+                workflow_run: request.workflow_run,
                 invocation: Some(ConnectionInvocation {
                     entry: request.entry,
                     package_id: component.package.clone(),
@@ -1147,7 +1146,7 @@ pub struct WorkflowNode<'a> {
     pub operation: &'a CanonicalName,
     pub caller: AuthenticatedCaller,
     pub position: wamn_connection::connection::GraphPosition,
-    pub causation: Option<wamn_event::Causation>,
+    pub workflow_run: Option<crate::invocation::WorkflowRun>,
 }
 
 impl OperationHost {
@@ -1213,7 +1212,7 @@ impl OperationHost {
                 entry: InvocationEntry::Graph(node.position),
                 operation: node.operation,
                 grant: grant.as_ref(),
-                causation: node.causation,
+                workflow_run: node.workflow_run,
                 read: operation.type_ == Some(AppOperationType::Read),
             },
         )?;

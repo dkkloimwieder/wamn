@@ -48,8 +48,6 @@ pub(crate) enum Trigger {
         _entity: IgnoredAny,
         #[serde(rename = "ops")]
         _ops: IgnoredAny,
-        #[serde(rename = "condition")]
-        _condition: Option<IgnoredAny>,
     },
 }
 

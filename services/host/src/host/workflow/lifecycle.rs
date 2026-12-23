@@ -369,15 +369,22 @@ async fn prepare_enable(
         check_path(connection, app, &version.workflow_id, path).await?;
     }
     let enabled = row.enabled().map_err(anyhow::Error::from)?;
-    if let GraphTrigger::DataChange { entity, ops, .. } = checked.entry {
+    if let GraphTrigger::DataChange {
+        package,
+        entity,
+        ops,
+    } = checked.entry
+    {
         let filters = ops
             .iter()
             .map(|op| {
-                wamn_registry::name::event_subject(
+                wamn_event::subject(
                     &app.org,
                     &app.project,
                     &app.env,
-                    &format!("{entity}.{}", op.as_str()),
+                    package,
+                    entity.as_str(),
+                    *op,
                 )
             })
             .collect();

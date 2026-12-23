@@ -37,14 +37,14 @@ const ADMIT_SQL: &str = "
     WITH admitted AS (
         INSERT INTO run (package_id, env, graph_id, graph_version, graph_hash,
           execution_principal_id, execution_role, trigger_source, invoked_by, invoked_by_user_id,
-          idempotency_key, input_json, status, event_source_run_id, event_root_run_id, event_depth)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'running', $13, $14, $15)
+          idempotency_key, input_json, status, event_depth)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'running', $13)
         ON CONFLICT (env, package_id, graph_id, graph_version, trigger_source, idempotency_key)
           WHERE idempotency_key IS NOT NULL DO NOTHING
         RETURNING run_id
     )
     INSERT INTO run_queue (run_id, lease_owner, lease_expires_at, lease_generation)
-    SELECT run_id, $16, clock_timestamp() + ($17::bigint * interval '1 millisecond'), 1
+    SELECT run_id, $14, clock_timestamp() + ($15::bigint * interval '1 millisecond'), 1
       FROM admitted
     RETURNING run_id, lease_generation";
 
@@ -58,7 +58,6 @@ const EXISTING_SQL: &str = "
 struct EventRelation {
     schema: String,
     table: String,
-    oid: sqlx::postgres::types::Oid,
 }
 
 impl PostgresRunStore<'_> {
@@ -84,14 +83,24 @@ impl PostgresRunStore<'_> {
             .bind(run.invoked_by_user_id.copied().map(sqlx::types::Uuid::from))
             .bind(run.idempotency_key)
             .bind(input)
-            .bind(run.source_run)
-            .bind(run.root_run)
             .bind(run.depth)
             .bind(runner)
             .bind(lease_ttl_ms)
             .fetch_optional(&mut *connection)
             .await
-            .map_err(|error| postgres_error("admit and lease workflow run", &error))?;
+            .map_err(|error| {
+                let operation = "admit and lease workflow run";
+                if matches!(run.trigger, RunTrigger::DataChange)
+                    && error
+                        .as_database_error()
+                        .and_then(sqlx::error::DatabaseError::code)
+                        .is_some_and(|code| code.starts_with("23"))
+                {
+                    LeaseError::contract(operation, "data-change row violates a constraint")
+                } else {
+                    postgres_error(operation, &error)
+                }
+            })?;
         if let Some((run_id, generation)) = inserted {
             return Ok(RunAdmitted::Leased { run_id, generation });
         }
@@ -113,66 +122,6 @@ impl PostgresRunStore<'_> {
             Some(run_id) => RunAdmitted::Existing { run_id },
             None => RunAdmitted::Conflict,
         })
-    }
-
-    /// Find the history actor for the CDC row when the source has a history table.
-    pub async fn history_actor(
-        &mut self,
-        envelope: &wamn_event::Envelope,
-    ) -> Result<Option<wamn_identity_protocol::PrincipalId>, LeaseError> {
-        let Some(EventRelation { schema, table, oid }) = self
-            .event_relation(&envelope.package_id, &envelope.entity)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let connection = &mut *self.connection;
-        let quoted_schema = postgres_protocol::escape::escape_identifier(&schema);
-        let history = format!(
-            "{quoted_schema}.{}",
-            postgres_protocol::escape::escape_identifier(&format!("{table}_history"))
-        );
-        let present: bool = sqlx::query("SELECT to_regclass($1) IS NOT NULL")
-            .bind(&history)
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(|error| postgres_error("locate event history", &error))?
-            .get(0);
-        if !present {
-            return Ok(None);
-        }
-        let image = match envelope.op {
-            wamn_package::RowOperation::Delete => &envelope.old,
-            _ => &envelope.new,
-        }
-        .as_ref()
-        .ok_or_else(|| {
-            LeaseError::new(
-                LeaseErrorType::Contract,
-                "read event row key",
-                "event image is absent",
-            )
-        })?;
-        let image = serde_json::to_string(image)
-            .map_err(|error| LeaseError::invalid("encode event row key", error))?;
-        // History stores a full xid8. CDC carries its low 32 bits. Build the
-        // primary key from the same columns and timestamp spelling as history.
-        let table = format!(
-            "{quoted_schema}.{}",
-            postgres_protocol::escape::escape_identifier(&table)
-        );
-        let sql = format!(
-            "WITH image AS (SELECT to_jsonb(jsonb_populate_record(NULL::{table}, $3::text::jsonb)) AS value) SELECT h.changed_by FROM {history} h WHERE h.transaction_id % 4294967296 = $1 AND h.type = $2 AND h.row_key = (SELECT jsonb_object_agg(a.attname, CASE WHEN a.atttypid = 'timestamptz'::regtype AND isfinite((image.value ->> a.attname)::timestamptz) THEN to_jsonb(to_char((image.value ->> a.attname)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')) ELSE image.value -> a.attname END) FROM image, pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) WHERE i.indrelid = $4 AND i.indisprimary) ORDER BY h.position DESC LIMIT 1"
-        );
-        sqlx::query_scalar::<_, Option<sqlx::types::Uuid>>(sqlx::AssertSqlSafe(sql))
-            .bind(i64::from(envelope.txid))
-            .bind(envelope.op.as_str())
-            .bind(&image)
-            .bind(oid)
-            .fetch_optional(&mut *connection)
-            .await
-            .map(|row| row.flatten().map(wamn_identity_protocol::PrincipalId::from))
-            .map_err(|error| postgres_error("read event history actor", &error))
     }
 
     /// A known model can source a new workflow only while its table is published.
@@ -225,7 +174,7 @@ impl PostgresRunStore<'_> {
             let schema: String = row.get(0);
             let quoted_schema = postgres_protocol::escape::escape_identifier(&schema);
             let sql = format!(
-                "SELECT c.oid, c.relname::text FROM {quoted_schema}.{ENTITY_TABLE} m JOIN pg_class c ON c.oid = m.relation_oid WHERE m.package_id = $1 AND m.entity_id = $2 AND c.relname = m.table_name AND c.relnamespace = $3::text::regnamespace"
+                "SELECT c.relname::text FROM {quoted_schema}.{ENTITY_TABLE} m JOIN pg_class c ON c.oid = m.relation_oid WHERE m.package_id = $1 AND m.entity_id = $2 AND c.relname = m.table_name AND c.relnamespace = $3::text::regnamespace"
             );
             let Some(model) = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(package.as_str())
@@ -239,8 +188,7 @@ impl PostgresRunStore<'_> {
             };
             return Ok(Some(EventRelation {
                 schema,
-                table: model.get(1),
-                oid: model.get(0),
+                table: model.get(0),
             }));
         }
         Ok(None)
@@ -510,23 +458,14 @@ fn decode_selected_lease(row: &Row) -> Result<SelectedLease, LeaseError> {
         .parse()
         .map_err(|error| LeaseError::invalid("decode production lease graph hash", error))?;
     let principal = row_value::<sqlx::types::Uuid>(row, 5, "execution principal")?;
-    let mut workflow = AdmittedWorkflow {
+    let workflow = AdmittedWorkflow {
         graph_hash,
         execution_principal_id: wamn_identity_protocol::PrincipalId::from(principal),
         execution_role: row_value(row, 6, "execution role")?,
-        is_workflow_user: row_value(row, 10, "workflow principal match")?,
-        causation: None,
+        is_workflow_user: row_value(row, 9, "workflow principal match")?,
+        depth: u32::try_from(row_value::<Option<i32>>(row, 8, "event depth")?.unwrap_or_default())
+            .map_err(|error| LeaseError::invalid("decode event depth", error))?,
     };
-    let root: Option<String> = row_value(row, 8, "event root")?;
-    let depth: Option<i32> = row_value(row, 9, "event depth")?;
-    if let (Some(root), Some(depth)) = (root, depth) {
-        workflow.causation = Some(wamn_event::Causation {
-            run: run_id.clone(),
-            root,
-            depth: u32::try_from(depth)
-                .map_err(|error| LeaseError::invalid("decode event depth", error))?,
-        });
-    }
     Ok(SelectedLease {
         run_id,
         input_json: row_value(row, 1, "input")?,

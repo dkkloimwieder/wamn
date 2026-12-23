@@ -28,8 +28,6 @@ pub enum GraphTrigger {
         package: wamn_package::PackageName,
         entity: CanonicalName,
         ops: Vec<RowOperation>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        condition: Option<String>,
     },
 }
 

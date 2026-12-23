@@ -19,8 +19,6 @@ use anyhow::Context as _;
 use tokio::time::Instant;
 use wamn_app::app_config::AppConfig;
 use wamn_engine::operation::WamnOperation;
-use wamn_event::Causation;
-use wamn_event::matching::Conditions;
 use wamn_identity_protocol::PrincipalId;
 use wamn_plugin::OperationHost;
 use wamn_registry::resource_names::INGRESS_COMPONENT;
@@ -66,7 +64,6 @@ struct Workload {
     entry: DispatchTarget,
     runner: String,
     authorities: Mutex<HashMap<String, AuthorityEntry>>,
-    conditions: Conditions,
 }
 
 struct AuthorityEntry {
@@ -85,7 +82,7 @@ struct Authority {
     generation: Option<i64>,
     request_deadline: Option<Instant>,
     responded: AtomicBool,
-    causation: Option<Causation>,
+    depth: u32,
 }
 
 impl std::fmt::Debug for Workflow {
@@ -232,7 +229,6 @@ impl HostPlugin for Workflow {
                     entry,
                     runner: uuid::Uuid::new_v4().to_string(),
                     authorities: Mutex::default(),
-                    conditions: Conditions::default(),
                 }),
             );
         Ok(())

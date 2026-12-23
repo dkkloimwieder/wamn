@@ -8,8 +8,14 @@ use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::{ReleaseContext, Scope};
 use wamn_engine::invocation_scope::{InvocationScopes, ScopeLifetime};
 use wamn_engine::invocation_trace::InvocationTrace;
-use wamn_event::Causation;
 use wamn_postgres::SessionIdentity;
+
+/// Workflow execution identity within the host.
+#[derive(Debug, Clone)]
+pub struct WorkflowRun {
+    pub id: String,
+    pub depth: u32,
+}
 
 /// An admitted call retains this owner through commit, replay and result signing.
 #[derive(Debug)]
@@ -26,7 +32,7 @@ pub struct InvocationRequest<'a> {
     pub context: Option<Arc<ReleaseContext>>,
     pub caller: Option<AuthenticatedCaller>,
     pub registered_operation: Option<&'a wamn_package::registered_operation::RegisteredOperation>,
-    pub causation: Option<Causation>,
+    pub workflow_run: Option<WorkflowRun>,
     pub invocation: Option<ConnectionInvocation>,
     pub read: bool,
 }
@@ -43,7 +49,7 @@ impl AuthorizedInvocation {
             context,
             caller,
             registered_operation,
-            causation,
+            workflow_run,
             invocation,
             read,
         } = request;
@@ -58,7 +64,7 @@ impl AuthorizedInvocation {
         let principal = identity.user_id;
         let mut authorities: Vec<Box<dyn Any + Send + Sync>> = vec![Box::new(Authority {
             identity,
-            causation,
+            workflow_run,
             read,
             ..Authority::default()
         })];

@@ -1,6 +1,6 @@
 //! Native dispatch into the workflow service's entry exports.
 
-use super::admission::{Admission, Delivery, wit_definition};
+use super::admission::{Admission, Delivery, admit, wit_definition};
 use super::bindings::{Service, exports::wamn::workflow::entry};
 use super::{Authority, Refusal, SharedCtx, Workflow, storage_error, wit_run};
 use serde_json::Value;
@@ -78,23 +78,24 @@ impl Workflow {
             let key = uuid::Uuid::new_v4().to_string();
             if checked.can_write {
                 let role = String::from(role);
-                let Admission::Leased(mut admitted) = workload
-                    .admit(
-                        connection,
-                        definition,
-                        Delivery {
-                            trigger: RunTrigger::Request,
-                            invoked_by: "request",
-                            principal,
-                            is_workflow_user,
-                            role: &role,
-                            invoker: Some(request.caller.principal_id()),
-                            key: &key,
-                            input: &request.input,
-                            parent: None,
-                        },
-                    )
-                    .await?
+                let Admission::Leased(mut admitted) = admit(
+                    app,
+                    &workload.runner,
+                    connection,
+                    definition,
+                    Delivery {
+                        trigger: RunTrigger::Request,
+                        invoked_by: "request",
+                        principal,
+                        is_workflow_user,
+                        role: &role,
+                        invoker: Some(request.caller.principal_id()),
+                        key: &key,
+                        input: &request.input,
+                        depth: None,
+                    },
+                )
+                .await?
                 else {
                     return Err(LeaseError::contract(
                         "admit Request workflow",
@@ -115,7 +116,7 @@ impl Workflow {
                 generation: None,
                 request_deadline: Some(request.deadline),
                 responded: AtomicBool::new(false),
-                causation: None,
+                depth: 0,
             };
             Ok(Ok(Some(Prepared::Inline {
                 authority: Arc::new(authority),
@@ -201,23 +202,24 @@ impl Workflow {
             };
             let role = String::from(role);
             Ok(Ok(Some(
-                workload
-                    .admit(
-                        connection,
-                        definition,
-                        Delivery {
-                            trigger: RunTrigger::RunNow,
-                            invoked_by: "manual",
-                            principal,
-                            is_workflow_user: principal == workflow_principal,
-                            role: &role,
-                            invoker: Some(request.caller.principal_id()),
-                            key: request.idempotency_key,
-                            input: request.input,
-                            parent: None,
-                        },
-                    )
-                    .await?,
+                admit(
+                    app,
+                    &workload.runner,
+                    connection,
+                    definition,
+                    Delivery {
+                        trigger: RunTrigger::RunNow,
+                        invoked_by: "manual",
+                        principal,
+                        is_workflow_user: principal == workflow_principal,
+                        role: &role,
+                        invoker: Some(request.caller.principal_id()),
+                        key: request.idempotency_key,
+                        input: request.input,
+                        depth: None,
+                    },
+                )
+                .await?,
             )))
         })
         .await

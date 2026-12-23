@@ -15,7 +15,7 @@ pub enum LeaseErrorType {
 
 /// A lease failure with its operation and source.
 pub struct LeaseError {
-    type_: LeaseErrorType,
+    pub type_: LeaseErrorType,
     operation: &'static str,
     detail: String,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
@@ -210,8 +210,6 @@ pub struct RunAdmission<'a> {
     pub invoked_by_user_id: Option<&'a wamn_identity_protocol::PrincipalId>,
     pub idempotency_key: &'a str,
     pub input: &'a serde_json::Value,
-    pub source_run: Option<&'a str>,
-    pub root_run: Option<&'a str>,
     pub depth: Option<i32>,
 }
 
@@ -247,7 +245,7 @@ pub struct AdmittedWorkflow {
     pub execution_principal_id: wamn_identity_protocol::PrincipalId,
     pub execution_role: String,
     pub is_workflow_user: bool,
-    pub causation: Option<wamn_event::Causation>,
+    pub depth: u32,
 }
 
 /// The composed outcome of one lease transaction, decided before COMMIT.

@@ -113,13 +113,6 @@ impl Workflow {
                 deadline_ms: Some(super::entry::remaining_ms(deadline)),
                 config: request.config_json,
             };
-            let causation = authority.causation.clone().or_else(|| {
-                Some(wamn_event::Causation {
-                    run: authority.delivery.clone(),
-                    root: authority.delivery.clone(),
-                    depth: 0,
-                })
-            });
             let sibling = request.sibling.as_str();
             let outcome = self
                 .postgres
@@ -138,7 +131,10 @@ impl Workflow {
                             occurrence: request.occurrence,
                             configuration: Arc::new(config),
                         },
-                        causation,
+                        workflow_run: Some(wamn_plugin::invocation::WorkflowRun {
+                            id: authority.delivery.clone(),
+                            depth: authority.depth,
+                        }),
                     },
                     request.input_json,
                     deadline,

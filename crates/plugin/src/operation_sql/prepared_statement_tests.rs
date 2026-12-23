@@ -70,7 +70,7 @@ impl GuestPool {
             ConnectionGuard::new(connection),
             identity,
             false,
-            None,
+            0,
             TIMEOUT_MS,
             &self.statements,
             None,

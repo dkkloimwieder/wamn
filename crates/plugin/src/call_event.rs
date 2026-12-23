@@ -52,7 +52,7 @@ impl CallContext {
                 (
                     app,
                     id.user_id,
-                    record.causation.as_ref().map(|cause| cause.run.clone()),
+                    record.workflow_run.as_ref().map(|run| run.id.clone()),
                 )
             })
             .unwrap_or_default();

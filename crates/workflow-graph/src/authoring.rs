@@ -53,7 +53,6 @@ pub fn check<'a>(
             package,
             entity,
             ops,
-            condition,
         } => {
             if ![package.as_str(), entity.as_str()]
                 .into_iter()
@@ -69,10 +68,6 @@ pub fn check<'a>(
                 return Err(invalid(
                     "data-change workflow needs a source and distinct row operations",
                 ));
-            }
-            if let Some(condition) = condition {
-                wamn_event::matching::validate_condition(condition)
-                    .map_err(|error| invalid(format!("invalid data-change condition: {error}")))?;
             }
         }
     }
