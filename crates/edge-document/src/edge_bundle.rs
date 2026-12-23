@@ -6,6 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use wamn_package::{
+    ComponentConnection, ComponentConnectionAlias, ComponentConnectionType, PackageName,
+    canonical_name::CanonicalName,
+};
 
 /// The bundle file name inside a release bundle directory.
 pub const BUNDLE_FILE_NAME: &str = "edge-release.json";
@@ -36,4 +40,29 @@ pub fn local_component_path(
     digest: &wamn_digest::Digest,
 ) -> std::path::PathBuf {
     directory.join(format!("{}.wasm", digest.hex()))
+}
+
+/// Resolve the static alias and read-only flag before looking up device settings.
+pub fn connection_binding<'a>(
+    package: &PackageName,
+    requirement: &'a ComponentConnection,
+    loop_connection: Option<&str>,
+) -> Result<(&'a CanonicalName, bool), String> {
+    let name = match &requirement.store_alias {
+        ComponentConnectionAlias::Name(name) => name,
+        ComponentConnectionAlias::Configuration { parameter } => {
+            return Err(format!("configured connection {parameter} is unsupported"));
+        }
+    };
+    if loop_connection == Some(name.as_str()) {
+        return Err(format!("connection {name} is reserved for the device loop"));
+    }
+    let read_only = requirement
+        .mode
+        .read_only(package, name)
+        .ok_or_else(|| format!("invalid mode for connection {name}"))?;
+    if requirement.requirement_type == ComponentConnectionType::Device && read_only {
+        return Err(format!("device connection {name} requires mode write"));
+    }
+    Ok((name, read_only))
 }

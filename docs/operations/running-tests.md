@@ -85,7 +85,7 @@ A changed file selects its owner.
 A selected package also selects its normal and build dependents, transitively.
 Then each package with a development dependency on a selected package is also selected.
 Dependents count across both workspaces.
-If selection includes the device guest, it also includes `wamn-edge` for the bundle digest test.
+Selecting the device guest or `xtask` also selects `wamn-edge` because its tests load the prepared bundle. Changes to `wamn-release` select `xtask` through Cargo.
 
 A change to a `Cargo.toml` or a `Cargo.lock` selects every package of its workspace.
 Any other file that no package owns selects every package in both workspaces.
@@ -271,14 +271,14 @@ Secret-redaction checks search for the actual supplied secret. Payload round tri
 
 ## Local application business tests
 
-The edge application tests in `wamn-edge` use the committed edge bundle. [Edge bundle fixture](../../services/edge/tests/fixtures/edge-device)
+`cargo xtask prepare-tests` builds `packages/target/wamn/edge-device` from the [device package](../../packages/fixtures/edge_device/README.md) and its grants for `wamn-edge` and the `edge_https` journey.
 The [format 4 bundle](../architecture/components.md#edge-bundle) contains the `edge_device` guest, serving manifest, role grants and `edge-release.json`.
-After `cargo xtask prepare-tests`, compare the guest and its declarations with the prepared build.
 For `http_write`, set `WAMN_NATIVE_C_NATS_BIN` to the NATS server executable.
 The `platform` test uses Docker. The signed ingress route test in `wamn-plugin` reads the prepared `wasm32-wasip2/release/ingress.wasm`.
 
 ```bash
-cargo test -p wamn-edge --test bundle
+cargo test -p wamn-cli --test edge_bundle
+cargo test -p wamn-edge --lib --test device --test store_and_forward
 cargo test -p wamn-edge --test http_write -- --include-ignored
 cargo test -p wamn-edge --test platform -- --ignored
 cargo test -p wamn-plugin --test signed_route

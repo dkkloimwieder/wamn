@@ -76,6 +76,18 @@ pub(super) async fn run(root: &Path) -> Result<()> {
             .with_context(|| format!("build application {}", source.package().id))?;
         let id = result.package.id;
         let output = package_output(&output_root, &id);
+        if id.as_str() == "edge_device" {
+            let bundle = output_root.join("edge-device");
+            if bundle.exists() {
+                fs::remove_dir_all(&bundle)?;
+            }
+            wamn_release::release_package::edge_bundle::write(
+                &wamn_component_admission::EngineComponentAdmission,
+                &output,
+                &source.root().join("grants.yaml"),
+                &bundle,
+            )?;
+        }
         if id.as_str() == "https" {
             crate::https_values::https_values(&output)?;
         }

@@ -80,3 +80,34 @@ pub fn eject(args: EjectArgs) -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Build one package for an edge device.
+#[derive(Debug, clap::Args)]
+pub struct EdgeBundleArgs {
+    package: PathBuf,
+    /// YAML map from role names to package operations.
+    #[arg(long)]
+    grants: PathBuf,
+    /// New bundle directory.
+    #[arg(long)]
+    output: PathBuf,
+}
+
+/// Build the package and print the bundle location and pinned digest.
+pub async fn edge_bundle(args: EdgeBundleArgs) -> anyhow::Result<()> {
+    let root = default_output_root(&args.package);
+    let built = build_package(&BuildRequest::new(
+        &args.package,
+        &root,
+        DescribeMode::Cached,
+    ))
+    .await?;
+    let digest = wamn_release::release_package::edge_bundle::write(
+        &wamn_component_admission::EngineComponentAdmission,
+        &package_output(&root, &built.package.id),
+        &args.grants,
+        &args.output,
+    )?;
+    println!("{}\n{digest}", args.output.display());
+    Ok(())
+}

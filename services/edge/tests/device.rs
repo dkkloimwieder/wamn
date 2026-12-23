@@ -1,6 +1,6 @@
 //! The device loop reads frames from a pseudo-terminal and stores one request per accepted frame.
 //!
-//! `support::bundle` copies the committed bundle fixture.
+//! `support::bundle` copies the prepared bundle fixture.
 
 mod support;
 

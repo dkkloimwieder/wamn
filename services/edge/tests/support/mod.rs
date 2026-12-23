@@ -1,5 +1,7 @@
 //! Shared fixtures for tests that run the edge.
 
+mod bundle;
+pub use bundle::copy_bundle;
 mod pty;
 pub use pty::pseudo_terminal;
 use std::path::{Path, PathBuf};
@@ -8,9 +10,7 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
-use wamn_digest::bytes_sha256;
 use wamn_edge::read_status;
-use wamn_edge_document::edge_bundle::BUNDLE_FILE_NAME;
 
 pub const ATTACHMENT: &str = "reading-send-http";
 /// The role of the local device caller.
@@ -30,17 +30,6 @@ pub fn bundle(test: &str) -> (PathBuf, wamn_digest::Digest) {
     std::fs::create_dir_all(&directory).expect("create the bundle directory");
     let digest = copy_bundle(&directory);
     (directory, digest)
-}
-
-/// Copy the committed bundle into an existing directory and return its digest.
-pub fn copy_bundle(directory: &Path) -> wamn_digest::Digest {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/edge-device");
-    for entry in std::fs::read_dir(source).expect("read the bundle directory") {
-        let entry = entry.expect("read a bundle entry");
-        std::fs::copy(entry.path(), directory.join(entry.file_name())).expect("copy a bundle file");
-    }
-    let bundle = std::fs::read(directory.join(BUNDLE_FILE_NAME)).expect("read the bundle");
-    bytes_sha256(&bundle)
 }
 
 /// The longest wait for one step of the child.

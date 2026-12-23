@@ -18,7 +18,7 @@ mod attachments;
 mod package_sources;
 
 pub use attachments::merge_package_attachment_documents;
-use attachments::plan::resolve_owned_route_methods;
+pub(crate) use attachments::plan::resolve_owned_route_methods;
 pub use package_sources::route_contracts;
 
 pub const ROUTE_CONTRACT_REFUSAL: &str = "route-contract-refused";
