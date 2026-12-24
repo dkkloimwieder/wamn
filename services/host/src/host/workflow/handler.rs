@@ -12,8 +12,8 @@ pub(super) struct Subscription<'a> {
     pub(super) name: String,
     component: &'a AppComponent,
     pub(super) operation: &'a CanonicalName,
-    handler: &'a AppHandler,
-    topic: &'a EventTopic,
+    pub(super) handler: &'a AppHandler,
+    pub(super) topic: &'a EventTopic,
 }
 
 pub(super) fn subscriptions(app: &AppConfig) -> impl Iterator<Item = Subscription<'_>> {
@@ -64,8 +64,8 @@ impl Workflow {
             };
             match ensure.await {
                 Ok(consumer) => consumers.push(consumer),
-                Err(_) => {
-                    tracing::error!(handler = %subscription.operation, %filter, "handler consumer unavailable");
+                Err(error) => {
+                    tracing::error!(?error, handler = %subscription.operation, %filter, "handler consumer unavailable");
                 }
             }
         }
@@ -79,7 +79,7 @@ impl Workflow {
         subject: &str,
         message_ids: &[String],
         body: Vec<u8>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), delivery::Failure> {
         let deadline = Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
         let app = &workload.app;
         let (SourceEvent::Cdc(event), id) = delivery::verify(app, &body, subject, message_ids)?;
@@ -87,7 +87,7 @@ impl Workflow {
             .topic
             .matches(&event.package_id, &event.entity, event.op)
         {
-            return Err(Refusal::InvalidInput("event outside handler topic".into()));
+            return Err(Refusal::InvalidInput("event outside handler topic".into()).into());
         }
         let input = EventInput {
             message_id: id.as_str().into(),
@@ -96,6 +96,7 @@ impl Workflow {
             body: String::from_utf8(body)
                 .map_err(|_| Refusal::InvalidInput("invalid event text".into()))?,
         };
+        let mut committing = false;
         let invoke = async {
             let binding = self
                 .operations
@@ -137,10 +138,19 @@ impl Workflow {
                     },
                     &binding,
                     deadline,
-                    || self.drain.admit_commit(),
+                    || {
+                        let permission = self.drain.admit_commit()?;
+                        committing = true;
+                        Some(permission)
+                    },
                 )
                 .await
-                .map_err(|_| Refusal::Unavailable)
+                .map_err(|failure| match failure {
+                    wamn_plugin::HandlerFailure::Invocation if Instant::now() >= deadline => {
+                        Refusal::DeadlineElapsed.into()
+                    }
+                    other => delivery::Failure::Handler(other),
+                })
         };
         tokio::time::timeout_at(
             deadline,
@@ -148,6 +158,12 @@ impl Workflow {
                 .instrument(tracing::info_span!("wamn.handler", handler = %subscription.operation)),
         )
         .await
-        .unwrap_or(Err(Refusal::DeadlineElapsed))
+        .unwrap_or_else(|_| {
+            Err(if committing {
+                delivery::Failure::Handler(wamn_plugin::HandlerFailure::UnknownCommit)
+            } else {
+                Refusal::DeadlineElapsed.into()
+            })
+        })
     }
 }

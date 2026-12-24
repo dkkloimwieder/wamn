@@ -183,3 +183,6 @@ fn consumer_missing(error: &jetstream::stream::ConsumerError) -> bool {
             if matches!(error.error_code(), ErrorCode::CONSUMER_NOT_FOUND | ErrorCode::STREAM_NOT_FOUND)
     )
 }
+
+#[cfg(test)]
+mod handlers;

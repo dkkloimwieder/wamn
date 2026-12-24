@@ -11,10 +11,10 @@ const MAX_MESSAGE_ID: usize =
     3 + 6 + 2 * wamn_registry::identifiers::MAX_PROJECT_ID_LEN + 3 * 20 + 10;
 
 /// A successful final attempt is accepted. Later deliveries never start work.
-pub(super) fn start(count: u64, service: super::BoundService) -> super::BoundService {
+pub(super) fn start(count: u64, service: super::BoundService) -> super::BoundService<Failure> {
     let (plugin, workload) = service?;
     if count > MAX_DELIVERIES || plugin.drain.is_draining() {
-        return Err(Refusal::Unavailable);
+        return Err(Failure::Handler(wamn_plugin::HandlerFailure::Stopping));
     }
     Ok((plugin, workload))
 }
@@ -50,29 +50,74 @@ pub(super) fn verify(
     Ok((event, id))
 }
 
+pub(super) enum Failure {
+    Admission(Refusal),
+    Handler(wamn_plugin::HandlerFailure),
+}
+
+impl From<Refusal> for Failure {
+    fn from(value: Refusal) -> Self {
+        Self::Admission(value)
+    }
+}
+
 pub(super) fn reject(
     count: u64,
-    failure: &Refusal,
+    failure: &Failure,
     target: &str,
     subject: &str,
     message_ids: &[String],
 ) -> Rejection {
-    let reason = match failure {
-        Refusal::InvalidInput(reason) => reason.as_str(),
-        Refusal::IdempotencyConflict => "idempotency conflict",
-        _ if count >= MAX_DELIVERIES => "delivery limit reached",
-        _ => {
-            let delay = 500_u64 << count.saturating_sub(1);
-            return Rejection::RetryAfterMs(delay.min(60_000));
-        }
-    };
+    use Failure::{Admission, Handler};
+    use wamn_plugin::HandlerFailure as H;
     let target = target.chars().take(MAX_NAME).collect::<String>();
+    let mut node_error = None;
+    let reason = match failure {
+        _ if count > MAX_DELIVERIES => "delivery limit exceeded",
+        Admission(Refusal::InvalidInput(reason)) => reason.as_str(),
+        Admission(Refusal::IdempotencyConflict) | Handler(H::Conflict) => "idempotency conflict",
+        Admission(Refusal::ActiveRoleRequired) => "role not active",
+        Admission(Refusal::InvalidAuthority) | Handler(H::Binding) => "invalid authority",
+        Admission(Refusal::PermissionDenied) => "permission denied",
+        Admission(Refusal::LeaseLost) => "lease lost",
+        Admission(Refusal::DeadlineElapsed) => "deadline elapsed",
+        Admission(Refusal::Unavailable) | Handler(H::Database) => "database unavailable",
+        Handler(H::Invocation) => "handler invocation failed",
+        Handler(H::Guest(name)) => {
+            node_error = Some(*name);
+            "handler returned an error"
+        }
+        Handler(H::Stopping) => "host stopping",
+        Handler(H::ClaimOpen) => "claim still open",
+        Handler(H::UnknownCommit) => "commit outcome unknown",
+        Handler(H::RolledBack) => "commit rolled back",
+    };
+    if count <= MAX_DELIVERIES {
+        tracing::warn!(
+            ?target,
+            count,
+            reason,
+            node_error,
+            "Data change attempt failed"
+        );
+    }
+    if count < MAX_DELIVERIES
+        && !matches!(
+            failure,
+            Admission(Refusal::InvalidInput(_) | Refusal::IdempotencyConflict)
+        )
+    {
+        let delay = 500_u64 << count.saturating_sub(1);
+        return Rejection::RetryAfterMs(delay.min(60_000));
+    }
     let subject = subject.chars().take(MAX_NAME).collect::<String>();
     let message_id = message_ids
         .first()
         .map(|id| id.chars().take(MAX_MESSAGE_ID).collect::<String>());
     tracing::error!(
         reason,
+        node_error,
+        count,
         ?target,
         ?subject,
         ?message_id,
@@ -95,7 +140,7 @@ mod tests {
             Refusal::DeadlineElapsed,
         ] {
             assert!(matches!(
-                reject(1, &failure, "workflow", "subject", &[]),
+                reject(1, &failure.into(), "workflow", "subject", &[]),
                 Rejection::RetryAfterMs(500)
             ));
         }
@@ -115,7 +160,7 @@ mod tests {
             (31, 60000),
         ] {
             assert!(
-                matches!(reject(count, &Refusal::Unavailable, "workflow", "subject", &[]),
+                matches!(reject(count, &Refusal::Unavailable.into(), "workflow", "subject", &[]),
                 Rejection::RetryAfterMs(ms) if ms == expected)
             );
         }
@@ -126,7 +171,7 @@ mod tests {
             (33, Refusal::Unavailable),
         ] {
             assert!(matches!(
-                reject(count, &failure, "workflow", "subject", &[]),
+                reject(count, &failure.into(), "workflow", "subject", &[]),
                 Rejection::End
             ));
         }

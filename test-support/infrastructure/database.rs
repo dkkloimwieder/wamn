@@ -3,6 +3,12 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
+use wamn_identity_protocol::AuthorityClass;
+use wamn_postgres::{
+    ClassCredentials, CredentialProvider, ProjectConfig, ResolvedCredential, WamnPostgres,
+};
+use wamn_registry::{ProjectEnvKey, ProjectId};
 
 use anyhow::{Context as _, Result};
 use postgres_protocol::escape::{escape_identifier, escape_literal};
@@ -285,6 +291,43 @@ pub struct Project {
     pub database: String,
     /// The extensions that the rendered Database resources declare.
     pub extensions: Vec<String>,
+}
+
+// The private test server listens on a local port.
+struct LocalProject(ProjectConfig);
+
+#[async_trait::async_trait]
+impl CredentialProvider for LocalProject {
+    async fn resolve(
+        &self,
+        _: &ProjectId,
+        class: AuthorityClass,
+        _: Option<&ProjectEnvKey>,
+    ) -> anyhow::Result<Option<ResolvedCredential>> {
+        Ok(self.0.select(class))
+    }
+}
+
+/// Open host pools against a private test server on its mapped port.
+pub fn local_store(db: &Project) -> anyhow::Result<WamnPostgres> {
+    let credentials = ClassCredentials::default()
+        .with_class(
+            AuthorityClass::GuestSql,
+            db.login_url(WorkloadRoleFamily::App.login_name())?,
+        )
+        .with_class(
+            AuthorityClass::Platform,
+            db.login_url(WorkloadRoleFamily::Platform.login_name())?,
+        );
+    Ok(WamnPostgres::with_provider(Arc::new(LocalProject(
+        ProjectConfig {
+            credentials,
+            guest_pool_max_size: 1,
+            platform_pool_max_size: 1,
+            wait_timeout_ms: 5000,
+            statement_timeout_ms: 5000,
+        },
+    ))))
 }
 
 impl Project {

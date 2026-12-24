@@ -265,7 +265,7 @@ async fn data_change(
             {
                 invalid("invalid stored workflow contract")
             }
-            _ => Refusal::from(error),
+            _ => Refusal::Unavailable,
         })?;
     match result {
         Some(Admission::Leased(run)) => Ok(Some(*run)),
@@ -514,7 +514,15 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
         )
         .await
         .map(|run| run.map(|run| run.issue(&workload)))
-        .map_err(reject))
+        .map_err(|error| {
+            reject(
+                if plugin.drain.is_draining() && matches!(error, Refusal::Unavailable) {
+                    delivery::Failure::Handler(wamn_plugin::HandlerFailure::Stopping)
+                } else {
+                    error.into()
+                },
+            )
+        }))
     }
 
     async fn handler_consumers(
@@ -549,7 +557,7 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
         else {
             return Ok(Err(reject(
                 &message.consumer,
-                Refusal::InvalidInput("unknown handler consumer".into()),
+                Refusal::InvalidInput("unknown handler consumer".into()).into(),
             )));
         };
         Ok(plugin

@@ -9,6 +9,7 @@ license.workspace = true
 path = "lib.rs"
 
 [dependencies]
+async-trait.workspace = true
 wamn-identity-protocol.workspace = true
 
 wamn-postgres.workspace = true

@@ -1315,7 +1315,7 @@ impl OperationHost {
 }
 
 #[cfg(test)]
-pub(crate) mod capture_tests;
+mod capture_tests;
 
 /// A handler selected from the pulling service's application.
 #[derive(Debug)]
@@ -1328,6 +1328,20 @@ pub struct EventHandler<'a> {
     pub input: wamn_engine::operation::EventInput,
 }
 
+/// Host diagnostics for a delivery. Guest payloads stay in the engine.
+#[derive(Debug)]
+pub enum HandlerFailure {
+    Binding,
+    Database,
+    ClaimOpen,
+    Conflict,
+    Invocation,
+    Guest(&'static str),
+    Stopping,
+    RolledBack,
+    UnknownCommit,
+}
+
 impl OperationHost {
     /// Keep the claim and every SQL call in the same transaction until settlement.
     pub async fn dispatch_event_handler<G: Send>(
@@ -1336,33 +1350,38 @@ impl OperationHost {
         binding: &OperationBinding,
         deadline: tokio::time::Instant,
         admit_commit: impl FnOnce() -> Option<G> + Send,
-    ) -> anyhow::Result<()> {
-        let facts = self.sibling_workload(handler.route)?;
+    ) -> Result<(), HandlerFailure> {
+        use HandlerFailure as Failure;
+        let facts = self
+            .sibling_workload(handler.route)
+            .map_err(|_| Failure::Binding)?;
         let component = facts
             .app
             .components
             .iter()
             .find(|component| std::ptr::eq(*component, handler.component))
-            .context("handler workload changed")?;
+            .ok_or(Failure::Binding)?;
         let operation = component
             .operations
             .get(handler.operation)
             .filter(|op| op.handler.is_some())
-            .context("handler export missing")?;
-        let authority = facts.enter_sibling(
-            self,
-            handler.route,
-            component,
-            SiblingAuthority {
-                caller: handler.caller,
-                entry: InvocationEntry::Handler,
-                operation: handler.operation,
-                grant: None,
-                workflow_run: None,
-                depth: handler.depth,
-                read: false,
-            },
-        )?;
+            .ok_or(Failure::Binding)?;
+        let authority = facts
+            .enter_sibling(
+                self,
+                handler.route,
+                component,
+                SiblingAuthority {
+                    caller: handler.caller,
+                    entry: InvocationEntry::Handler,
+                    operation: handler.operation,
+                    grant: None,
+                    workflow_run: None,
+                    depth: handler.depth,
+                    read: false,
+                },
+            )
+            .map_err(|_| Failure::Binding)?;
         let scope = authority.id();
         let transaction = if operation.host_transaction {
             let key = handler.input.message_id.as_str();
@@ -1373,16 +1392,23 @@ impl OperationHost {
             };
             let (transaction, claim) = self
                 .begin_claimed_transaction(scope, request, Some("null".into()), &mut false)
-                .await?;
+                .await
+                .map_err(|_| Failure::Database)?;
             if !matches!(claim, Claim::New) {
-                transaction.rollback().await?;
-                anyhow::ensure!(
-                    matches!(claim, Claim::Finished(_)),
-                    "handler claim unavailable"
-                );
-                return Ok(());
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|_| Failure::Database)?;
+                return match claim {
+                    Claim::Finished(_) => Ok(()),
+                    Claim::Conflict => Err(Failure::Conflict),
+                    Claim::OutcomeUnknown => Err(Failure::UnknownCommit),
+                    Claim::InProgress => Err(Failure::ClaimOpen),
+                    Claim::New => unreachable!(),
+                };
             }
-            scope_registry::bind_operation_transaction(&self.scopes, scope, &transaction)?;
+            scope_registry::bind_operation_transaction(&self.scopes, scope, &transaction)
+                .map_err(|_| Failure::Binding)?;
             Some(transaction)
         } else {
             None
@@ -1396,19 +1422,28 @@ impl OperationHost {
                 handler.input,
                 deadline,
             )
-            .await;
+            .await
+            .map_err(|_| Failure::Invocation)
+            .and_then(|failure| failure.map_or(Ok(()), |name| Err(Failure::Guest(name))));
         if let Some(transaction) = transaction {
             scope_registry::revoke_operation_transaction(&self.scopes, scope);
-            if matches!(result, Ok(true))
+            if result.is_ok()
                 && let Some(_permission) = admit_commit()
             {
-                transaction.commit(self.scopes.execution(scope)).await?;
-                return Ok(());
+                return transaction
+                    .commit(self.scopes.execution(scope))
+                    .await
+                    .map_err(|error| match error {
+                        PgCommitFailure::RolledBack(_) => Failure::RolledBack,
+                        PgCommitFailure::Uncertain(_) => Failure::UnknownCommit,
+                    });
             }
-            transaction.rollback().await?;
-            anyhow::bail!("handler transaction rolled back");
+            transaction
+                .rollback()
+                .await
+                .map_err(|_| Failure::Database)?;
+            return result.and(Err(Failure::Stopping));
         }
-        anyhow::ensure!(result?, "handler failed");
-        Ok(())
+        result
     }
 }

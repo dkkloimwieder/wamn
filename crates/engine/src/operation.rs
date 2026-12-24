@@ -442,7 +442,7 @@ impl std::fmt::Debug for EventInput {
 }
 
 struct HandlerInvocation {
-    call: ScopedCall<bool>,
+    call: ScopedCall<Option<&'static str>>,
     operation: CanonicalName,
     input: EventInput,
 }
@@ -456,7 +456,7 @@ impl OperationBinding {
         operation: CanonicalName,
         input: EventInput,
         deadline: Instant,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<&'static str>> {
         self.target(sibling)?
             .call(scopes, scope, deadline, move |call| HandlerInvocation {
                 call,
@@ -516,9 +516,26 @@ impl GuestCall for HandlerInvocation {
                 )
                 .await
                 .context("handler invocation ended")??;
-            let success = matches!(results[0], Val::Result(Ok(None)));
-            result.send(accessor, success)?;
-            Ok((!success).then_some("handler"))
+            // Only WIT case names may leave the invocation.
+            let failure = match &results[0] {
+                Val::Result(Ok(None)) => None,
+                Val::Result(Err(Some(error))) => {
+                    let Val::Variant(name, _) = error.as_ref() else {
+                        anyhow::bail!("invalid handler error");
+                    };
+                    Some(match name.as_str() {
+                        "invalid-input" => "invalid-input",
+                        "terminal" => "terminal",
+                        "retryable" => "retryable",
+                        "rate-limited" => "rate-limited",
+                        "cancelled" => "cancelled",
+                        _ => anyhow::bail!("unknown handler error"),
+                    })
+                }
+                _ => anyhow::bail!("invalid handler result"),
+            };
+            result.send(accessor, failure)?;
+            Ok(failure)
         }))
     }
 }

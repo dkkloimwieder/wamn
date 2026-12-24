@@ -50,6 +50,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "
 tracing = { workspace = true }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
+wamn-env.workspace = true
+wamn-component-admission.workspace = true
+wamn-release.workspace = true
 hyper-util = { workspace = true, features = ["tokio"] }
 wamn-number-pattern.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

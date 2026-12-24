@@ -1,0 +1,513 @@
+//! Exercise the application workload with the prepared guests and real services.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use async_nats::jetstream::{self, consumer::PullConsumer};
+use futures_util::StreamExt as _;
+use serde_json::json;
+use wamn_app::app_config::{APP_CONFIG, AppConfig};
+use wamn_env::app_chart::plan;
+use wamn_identity_protocol::{WORKFLOW_USER_NAME, workload_role::WorkloadRoleFamily};
+use wamn_test_infrastructure::{containers, database, identity};
+use wash_runtime::host::{HostApi, HostBuilder};
+use wash_runtime::plugin::{
+    HostPlugin, PluginBindingSet, PluginBindings,
+    wasmcloud_nats::{PLUGIN_NATS_ID, WasmcloudNats},
+};
+use wash_runtime::types::{
+    Component, LocalResources, Service, Workload, WorkloadStartRequest, WorkloadState,
+};
+use wash_runtime::wit::WitInterface;
+
+use super::super::{Workflow, handler::subscriptions};
+
+fn input(name: &str) -> anyhow::Result<std::path::PathBuf> {
+    Ok(std::env::var_os(name)
+        .with_context(|| format!("missing {name}"))?
+        .into())
+}
+
+struct Fixture {
+    app: AppConfig,
+    request: WorkloadStartRequest,
+}
+
+fn fixture(name: &str) -> anyhow::Result<Fixture> {
+    let verified = wamn_release::release_package::verify_package(
+        &wamn_component_admission::EngineComponentAdmission,
+        &input("WAMN_ROLLBACK_FIXTURE_SOURCE")?,
+    )?;
+    let mut manifest = verified.manifest;
+    let package = manifest.package.id.clone();
+    let deploy = manifest
+        .deploy
+        .as_mut()
+        .context("missing deploy declarations")?;
+    let mut components = Vec::new();
+    for admitted in verified.components {
+        let id = &admitted.descriptor().component;
+        components.push(Component {
+            name: plan::component_name(&package, id),
+            bytes: admitted.bytes().to_vec().into(),
+            ..Default::default()
+        });
+        let descriptor = admitted.into_descriptor();
+        // The in-process host loads component bytes directly, without OCI.
+        deploy.components.insert(
+            descriptor.component.clone(),
+            wamn_package::manifest::deploy::PublishedComponent {
+                image_digest: descriptor.component_digest,
+                descriptor,
+            },
+        );
+    }
+    let packages = [(package.clone(), manifest)].into();
+    let role = plan::roles(
+        &packages,
+        &plan::Publication {
+            routes: vec![],
+            operations: std::collections::BTreeMap::new(),
+            schemas: [(&package, Some("inventory".into()))].into(),
+        },
+        &"acme".parse()?,
+        &"billing".parse()?,
+        &"dev".parse()?,
+        &name.parse()?,
+        0,
+        &[],
+        "",
+    )?;
+    let config: HashMap<String, String> = serde_json::from_value(role.config.into())?;
+    let app: AppConfig = serde_json::from_str(&config[APP_CONFIG])?;
+    components.push(Component {
+        name: wamn_registry::resource_names::INGRESS_COMPONENT.into(),
+        bytes: std::fs::read(input("WAMN_INGRESS_COMPONENT")?)?.into(),
+        local_resources: LocalResources {
+            config,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut nats = WitInterface::from("wasmcloud:nats/jetstream@0.1.3");
+    nats.name = Some("workflow".into());
+    let request = WorkloadStartRequest {
+        workload_id: name.into(),
+        workload: Workload {
+            namespace: "test".into(),
+            name: name.into(),
+            owner: None,
+            plugin_secrets: vec![],
+            annotations: HashMap::new(),
+            service: Some(Service {
+                ports: vec![],
+                bytes: std::fs::read(input("WAMN_WORKFLOW_SERVICE_COMPONENT")?)?.into(),
+                digest: None,
+                local_resources: LocalResources::default(),
+                max_restarts: 0,
+            }),
+            components,
+            volumes: vec![],
+            host_interfaces: vec![
+                nats,
+                WitInterface::from("wamn:workflow/run,node@0.1.0"),
+                WitInterface::from("wamn:operation/operation@0.1.0"),
+                WitInterface::from("wamn:ingress/routing@0.1.0"),
+                WitInterface::from("wamn:log/logging@0.1.0"),
+                WitInterface::from("wamn:postgres/types,statements@0.4.0"),
+            ],
+        },
+    };
+    Ok(Fixture { app, request })
+}
+
+async fn host(
+    db: &database::Project,
+    server: &str,
+    broker: &jetstream::Context,
+    stream: &str,
+) -> anyhow::Result<Arc<wash_runtime::host::Host>> {
+    let pools = Arc::new(database::local_store(db)?);
+    let postgres = Arc::new(wamn_plugin::OperationHost::new(
+        Arc::clone(&pools),
+        Arc::new(wamn_authentication::authorization::Authorization::new(
+            Arc::clone(&pools),
+        )),
+        128 << 20,
+        Arc::new(wamn_blobstore::client::ObjectStorage::new(None)),
+    ));
+    let operations = Arc::new(wamn_engine::operation::WamnOperation::new(
+        Arc::clone(&postgres) as Arc<dyn HostPlugin>,
+        Arc::clone(&postgres.scopes),
+    ));
+    let workflow = Workflow::new(
+        Arc::clone(&postgres),
+        pools,
+        Arc::clone(&operations),
+        server.into(),
+        Arc::default(),
+    );
+    workflow
+        .broker
+        .client
+        .set(Arc::new(broker.clone()))
+        .map_err(|_| anyhow::anyhow!("broker already connected"))?;
+    let bindings = PluginBindingSet::new(PLUGIN_NATS_ID).with_binding(
+        "workflow",
+        [
+            ("servers", server),
+            ("stream-allow", stream),
+            ("subject-allow", "evt.>"),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let host = HostBuilder::new()
+        .with_engine(wamn_engine::engine::build_engine(&[])?)
+        .with_plugin(Arc::new(WasmcloudNats::new()))?
+        .with_plugin_bindings(PluginBindings::new().with_plugin(bindings))
+        .with_plugin(Arc::new(wamn_plugin::log::Logger::new(Arc::clone(
+            &postgres.scopes,
+        ))))?
+        .with_plugin(Arc::new(wamn_engine::ingress::IngressRouting::new(
+            Arc::clone(&postgres.scopes),
+            wamn_plugin::inbound::write,
+        )))?
+        .with_plugin(operations)?
+        .with_plugin(Arc::new(workflow))?
+        .with_plugin(postgres)?
+        .build()?
+        .start()
+        .await?;
+    Ok(host)
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Attempt {
+    count: u64,
+    reason: String,
+    node_error: String,
+}
+
+impl tracing::field::Visit for Attempt {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "count" {
+            self.count = value;
+        }
+    }
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "reason" {
+            self.reason = value.into();
+        } else if field.name() == "node_error" {
+            self.node_error = value.into();
+        }
+    }
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+struct Attempts(tokio::sync::mpsc::UnboundedSender<(tracing::Level, Attempt, std::time::Instant)>);
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Attempts {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target().ends_with("workflow::delivery") {
+            let mut attempt = Attempt::default();
+            event.record(&mut attempt);
+            let _ = self.0.send((
+                *event.metadata().level(),
+                attempt,
+                std::time::Instant::now(),
+            ));
+        }
+    }
+}
+
+async fn wait_for_pulls(
+    broker: &jetstream::Context,
+    stream: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            poll.tick().await;
+            match broker
+                .get_consumer_from_stream::<jetstream::consumer::pull::Config, _, _>(name, stream)
+                .await
+            {
+                Ok(c) if c.cached_info().num_waiting >= 2 => return anyhow::Ok(()),
+                Ok(_) => {}
+                Err(error) if super::consumer_missing(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    })
+    .await
+    .context("waiting for both apps to pull from the same consumer")?
+}
+
+async fn publish(
+    broker: &jetstream::Context,
+    commit_lsn: u64,
+    op: &str,
+    depth: u32,
+    label: &str,
+) -> anyhow::Result<u64> {
+    let event = json!({"type":"cdc","op":op,"key":{"id":1},"new":{"label":label},
+        "package_id":"platform_fixture","entity":"counter","table":"counter",
+        "identity":{"system_id":1,"timeline":1,"commit_lsn":commit_lsn,"row_ordinal":0},
+        "txid":7,"commit_ts":"2026-08-15T12:00:00Z","depth":depth});
+    let mut headers = async_nats::HeaderMap::new();
+    // Coordinate zero deliberately disagrees with the header.
+    let id = if commit_lsn == 0 {
+        "wrong".into()
+    } else {
+        format!("cdc:billing:dev:1:1:{commit_lsn}:0")
+    };
+    headers.insert("Nats-Msg-Id", id);
+    let ack = broker
+        .publish_with_headers(
+            format!("evt.acme.dev.billing.platform_fixture.counter.{op}"),
+            headers,
+            serde_json::to_vec(&event)?.into(),
+        )
+        .await?
+        .await?;
+
+    Ok(ack.sequence)
+}
+
+async fn settled(consumer: &PullConsumer, sequence: u64) -> anyhow::Result<u64> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            poll.tick().await;
+            let info = consumer.get_info().await?;
+            if info.ack_floor.stream_sequence == sequence
+                && info.num_pending == 0
+                && info.num_ack_pending == 0
+            {
+                assert_eq!(info.num_redelivered, 0);
+                return Ok(info.delivered.consumer_sequence);
+            }
+        }
+    })
+    .await
+    .context("waiting for handler settlement")?
+}
+
+async fn rows(observer: &mut sqlx::PgConnection) -> anyhow::Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM inventory.counter_event")
+            .fetch_one(observer)
+            .await?,
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm, env:WAMN_WORKFLOW_SERVICE_COMPONENT, env:WAMN_INGRESS_COMPONENT, env:WAMN_ROLLBACK_FIXTURE_SOURCE"]
+async fn handler_delivery() -> anyhow::Result<()> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let (send, mut logs) = tokio::sync::mpsc::unbounded_channel();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(Attempts(send)));
+    let Fixture { app, request } = fixture("first")?;
+    let db = database::project().await?;
+    let mut admin = db.admin().await?;
+    let migration = std::fs::read_to_string(
+        input("WAMN_ROLLBACK_FIXTURE_SOURCE")?.join("migrations/0007_counter_event.sql"),
+    )?;
+    database::execute(
+        &mut admin,
+        &format!(
+            "CREATE SCHEMA inventory; {migration}
+        GRANT USAGE ON SCHEMA inventory TO {0};
+        GRANT INSERT, SELECT ON inventory.counter_event TO {0};
+        GRANT USAGE ON ALL SEQUENCES IN SCHEMA inventory TO {0};",
+            WorkloadRoleFamily::App.acl_role()
+        ),
+    )
+    .await?;
+    let mut observer = database::observer(&db.postgres, &db.database).await?;
+    let user = identity::platform_principal_id(&mut admin, WORKFLOW_USER_NAME).await?;
+    let mut tx =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+    sqlx::query("INSERT INTO platform.role (name) VALUES ('admin')")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    sqlx::query("SELECT pg_create_logical_replication_slot('metadata','test_decoding',true)")
+        .execute(&mut admin)
+        .await?;
+
+    let rendered = containers::render_platform_with(
+        json!({"nats":{"config":{
+            "cluster":{"enabled":false},"resolver":{"enabled":false},"nats":{"tls":{"enabled":false}}
+        }}}),
+        &[],
+    )?;
+    let server = containers::start_nats(&rendered, "").await?;
+    let broker = jetstream::new(
+        server
+            .connect_options()
+            .require_tls(false)
+            .connect(server.url())
+            .await?,
+    );
+    let name = wamn_registry::name::stream_name(&app.org, &app.project, &app.env);
+    let stream = broker
+        .create_stream(jetstream::stream::Config {
+            name: name.clone(),
+            subjects: vec!["evt.>".into()],
+            duplicate_window: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .await?;
+    let host = host(&db, server.url(), &broker, &name).await?;
+    let track = subscriptions(&app)
+        .find(|sub| sub.handler.operation.as_str() == "events.track")
+        .context("tracking subscription")?;
+    let filter = wamn_event::filter_subject(&app.org, &app.project, &app.env, track.topic);
+    super::Consumer {
+        context: Arc::new(broker.clone()),
+        stream: name.clone(),
+        name: track.name.clone(),
+    }
+    .ensure_handler(&filter)
+    .await?;
+    let consumer: PullConsumer = broker.get_consumer_from_stream(&track.name, &name).await?;
+    // Advance the delivery count without waiting through the retry delays.
+    let last = publish(&broker, 1, "update", 0, "fail-handler").await?;
+    for _ in 1..32 {
+        let message = consumer
+            .batch()
+            .expires(Duration::from_secs(3))
+            .max_messages(1)
+            .messages()
+            .await?
+            .next()
+            .await
+            .context("missing redelivery")?
+            .map_err(anyhow::Error::from_boxed)?;
+        message
+            .ack_with(jetstream::AckKind::Nak(None))
+            .await
+            .map_err(anyhow::Error::from_boxed)?;
+    }
+    // Both workloads must pull the same durable even though their app names differ.
+    let mut second = request.clone();
+    second.workload_id = "second".into();
+    second.workload.name = "second".into();
+    let mut second_app = app.clone();
+    second_app.app = "second".parse()?;
+    let ingress = second
+        .workload
+        .components
+        .iter_mut()
+        .find(|component| component.name == wamn_registry::resource_names::INGRESS_COMPONENT)
+        .context("missing ingress")?;
+    ingress
+        .local_resources
+        .config
+        .insert(APP_CONFIG.into(), serde_json::to_string(&second_app)?);
+    for request in [request, second] {
+        let started = host.workload_start(request).await?;
+        assert_eq!(
+            started.workload_status.workload_state,
+            WorkloadState::Running,
+            "{}",
+            started.workload_status.message
+        );
+    }
+    assert_eq!(settled(&consumer, last).await?, 32);
+    assert_eq!(rows(&mut observer).await?, 0);
+    let (level, attempt, _) = logs.try_recv()?;
+    assert_eq!(level, tracing::Level::WARN);
+    assert_eq!(attempt.count, 32);
+    assert_eq!(attempt.node_error, "terminal");
+    let (level, last_failure, _) = logs.try_recv()?;
+    assert_eq!(level, tracing::Level::ERROR);
+    assert!(!attempt.reason.is_empty());
+    assert_eq!(attempt, last_failure);
+    assert!(logs.is_empty());
+
+    wait_for_pulls(&broker, &name, &track.name).await?;
+    let observe = subscriptions(&app)
+        .find(|sub| sub.handler.operation.as_str() == "events.observe")
+        .context("observer subscription")?;
+    let other: PullConsumer = broker
+        .get_consumer_from_stream(&observe.name, &name)
+        .await?;
+    // Inserts also run the SQL-free observer. Only the tracker emits metadata.
+    let first = publish(&broker, 2, "insert", 15, "ok").await?;
+    assert_eq!(settled(&other, first).await?, 1);
+    assert_eq!(settled(&consumer, first).await?, 33);
+    assert_eq!(rows(&mut observer).await?, 1);
+    let messages: Vec<String> = sqlx::query_scalar(
+        "SELECT split_part(data,'content:',2)
+        FROM pg_logical_slot_get_changes('metadata',NULL,NULL)
+        WHERE starts_with(data,'message: transactional: 1 prefix: ' || $1 || ',')",
+    )
+    .bind(wamn_event::TRANSACTION_MESSAGE)
+    .fetch_all(&mut admin)
+    .await?;
+    let [body] = messages.as_slice() else {
+        anyhow::bail!("expected one transaction message")
+    };
+    let metadata: wamn_event::TransactionMessage = serde_json::from_str(body)?;
+    assert_eq!(metadata.user, Some(user));
+    assert_eq!(metadata.depth, 16);
+    let again = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            poll.tick().await;
+            let sequence = publish(&broker, 2, "insert", 15, "ok").await?;
+            if sequence > first {
+                return anyhow::Ok(sequence);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(settled(&other, again).await?, 2);
+    assert_eq!(settled(&consumer, again).await?, 34);
+    assert_eq!(rows(&mut observer).await?, 1);
+
+    for (n, depth, attempt) in [(3, 16, 35), (0, 0, 36)] {
+        let sequence = publish(&broker, n, "update", depth, "ok").await?;
+        assert_eq!(settled(&consumer, sequence).await?, attempt);
+        assert_eq!(rows(&mut observer).await?, 1);
+        assert_eq!(logs.try_recv()?.0, tracing::Level::WARN);
+        assert_eq!(logs.try_recv()?.0, tracing::Level::ERROR);
+        assert!(logs.is_empty());
+    }
+
+    // Refuse the write until the first rollback, then let the same message succeed.
+    database::execute(
+        &mut admin,
+        "ALTER TABLE inventory.counter_event ADD CONSTRAINT unavailable CHECK (false) NOT VALID",
+    )
+    .await?;
+    let retry = publish(&broker, 4, "update", 0, "ok").await?;
+    let (level, attempt, failed) = tokio::time::timeout(Duration::from_secs(10), logs.recv())
+        .await?
+        .context("missing attempt")?;
+    assert_eq!(level, tracing::Level::WARN);
+    assert_eq!(attempt.node_error, "terminal");
+    assert_eq!(rows(&mut observer).await?, 1);
+    database::execute(
+        &mut admin,
+        "ALTER TABLE inventory.counter_event DROP CONSTRAINT unavailable",
+    )
+    .await?;
+    assert_eq!(settled(&consumer, retry).await?, 38);
+    assert!(failed.elapsed() >= Duration::from_millis(500));
+    assert_eq!(rows(&mut observer).await?, 2);
+
+    stream.delete_consumer(&track.name).await?;
+    wait_for_pulls(&broker, &name, &track.name).await?;
+    let next = publish(&broker, 5, "update", 0, "ok").await?;
+    assert_eq!(settled(&consumer, next).await?, 1);
+    assert_eq!(rows(&mut observer).await?, 3);
+    assert!(logs.is_empty());
+    Ok(())
+}
