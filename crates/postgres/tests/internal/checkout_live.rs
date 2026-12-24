@@ -329,6 +329,10 @@ async fn a_refused_login_logs_its_sqlstate_without_the_server_text() -> anyhow::
         platform: RwLock::new(login.into()),
     }));
     let logs = Logs::default();
+    // With one dispatcher, tracing-core caches the interest of the thread that
+    // logs first. Keep a second dispatcher alive so that a test on another
+    // thread cannot disable the warning for this subscriber.
+    let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let subscriber = tracing::subscriber::set_default(logs.clone());
     let refused = pools.checkout_platform(&"billing".parse()?).await;
     drop(subscriber);
