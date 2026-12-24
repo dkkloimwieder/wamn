@@ -337,11 +337,10 @@ Write `<package>.<topic>` with wildcards only in the topic. One handler can list
 
 ### W7. Topic entry and publish in workflows
 
-- The Topic entry holds subjects, typed by the author and stored in the workflow graph, and a body setting `json` or `bytes`. A workflow does not depend on any `wamn.k`.
+- The Topic entry holds subjects, typed by the author and stored in the workflow graph, and a body setting `json` or `text`. A workflow does not depend on any `wamn.k`.
 - Its consumer starts at new messages after enable. Authoring refuses overlapping subjects in one entry.
-- The workflow input is `{"subject": ..., "body": ...}`. A `bytes` body arrives as base64 text. The node contract does not change.
-- A workflow publishes through the platform node component `topic-publish`, built like `blob-put`. It uses the host publish call from W5. Its message id is built from `delivery-id`, `node-id` and `occurrence`. Its subject is under the workflow's own application only.
-- Open (`wamn-img2i`): the `bytes` setting and the message ID above disagree with decision 25. The publish call takes text, and the host makes each message ID. Settle both before this work starts.
+- The workflow input is `{"subject": ..., "body": ...}`. A `text` body arrives as a string. The node contract does not change.
+- A workflow publishes through the platform node component `topic-publish`, built like `blob-put`. It uses the host publish call from W5. The body is text only. The host makes the message ID, and the node cannot set it, so a repeated node run can publish the message again. Its subject is under the workflow's own application only.
 
 ### W8. Chain depth
 
