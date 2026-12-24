@@ -22,7 +22,7 @@ use wash_runtime::types::{
 };
 use wash_runtime::wit::WitInterface;
 
-use super::super::{Workflow, handler::subscriptions};
+use super::super::{Workflow, delivery::tests::Attempts, handler::subscriptions};
 
 fn input(name: &str) -> anyhow::Result<std::path::PathBuf> {
     Ok(std::env::var_os(name)
@@ -182,44 +182,6 @@ async fn host(
         .start()
         .await?;
     Ok(host)
-}
-
-#[derive(Default, Debug)]
-struct Attempt {
-    count: u64,
-    reason: String,
-    node_error: String,
-}
-
-impl tracing::field::Visit for Attempt {
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        if field.name() == "count" {
-            self.count = value;
-        }
-    }
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "reason" {
-            self.reason = value.into();
-        } else if field.name() == "node_error" {
-            self.node_error = value.into();
-        }
-    }
-    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
-}
-
-struct Attempts(tokio::sync::mpsc::UnboundedSender<(tracing::Level, Attempt, std::time::Instant)>);
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Attempts {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().target().ends_with("workflow::delivery") {
-            let mut attempt = Attempt::default();
-            event.record(&mut attempt);
-            let _ = self.0.send((
-                *event.metadata().level(),
-                attempt,
-                std::time::Instant::now(),
-            ));
-        }
-    }
 }
 
 async fn wait_for_pulls(
@@ -509,5 +471,76 @@ async fn handler_delivery() -> anyhow::Result<()> {
     assert_eq!(settled(&consumer, next).await?, 1);
     assert_eq!(rows(&mut observer).await?, 3);
     assert!(logs.is_empty());
+
+    // Each fault fails one attempt. The next attempt succeeds without the fault.
+    let (app_role, platform_role) = (
+        WorkloadRoleFamily::App.acl_role(),
+        WorkloadRoleFamily::Platform.acl_role(),
+    );
+    let principal = "EXECUTE ON FUNCTION wamn_authority.platform_principal(text)";
+    let claim = "EXECUTE ON FUNCTION platform.claim_write_log(text, text, bytea)";
+    let refuse = "ALTER TABLE inventory.counter_event ADD CONSTRAINT refuse";
+    let accept = "ALTER TABLE inventory.counter_event DROP CONSTRAINT refuse";
+    let unavailable = "database unavailable";
+    let cases = [
+        (
+            format!("REVOKE {principal} FROM {platform_role}"),
+            format!("GRANT {principal} TO {platform_role}"),
+            unavailable,
+            vec![("step", "read workflow principal"), ("sqlstate", "42501")],
+        ),
+        (
+            format!("REVOKE SELECT ON platform.role FROM {platform_role}"),
+            format!("GRANT SELECT ON platform.role TO {platform_role}"),
+            unavailable,
+            vec![("step", "read role"), ("sqlstate", "42501")],
+        ),
+        (
+            format!("REVOKE {claim} FROM {app_role}"),
+            format!("GRANT {claim} TO {app_role}"),
+            unavailable,
+            vec![("step", "begin and claim"), ("sqlstate", "42501")],
+        ),
+        // PostgreSQL puts the row value in the detail of this error.
+        (
+            format!(
+                "CREATE TABLE inventory.known_message (message_id text PRIMARY KEY);
+                 {refuse} FOREIGN KEY (message_id) REFERENCES inventory.known_message
+                    DEFERRABLE INITIALLY DEFERRED NOT VALID"
+            ),
+            accept.into(),
+            "commit rolled back",
+            vec![("step", "commit"), ("sqlstate", "23503")],
+        ),
+        // The signal ends the backend after the division fails, so the
+        // connection reaches the rollback but cannot run it.
+        (
+            format!(
+                "{refuse} CHECK (1 / (NOT pg_terminate_backend(pg_backend_pid()))::integer > 0)
+                    NOT VALID"
+            ),
+            accept.into(),
+            "handler returned an error",
+            vec![("node_error", "terminal"), ("rollback_sqlstate", "57P01")],
+        ),
+    ];
+    let label = "private label";
+    for ((lsn, stored), (fail, restore, reason, expected)) in (6..).zip(4..).zip(cases) {
+        database::execute(&mut admin, &fail).await?;
+        let sequence = publish(&broker, lsn, "update", 0, label).await?;
+        let (level, attempt, _) = tokio::time::timeout(Duration::from_secs(10), logs.recv())
+            .await?
+            .context("missing attempt")?;
+        database::execute(&mut admin, &restore).await?;
+        settled(&consumer, sequence).await?;
+        assert_eq!(rows(&mut observer).await?, stored, "{fail}");
+        assert!(logs.is_empty(), "{fail}: expected one log");
+        assert_eq!(level, tracing::Level::WARN, "{fail}");
+        assert_eq!(attempt.reason, reason, "{fail}");
+        assert_eq!(attempt.cause(), expected.into_iter().collect(), "{fail}");
+        for value in [label, "cdc:billing"] {
+            assert!(!attempt.contains(value), "{fail}: {attempt:?}");
+        }
+    }
     Ok(())
 }

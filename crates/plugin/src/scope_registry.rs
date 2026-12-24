@@ -1,10 +1,10 @@
 //! Operation identity and transaction authority stored in invocation scopes.
 
-use crate::{OperationTransaction, PgError};
+use crate::OperationTransaction;
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::ReleaseContext;
 use wamn_engine::invocation_scope::InvocationScopes;
-use wamn_postgres::{SessionIdentity, valid_runner, valid_schema};
+use wamn_postgres::{INVALID_IDENTITY, SessionIdentity, SqlError, valid_runner, valid_schema};
 use wamn_registry::DEFAULT_PROJECT;
 
 pub fn validate_context(
@@ -114,14 +114,14 @@ pub fn session_identity(scopes: &InvocationScopes, component_id: &str) -> Option
 pub(super) fn require_sql_identity(
     scopes: &InvocationScopes,
     component_id: &str,
-) -> Result<SessionIdentity, PgError> {
+) -> Result<SessionIdentity, SqlError> {
     session_identity(scopes, component_id).ok_or_else(|| {
         tracing::warn!(
             component_id,
             "wamn:postgres call from component with no project_env_key identity"
         );
-        PgError::QueryError((
-            "WAMN0".to_string(),
+        SqlError::QueryError((
+            INVALID_IDENTITY.to_owned(),
             "no project_env_key identity configured for this component".to_string(),
         ))
     })

@@ -25,7 +25,6 @@ pub use native::{
     run_administration_transaction,
 };
 pub(crate) use transaction::{NumberSequenceLock, Transaction};
-use values::checkout_pg_error;
 pub(super) use wamn_engine::operation::logged::Claim;
 use wamn_postgres::{
     ConnectionGuard, GuestStatementCache, SessionIdentity, SqlError, WamnPostgres, prepare_identity,
@@ -99,7 +98,7 @@ pub(super) async fn begin(
     let (connection, policy) = postgres
         .checkout_guest(target.project, target.env)
         .await
-        .map_err(checkout_pg_error)?;
+        .map_err(SqlError::Checkout)?;
     begin_on_connection(
         ConnectionGuard::new(connection),
         identity,

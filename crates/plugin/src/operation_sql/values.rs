@@ -77,10 +77,6 @@ pub fn decode_row(row: &PgRow) -> Result<Vec<SqlValue>, SqlError> {
         .collect()
 }
 
-pub(super) fn checkout_pg_error(_: wamn_postgres::CheckoutError) -> SqlError {
-    SqlError::ConnectionUnavailable
-}
-
 /// SQLx decodes finite decimals. PostgreSQL also permits three non-finite values.
 struct Numeric(String);
 

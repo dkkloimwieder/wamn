@@ -21,12 +21,13 @@ use wamn_engine::operation::logged::{
 };
 use wamn_engine::operation::node_types::{ErrorDetail, NodeContext, NodeError};
 use wamn_engine::operation::{OPERATION_ID, OperationBinding, WamnOperation};
-use wamn_postgres::SessionIdentity;
+use wamn_postgres::{DatabaseCause, DatabaseFault, SessionIdentity, SqlError};
 use wash_runtime::engine::ctx::ActiveCtx;
 use wash_runtime::wasmtime::component::{Accessor, HasData, Resource, ResourceTable};
 
-use super::operation_sql::{Claim, ClaimRequest};
+use super::operation_sql::{Claim, ClaimRequest, CommitFailure};
 use super::scope_registry;
+use super::types::into_guest_error;
 use super::write_log::WriteLogStore;
 use super::{OperationHost, OperationTransaction, PgCommitFailure, WAMN_POSTGRES_ID};
 use wamn_authentication::authorization::{SessionIdentityError, SessionIdentityErrorType};
@@ -831,7 +832,7 @@ async fn claim_operation(
             .postgres
             .begin_claimed_transaction(open.scope(), request, known_result, &mut false)
             .await
-            .map_err(Refusal::Postgres)?;
+            .map_err(|error| Refusal::Postgres(into_guest_error(error)))?;
         if matches!(claim, Claim::New) {
             scope_registry::bind_operation_transaction(
                 &open.postgres.scopes,
@@ -1330,12 +1331,42 @@ pub struct EventHandler<'a> {
 
 /// Host diagnostics for a delivery. Guest payloads stay in the engine.
 #[derive(Debug)]
-pub enum HandlerFailure {
+pub struct HandlerFailure {
+    pub type_: HandlerFailureType,
+    /// The database failure that ended the attempt.
+    pub cause: Option<DatabaseCause>,
+    /// A rollback that failed after `type_` had ended the attempt.
+    pub rollback: Option<DatabaseFault>,
+}
+
+impl From<HandlerFailureType> for HandlerFailure {
+    fn from(type_: HandlerFailureType) -> Self {
+        Self {
+            type_,
+            cause: None,
+            rollback: None,
+        }
+    }
+}
+
+impl HandlerFailure {
+    fn database(type_: HandlerFailureType, step: &'static str, error: &SqlError) -> Self {
+        Self {
+            cause: Some(DatabaseCause::new(step, error)),
+            ..type_.into()
+        }
+    }
+}
+
+/// The reason that a delivery failed.
+#[derive(Debug)]
+pub enum HandlerFailureType {
     Binding,
     Database,
     ClaimOpen,
     Conflict,
     Invocation,
+    DeadlineElapsed,
     Guest(&'static str),
     Stopping,
     RolledBack,
@@ -1351,7 +1382,7 @@ impl OperationHost {
         deadline: tokio::time::Instant,
         admit_commit: impl FnOnce() -> Option<G> + Send,
     ) -> Result<(), HandlerFailure> {
-        use HandlerFailure as Failure;
+        use HandlerFailureType as Failure;
         let facts = self
             .sibling_workload(handler.route)
             .map_err(|_| Failure::Binding)?;
@@ -1393,17 +1424,18 @@ impl OperationHost {
             let (transaction, claim) = self
                 .begin_claimed_transaction(scope, request, Some("null".into()), &mut false)
                 .await
-                .map_err(|_| Failure::Database)?;
+                .map_err(|error| {
+                    HandlerFailure::database(Failure::Database, "begin and claim", &error)
+                })?;
             if !matches!(claim, Claim::New) {
-                transaction
-                    .rollback()
-                    .await
-                    .map_err(|_| Failure::Database)?;
+                transaction.session.rollback().await.map_err(|error| {
+                    HandlerFailure::database(Failure::Database, "rollback", &error)
+                })?;
                 return match claim {
                     Claim::Finished(_) => Ok(()),
-                    Claim::Conflict => Err(Failure::Conflict),
-                    Claim::OutcomeUnknown => Err(Failure::UnknownCommit),
-                    Claim::InProgress => Err(Failure::ClaimOpen),
+                    Claim::Conflict => Err(Failure::Conflict.into()),
+                    Claim::OutcomeUnknown => Err(Failure::UnknownCommit.into()),
+                    Claim::InProgress => Err(Failure::ClaimOpen.into()),
                     Claim::New => unreachable!(),
                 };
             }
@@ -1423,7 +1455,13 @@ impl OperationHost {
                 deadline,
             )
             .await
-            .map_err(|_| Failure::Invocation)
+            .map_err(|_| {
+                if tokio::time::Instant::now() >= deadline {
+                    Failure::DeadlineElapsed
+                } else {
+                    Failure::Invocation
+                }
+            })
             .and_then(|failure| failure.map_or(Ok(()), |name| Err(Failure::Guest(name))));
         if let Some(transaction) = transaction {
             scope_registry::revoke_operation_transaction(&self.scopes, scope);
@@ -1431,19 +1469,23 @@ impl OperationHost {
                 && let Some(_permission) = admit_commit()
             {
                 return transaction
+                    .session
                     .commit(self.scopes.execution(scope))
                     .await
-                    .map_err(|error| match error {
-                        PgCommitFailure::RolledBack(_) => Failure::RolledBack,
-                        PgCommitFailure::Uncertain(_) => Failure::UnknownCommit,
+                    .map_err(|failure| {
+                        let (type_, error) = match failure {
+                            CommitFailure::RolledBack(error) => (Failure::RolledBack, error),
+                            CommitFailure::Uncertain(error) => (Failure::UnknownCommit, error),
+                        };
+                        HandlerFailure::database(type_, "commit", &error)
                     });
             }
-            transaction
-                .rollback()
-                .await
-                .map_err(|_| Failure::Database)?;
-            return result.and(Err(Failure::Stopping));
+            let rollback = transaction.session.rollback().await;
+            return Err(HandlerFailure {
+                rollback: rollback.err().map(|error| (&error).into()),
+                ..result.err().unwrap_or(Failure::Stopping).into()
+            });
         }
-        result
+        result.map_err(Into::into)
     }
 }

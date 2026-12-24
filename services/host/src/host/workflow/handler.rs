@@ -7,6 +7,8 @@ use wamn_app::app_config::{AppComponent, AppConfig, AppHandler};
 use wamn_engine::operation::EventInput;
 use wamn_event::SourceEvent;
 use wamn_package::{canonical_name::CanonicalName, event_topic::EventTopic};
+use wamn_plugin::{HandlerFailure, HandlerFailureType};
+use wamn_postgres::{DatabaseCause, DatabaseFault};
 
 pub(super) struct Subscription<'a> {
     pub(super) name: String,
@@ -113,7 +115,7 @@ impl Workflow {
                     .await?)
                 })
                 .await
-                .map_err(|_| Refusal::Unavailable)?;
+                .map_err(|error| delivery::Failure::database("read workflow principal", &error))?;
             let caller = self
                 .postgres
                 .workflow_node_caller(
@@ -124,7 +126,7 @@ impl Workflow {
                     subscription.handler.role.as_str(),
                 )
                 .await
-                .map_err(|_| Refusal::Unavailable)?
+                .map_err(|error| delivery::Failure::database("read role", &error))?
                 .ok_or(Refusal::ActiveRoleRequired)?;
             self.postgres
                 .dispatch_event_handler(
@@ -145,12 +147,7 @@ impl Workflow {
                     },
                 )
                 .await
-                .map_err(|failure| match failure {
-                    wamn_plugin::HandlerFailure::Invocation if Instant::now() >= deadline => {
-                        Refusal::DeadlineElapsed.into()
-                    }
-                    other => delivery::Failure::Handler(other),
-                })
+                .map_err(delivery::Failure::Handler)
         };
         tokio::time::timeout_at(
             deadline,
@@ -160,7 +157,13 @@ impl Workflow {
         .await
         .unwrap_or_else(|_| {
             Err(if committing {
-                delivery::Failure::Handler(wamn_plugin::HandlerFailure::UnknownCommit)
+                delivery::Failure::Handler(HandlerFailure {
+                    cause: Some(DatabaseCause {
+                        step: "commit",
+                        fault: DatabaseFault::Type("deadline elapsed"),
+                    }),
+                    ..HandlerFailureType::UnknownCommit.into()
+                })
             } else {
                 Refusal::DeadlineElapsed.into()
             })

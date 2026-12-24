@@ -124,6 +124,10 @@ SQLSTATE `55000`, `actor-required`, means the statement had no bound user. Roll 
 
 Search the host logs of every app that runs the package. Follow the handler, subject and message ID across pods.
 Each retry warning gives the target, delivery count and reason.
+If the database caused the failure, `step` names the failed step, such as `read role`, `begin and claim` or `commit`.
+`sqlstate` is the PostgreSQL error code. An error without a code has an `error_type` instead, such as `pool timeout` or `connection lost`.
+If the rollback also fails, `reason` keeps the first failure and `rollback_sqlstate` or `rollback_error_type` describes the rollback.
+The log never holds the database message, row values or handler text.
 Look for one `ended Data change delivery` error when delivery stops.
 A permanent refusal ends immediately. Otherwise 32 failed deliveries end the attempt to process that message, even during a long database outage.
 

@@ -17,6 +17,7 @@ use wamn_routes::host_wire::{
 
 use crate::invocation::{AuthorizedInvocation, InvocationRequest};
 use crate::operation_sql::{Claim, ClaimRequest, NumberSequenceLock};
+use crate::types::into_guest_error;
 use crate::{OperationHost, OperationTransaction};
 
 /// A change to the counter or pattern of an application's number sequence.
@@ -220,7 +221,7 @@ async fn set_in_transaction(
             } else {
                 NumberSetErrorType::BeginTransaction
             },
-            source: Some(error.into()),
+            source: Some(into_guest_error(error).into()),
         })?;
     match begun {
         Claim::New => {}
@@ -263,7 +264,7 @@ async fn write_number(
     let database_error = |error: SqlError| {
         failed(
             "write the number sequence or counter",
-            Some(crate::types::into_guest_error(error).into()),
+            Some(into_guest_error(error).into()),
         )
     };
     let (app, name) = set.sequence();

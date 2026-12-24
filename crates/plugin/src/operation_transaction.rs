@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_package::canonical_name::CanonicalName;
+use wamn_postgres::SqlError;
 
 use super::operation_sql::{Claim, ClaimRequest, CommitFailure, DatabaseTarget, Transaction};
 use super::types::into_guest_error;
@@ -75,7 +76,10 @@ impl OperationHost {
         &self,
         scope: &str,
     ) -> Result<OperationTransaction, PgError> {
-        let (transaction, _) = self.begin_transaction(scope, None).await?;
+        let (transaction, _) = self
+            .begin_transaction(scope, None)
+            .await
+            .map_err(into_guest_error)?;
         Ok(transaction)
     }
 
@@ -85,18 +89,14 @@ impl OperationHost {
         request: ClaimRequest<'_>,
         known_result: Option<String>,
         claim_started: &mut bool,
-    ) -> Result<(OperationTransaction, Claim), PgError> {
+    ) -> Result<(OperationTransaction, Claim), SqlError> {
         let (mut transaction, claimed) = self
             .begin_transaction(scope, Some((&request, claim_started)))
             .await?;
         let claim = if claimed {
             Claim::New
         } else {
-            transaction
-                .session
-                .read_claim(&request)
-                .await
-                .map_err(into_guest_error)?
+            transaction.session.read_claim(&request).await?
         };
         if matches!(claim, Claim::New)
             && let Some(result) = known_result
@@ -113,7 +113,7 @@ impl OperationHost {
         &self,
         scope: &str,
         claim: Option<(&ClaimRequest<'_>, &mut bool)>,
-    ) -> Result<(OperationTransaction, bool), PgError> {
+    ) -> Result<(OperationTransaction, bool), SqlError> {
         let identity = scope_registry::require_sql_identity(&self.scopes, scope)?;
         let project = scope_registry::project_for(&self.scopes, scope);
         let target = DatabaseTarget {
@@ -126,9 +126,7 @@ impl OperationHost {
         let read = scope_registry::active_read(&self.scopes, scope);
         let depth = scope_registry::current_depth(&self.scopes, scope);
         let (session, claimed) =
-            operation_sql::begin(&self.store, target, &identity, read, depth, claim)
-                .await
-                .map_err(into_guest_error)?;
+            operation_sql::begin(&self.store, target, &identity, read, depth, claim).await?;
         Ok((
             OperationTransaction {
                 session,

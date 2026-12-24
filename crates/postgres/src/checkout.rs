@@ -46,6 +46,17 @@ impl CheckoutError {
             source: source.map(Arc::new),
         }
     }
+
+    /// The type of the failure for a host log.
+    pub(crate) fn error_type(&self) -> &'static str {
+        match self.type_ {
+            CheckoutErrorType::MissingCredentials => "missing credentials",
+            CheckoutErrorType::CredentialResolution => "credential resolution failed",
+            CheckoutErrorType::CredentialIdentity => "credential identity failed",
+            CheckoutErrorType::PoolBuild => "pool build failed",
+            CheckoutErrorType::PoolAcquire => "pool acquire failed",
+        }
+    }
 }
 
 impl Clone for CheckoutError {

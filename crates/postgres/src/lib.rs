@@ -29,7 +29,10 @@ pub use executor::{
 };
 
 mod sql_error;
-pub use sql_error::{SqlError, connection_lost, map_pg_error, postgres_error_detail};
+pub use sql_error::{
+    DatabaseCause, DatabaseFault, INVALID_IDENTITY, SqlError, connection_lost, map_pg_error,
+    postgres_error_detail,
+};
 
 mod transaction_identity;
 pub use transaction_identity::{

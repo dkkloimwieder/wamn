@@ -13,7 +13,6 @@ use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
 use super::identity::finish_guest_transaction;
 use super::query::interrupted_sql_error;
 use super::transaction::{Transaction, restore_connection, take_conn};
-use super::values::checkout_pg_error;
 use super::{Claim, CommitFailure, DatabaseTarget};
 
 // Autocommit can borrow any guest connection. These statements qualify all
@@ -356,7 +355,7 @@ impl WriteLog<'_> {
             .postgres
             .checkout_guest(self.target.project, self.target.env)
             .await
-            .map_err(checkout_pg_error)?;
+            .map_err(SqlError::Checkout)?;
         let result = query.fetch_all(&mut *connection).instrument(span()).await;
         match result {
             Ok(rows) => Ok(rows),

@@ -41,7 +41,7 @@ pub mod write_log;
 
 pub mod integrations;
 pub use host::OperationHost;
-pub use operation::{EventHandler, HandlerFailure, WorkflowNode};
+pub use operation::{EventHandler, HandlerFailure, HandlerFailureType, WorkflowNode};
 pub use operation_transaction::{OperationTransaction, PgCommitFailure};
 pub use resources::PgStatementTransaction;
 pub use status::{FailType, RunStatus};

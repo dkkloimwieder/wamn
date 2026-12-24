@@ -19,6 +19,7 @@ pub use types::{
 };
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::manifest::ENTITY_TABLE;
+use wamn_postgres::DatabaseFault;
 
 /// Run storage on a PostgreSQL connection the caller has already authorized.
 #[derive(Debug)]
@@ -91,16 +92,12 @@ impl PostgresRunStore<'_> {
             .map_err(|error| {
                 let operation = "admit and lease workflow run";
                 if matches!(run.trigger, RunTrigger::DataChange)
-                    && let Some(database) = error.as_database_error()
-                    && let Some(code) = database.code()
+                    && let fault = DatabaseFault::from(&error)
+                    && let Some(code) = fault.sqlstate()
                     && (code.starts_with("22") || code.starts_with("23"))
                 {
                     // PostgreSQL messages and DETAIL can include row values.
-                    let detail = match database.constraint() {
-                        Some(name) => format!("SQLSTATE {code}, constraint {name}"),
-                        None => format!("SQLSTATE {code}"),
-                    };
-                    return LeaseError::contract(operation, detail);
+                    return LeaseError::invalid(operation, fault);
                 }
                 postgres_error(operation, &error)
             })?;
@@ -518,11 +515,9 @@ fn decode_row_error(field: &str, error: &sqlx::Error) -> LeaseError {
 /// Preserve the database message and constraint, without row-bearing DETAIL or HINT.
 /// Run rows contain application inputs, results, and invocation context.
 pub fn postgres_error(operation: &'static str, error: &sqlx::Error) -> LeaseError {
-    LeaseError::new(
-        LeaseErrorType::Storage,
-        operation,
-        wamn_postgres::postgres_error_detail(error),
-    )
+    let mut failure = LeaseError::storage(operation, DatabaseFault::from(error));
+    failure.detail = wamn_postgres::postgres_error_detail(error);
+    failure
 }
 
 pub(super) fn executor_open_error(error: wamn_postgres::ExecutorOpenError) -> LeaseError {
