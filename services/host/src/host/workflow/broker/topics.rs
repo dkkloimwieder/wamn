@@ -198,7 +198,7 @@ async fn operations_publish_topic_messages() -> anyhow::Result<()> {
     )
     .await?;
     let answer = publish(routes, "first", RECORD, record(&refused, 1, 1)).await?;
-    assert!(answer.is_some());
+    assert_eq!(answer.as_deref(), Some("internal_error"));
     database::execute(
         &mut admin,
         "ALTER TABLE inventory.counter_event DROP CONSTRAINT refuse;

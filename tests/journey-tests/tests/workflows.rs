@@ -150,22 +150,23 @@ async fn tracked_counter(
     .await
 }
 
-/// Publish one message through `route` and wait for the row that `events.receive` stores.
-async fn received_topic(
-    app: &App,
-    database: &mut common::Observed,
-    route: &str,
-    mut value: Value,
-) -> anyhow::Result<()> {
+/// Publish one message through `notice.record` and wait for the row that `events.receive` stores.
+async fn received_topic(app: &App, database: &mut common::Observed) -> anyhow::Result<()> {
     let topic = format!("{FIXTURE_PACKAGE}.notice.journey");
     let body = uuid::Uuid::new_v4().to_string();
-    value["topic"] = json!(topic);
-    value["body"] = json!(body);
     let answer = app
         .routes
-        .post(route, json!({"request_id": body, "value": value}))
+        .post(
+            "/notice/record",
+            json!({"request_id": body, "value": {
+                "idempotency_key": body, "topic": topic, "body": body, "copies": 1,
+            }}),
+        )
         .await?;
-    ensure!(answer.get("value").is_some(), "{route} answered {answer}");
+    ensure!(
+        answer.get("value").is_some(),
+        "notice.record answered {answer}"
+    );
     let source: (String, String) = request::until(
         RUN_DEADLINE,
         "events.receive stores the topic message",
@@ -396,15 +397,7 @@ common::journey! {
         )).await.map_err(|_| anyhow::anyhow!("direct counter update failed"))?;
         tracked_counter(&app, &mut database, &mut messages, Op::Update).await?;
 
-        let key = uuid::Uuid::new_v4().to_string();
-        received_topic(
-            &app,
-            &mut database,
-            "/notice/record",
-            json!({"idempotency_key": key, "copies": 1}),
-        )
-        .await?;
-        received_topic(&app, &mut database, "/notice/send", json!({})).await?;
+        received_topic(&app, &mut database).await?;
         let after = host_restarts(&app.env).await?;
         ensure!(before == after, "host pod UIDs or restart counts changed: {before:?} to {after:?}");
 

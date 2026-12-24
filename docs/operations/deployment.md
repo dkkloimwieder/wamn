@@ -153,6 +153,7 @@ A deploy between these two steps selects the new ingress guest for a host that d
 The deploy then fails, and the application returns to its previous release. A first install is removed.
 
 Between steps 2 and 3, the old ingress guest runs on the new host. Requests and responses work as before.
+In the upgrade that adds topic messages, an application does not start on the new host until you deploy it again, so follow [its upgrade steps](queued-automation.md#upgrade-data-change-workflows).
 The host writes an `unfinished` event without a status for each authenticated signed request, also for a request that succeeded.
 The severity is `warn`, or `error` if the host knows an operation failure. The `log_level` of the connection still applies.
 Do not read these events as failed requests until you deploy the application again. Events for refused requests are correct.

@@ -537,7 +537,7 @@ The host does not promise an order. Parallel sends and retries can change it.
 A topic message is lost in these cases:
 
 - The host stops after the commit and before the send. At shutdown, the host sends the remaining messages within its [drain budget](execution.md#process-lifecycle). A host that fails leaves no log of the messages that it held.
-- Each attempt to send fails. When attempts fail at once, the host makes the last one 15.5 seconds after the commit and drops the message at 30 seconds. A NATS outage of about 16 seconds or more can therefore lose a message.
+- Each attempt to send fails. When attempts fail at once, the host makes the last one 15.5 seconds after the commit and drops the message at 30 seconds. A NATS outage of about 16 seconds or more can therefore lose a message. If one commit has more than 384 messages and each attempt waits its full 5 seconds, a message can get no attempt, and the log cause is `no attempt before the retry limit`.
 - The result of the commit is unknown, for example after a lost PostgreSQL connection or a request that ends during the commit. The host does not send, even if PostgreSQL completed the commit. It logs one error with the message IDs: `topic messages not sent because the commit outcome is unknown`.
 - The Topic stream is full or the message is seven days old. The oldest messages go first.
 - The handler's consumer did not exist when the stream stored the message.
