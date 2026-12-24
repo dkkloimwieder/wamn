@@ -1267,7 +1267,9 @@ Type the project ID at the terminal prompt, or pass `--confirm PROJECT`. The res
 The registry must authorize data loss by recording the environment as disposable.
 Reset stays within the selected project database.
 
+Before a reset, pause writes and [let pending deliveries finish](queued-automation.md#let-pending-deliveries-finish).
 Before stopping users, WAMN resolves all retained package artifacts and validates their migration files.
+It also checks the handlers of the installed packages. If a handler role is inactive, it refuses the reset and stops nothing.
 The lifecycle lock excludes application deployment during reset.
 Reset stops application hosts and event users.
 It drops the objects owned by the migration login and restores that login's grants.
@@ -1529,11 +1531,13 @@ The operation worker holds the environment lock through SQL and the application 
 A CI completion order does not set deployment precedence.
 
 Published tables must be permanent and have a primary key, even with [REPLICA IDENTITY FULL](../application-schema-changes.md#capture-previous-values).
+A partition or an inherited table [cannot be published](../architecture/data-access.md#event-capture).
 The deployment worker accepts only DEFAULT and FULL. It names invalid tables, keeps published tables and skips invalid additions after a failure.
 Before upgrading to events with `app`, [disable all enabled Data change workflows](queued-automation.md#upgrade-data-change-workflows) in each affected environment.
 Refresh updates the project readers before the environment host. It keeps application releases.
 Wait for refresh to finish before deploying any package with a handler.
 Redeploy each app with the matching workflow service before enabling its workflows again.
+After the first deploy with a handler, make sure that [its consumer exists](queued-automation.md#find-event-consumers) before you resume writes.
 Refresh applies the project migration that supplies the [event trigger](../architecture/data-access.md#event-capture) function.
 Deploy waits up to five seconds for a table lock to change the trigger. If the lock times out, let the blocking transaction finish and retry the deploy.
 For [direct SQL](queued-automation.md#write-through-sql), bind the user before writing to a captured table.

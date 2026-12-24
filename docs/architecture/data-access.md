@@ -1430,6 +1430,7 @@ It emits one transactional `wamn.transaction` message at depth zero, omits an em
 Each package commits its relation maps and reader grants with its installed digest.
 WAMN updates the publication once for all committed packages, even if a later package fails.
 Each published table must be permanent and have a primary key and [DEFAULT or FULL replica identity](../application-schema-changes.md#capture-previous-values).
+WAMN refuses a table with a parent, which is a partition or an inherited table, because a write through the parent does not fire the event trigger of the child.
 Removing a model or package leaves its published table in capture until a migration drops the table.
 Project apply and refresh rebuild the table list from installed package manifests. An empty list keeps the publication, position and reader.
 

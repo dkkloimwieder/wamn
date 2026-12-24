@@ -27,10 +27,11 @@ If a replacement needs a different consumer filter or start sequence, disable th
 
 ## Upgrade Data change workflows
 
-1. Before the platform rollout, pause writes and let pending deliveries finish if you cannot skip changes. Record and disable every enabled Data change workflow in every app of the affected environments.
+1. Before the platform rollout, pause writes and [let pending deliveries finish](#let-pending-deliveries-finish) if you cannot skip changes. Record and disable every enabled Data change workflow in every app of the affected environments.
 2. Wait for environment refresh to finish and verify that all readers and host pods run the new version. Refresh updates active readers before hosts. An old reader ignores transaction metadata with `app`, so those events have no user and depth zero. An old host ends delivery of an event with `app`.
 3. Redeploy every app with the new platform bundle. The application chart supplies the workflow service, which must match the host version. Plan for downtime until they match. Deploy the first package with a handler only after refresh.
-4. Enable the workflows you disabled, then resume writes. This creates new consumers with one exact [subject](../architecture/platform-services.md#events) filter per operation, including the package and model.
+4. After the first deploy with a handler, make sure that [its consumer exists](#find-event-consumers). A new consumer starts at new messages, so JetStream does not deliver earlier changes to the handler.
+5. Enable the workflows you disabled, then resume writes. This creates new consumers with one exact [subject](../architecture/platform-services.md#events) filter per operation, including the package and model.
 
 The new consumer starts after the stream position recorded at enable. It skips changes made while disabled.
 If a stored version has a condition, move the check to the first node after entry and save a new version without the condition before enabling it.
@@ -44,6 +45,64 @@ Wait until the old readers and hosts are in place before enabling workflows, so 
 Events without `app` still work with the new host. A message in an incompatible older format ends delivery like any permanent refusal.
 The host logs one error with the subject and message ID. Storage faults count toward the [delivery limit](../architecture/platform-services.md#data-change-delivery).
 
+## Find event consumers
+
+You need `kubectl` access to the `platform` namespace and `jq`.
+Set the org, environment and project. The command reads the consumers of the project stream from the NATS monitor.
+
+```bash
+(
+  set -e -o pipefail
+  org='<org>' env='<env>' project='<project>'
+  stream="EVT_${#org}_${org}_${#env}_${env}_${#project}_${project}"
+  for member in wamn-nats-0 wamn-nats-1 wamn-nats-2; do
+    kubectl -n platform exec "$member" -c nats -- \
+      wget -q -T 5 -O- 'http://127.0.0.1:8222/jsz?accounts=true&streams=true&consumers=true&config=true&limit=-1' |
+      jq -r --arg member "$member" --arg stream "$stream" '
+        .account_details[]?.stream_detail[]? | select(.name == $stream) |
+        .consumer_detail[]? | select(.cluster.leader == $member) |
+        [.name, (.config.filter_subject // (.config.filter_subjects | join(","))),
+         .created, "pending=\(.num_pending)", "unacknowledged=\(.num_ack_pending)"] | @tsv'
+  done
+)
+```
+
+Each line gives the consumer name, its subject filter, its creation time and two counts.
+`pending` counts messages that JetStream has yet to deliver. `unacknowledged` counts delivered messages that have yet to finish, including messages that wait for a retry.
+The command reads each consumer from its leader, because the other members can report zero pending messages.
+If a member does not answer or a known consumer is missing, run the command again.
+
+The name of a handler consumer starts with `handler_`. The name of a workflow consumer starts with `workflow_`.
+For each topic of the handler, find a `handler_` line with the filter `evt.<org>.<env>.<project>.<package>.<model>.<op>`.
+A topic that ends with `*` has a filter that ends with `*`.
+If several handlers use one topic, each handler has its own line with the same filter.
+After you rename a handler, the old consumer can remain. The new consumer has the later creation time.
+
+The workflow service requests missing consumers every 30 seconds.
+If the line does not appear, search the host logs for `handler consumer unavailable`. Do not resume writes until the line appears.
+
+## Let pending deliveries finish
+
+1. Pause all writes, including direct SQL. Keep the applications and the reader running.
+2. Set `namespace` and `cluster` as in [Recover a lost CDC slot](backup-and-recovery.md#recover-a-lost-cdc-slot). Record the current write-ahead log position in the project database.
+
+   ```bash
+   position="$(kubectl -n "$namespace" exec "${cluster}-1" -c postgres -- psql -U postgres -Atc \
+     'select pg_current_wal_lsn()')"
+   ```
+
+3. Repeat this query until it prints `t`. The reader has then published every earlier change.
+
+   ```bash
+   kubectl -n "$namespace" exec "${cluster}-1" -c postgres -- psql -U postgres -Atc \
+     "select confirmed_flush_lsn >= '$position' from pg_replication_slots where slot_name like 'wamn_cdc_%'"
+   ```
+
+4. [Read the consumers](#find-event-consumers) until each line shows `pending=0` and `unacknowledged=0`.
+5. Handlers and workflows can write rows that start new events. Repeat steps 2 to 4 until the first read in step 4 shows only zeros.
+
+A consumer that no running application uses keeps its counts until JetStream removes it.
+
 ## Write through SQL
 
 Bind the user in the same transaction as the write. In a fresh psql session, enter the user's principal UUID and put the statements before `COMMIT`.
@@ -52,11 +111,12 @@ Bind the user in the same transaction as the write. In a fresh psql session, ent
 \prompt 'User principal UUID: ' principal_id
 BEGIN;
 SELECT set_config('wamn.principal_id', :'principal_id'::uuid::text, true),
-       set_config('wamn.operation', 'direct-sql', true);
+       set_config('wamn.operation', 'admin:correct-orders', true);
 -- Write the rows here.
 COMMIT;
 ```
 
+Replace `correct-orders` with the purpose of your write, in lowercase words joined by hyphens. See [administrative SQL](../architecture/data-access.md#actors).
 Leave the app unset. The trigger supplies the user and depth zero for the transaction.
 SQLSTATE `55000`, `actor-required`, means the statement had no bound user. Roll back and repeat the transaction with the user set.
 
