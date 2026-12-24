@@ -133,7 +133,7 @@ The dev loop watches package roots, `packages/guests/`, shared WIT, and direct a
 An edit to these inputs rebuilds the affected components.
 
 WIT bindings read canonical package directories through ordered `path` lists. Put dependencies before the consumer world.
-Shared WIT packages define the node, PostgreSQL, connection, JetStream, HTTP authentication, and blobstore interfaces.
+Shared WIT packages define the node, PostgreSQL, topic, connection, JetStream, HTTP authentication, and blobstore interfaces.
 The HTTP guest calls typed application operations through `wamn:operation`. Native ingress handlers serve platform routes.
 Workflow owns native event matching.
 Shared WASI definitions live under `wit/wasi-cli` and `wit/wasi-clocks`.
@@ -246,13 +246,40 @@ The schema module that `wamn.k` imports as `manifest` is [`crates/codegen/kcl/ma
 
 An overlay's `wamn.k` imports nothing from its base; `base_dependencies` stays a declaration (package, version, digest, operations) as today, because the pin is the contract and a language-level import would let the overlay drift from the sealed base. The language adds comments and defaults to the overlay; it does not compose the two packages.
 
+### Publish a topic message from a component
+
+Any command, workflow node or handler can [publish a topic message](../architecture/platform-services.md#publish-a-topic-message) to the handlers of its project.
+A read operation cannot publish. Use [Data change](#add-a-data-change-handler) when a message must not be lost.
+
+1. Choose the full name, for example `platform_fixture.notice.created`. Start with your package or a base package that your manifest pins.
+2. Call the guest crate from the operation. The first value is the full name. The second is the body as text, for example JSON.
+
+   ```rust
+   let published = wamn_guest::topic::publish("platform_fixture.notice.created", body).await;
+   ```
+
+3. Handle the `PublishError` in `published`. A refused message does not roll back the transaction. To undo the SQL, return an error from the operation.
+4. Run [wamn build](#wamn-build). The guest crate supplies the WIT import, so `wamn.k` needs no entry for the topic.
+
+If the operation has a transaction, the host sends the message after the commit.
+A command has a transaction by default, also without SQL. An event handler has one only if it declares SQL. To send at once and get the result, declare a command without SQL and set these values:
+
+```kcl
+connection = None
+transaction = None
+automatic_retry = None
+idempotent_by = "stateless"
+```
+
 ### Add a Data change handler
 
-1. Add a [handler declaration](../architecture/platform-services.md#data-change-handlers) to `custom_operations` in `wamn.k`. Choose an active role with the permissions the handler needs.
+Use the same steps for a [topic handler](../architecture/platform-services.md#topic-handlers).
+
+1. Add a [handler declaration](../architecture/platform-services.md#data-change-handlers) to `custom_operations` in `wamn.k`. List Data change topics, topic names or both. Choose an active role with the permissions the handler needs.
 2. Export `run` with the platform `event-input` and `node-error` types. Follow the [fixture WIT](../../packages/fixtures/platform_fixture/component/wit/deps/platform-fixture-events/custom.wit) and [Rust implementation](../../packages/fixtures/platform_fixture/component/src/events.rs).
 3. For SQL, declare `statements` and put the files under `command/`. For example, `events.track` uses [save.sql](../../packages/fixtures/platform_fixture/command/events/track/save.sql). Use `operation_transaction()` for the generated calls.
-4. Run [wamn build](#wamn-build). The build rejects overlapping topics, an incorrect input type and local models that are missing or excluded from capture.
-5. Deploy the package. Before migrations, deploy checks the role and the captured models of other installed or incoming packages. A missing source package produces a warning and deployment continues.
+4. Run [wamn build](#wamn-build). The build rejects overlapping topics, an incorrect input type and local models that are missing or excluded from capture. It does not check that a component publishes a topic name.
+5. Deploy the package. Before migrations, deploy checks the role and the captured models of other installed or incoming packages. A missing source package produces a warning and deployment continues. A new handler receives only messages that arrive after its [consumer exists](queued-automation.md#find-event-consumers).
 
 ### Written join order
 

@@ -474,7 +474,7 @@ Text fields keep the WIT `string` type.
 The converter derives deletion markers from absent change data. It omits that data from a deleted row.
 A refusal without details returns an empty object. Absent optional refusal details stay omitted.
 Before execution, the host binds each invocation in one registry with a shared lifetime and trace context.
-`wamn-plugin` owns identity, event depth, the transaction and the WAL position.
+`wamn-plugin` owns identity, event depth, the transaction with its unsent [topic messages](platform-services.md#when-the-host-sends), and the WAL position.
 `wamn-connection` owns the release context and the attested connection invocation.
 SQL binding makes sure that the release and identity match before execution.
 HTTP, storage and integration dispatch read the connections record from the same registry.
@@ -526,7 +526,7 @@ The host sets the executing principal in the `wamn.principal_id` setting of each
 [Record history](data-access.md#record-history) stamps that principal on every write.
 
 - An authenticated caller of a route binds its principal id.
-- Native event admission and [Data change handlers](platform-services.md#data-change-handlers) run as the workflow user.
+- Native event admission, [Data change handlers](platform-services.md#data-change-handlers) and [topic handlers](platform-services.md#topic-handlers) run as the workflow user.
 - An automation delivery binds its admitted service principal.
 - A schedule delivery binds the environment's `workflow` user.
 - A workflow run binds its execution principal.
@@ -1580,6 +1580,8 @@ NATS retries unadmitted events within the [delivery limits](platform-services.md
 At the end of the delay, the host stops accepting connections and refuses new HTTP requests on existing connections.
 The host waits for ingress connections to close and reserves time to stop workloads and clean up the native runtime.
 The host stops workloads locally and proceeds to native cleanup without waiting for the operator to send stop requests.
+After the workloads stop, the host sends the remaining [topic messages](platform-services.md#when-the-host-sends) during native cleanup, within the same deadline. Its NATS connection stays open for these sends.
+If the deadline passes first, the host logs `topic message lost` for each remaining message, with the cause `the host stopped`.
 After refusal, the edge closes idle upstream connections within about one renewal period (three seconds by default) plus its cleanup interval.
 At the start of drain, the host closes idle PostgreSQL connections for both logins in every project.
 Active connections close when their work ends. Requests can acquire fresh connections during drain.

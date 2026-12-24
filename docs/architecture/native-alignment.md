@@ -23,6 +23,7 @@ These choices make no general performance assertion.
 | Owner | Reason retained | Condition for replacement |
 | --- | --- | --- |
 | [`wamn:postgres`](data-access.md) | Commands need one exclusive session through admitted SQL and transaction finalization. | Native availability alone does not authorize a second database path. |
+| [`wamn:topic`](platform-services.md#publish-a-topic-message) | The host sends a message only after the commit and sets the app, depth, message ID and trace. The stock JetStream interface sends at once and takes the subject and headers from the guest. | A native publish call must join the operation transaction and keep the subject and headers under host control. |
 | Ambient WASI CLI | Keep process arguments, environment and standard streams out of application and integration guests. | Native store construction must supply an empty CLI context. |
 | [Import admission](platform-services.md#import-admission) | Publication refuses unsupported authority before distribution. | Preserve the project contract when considering any native replacement. |
 | [Immutable workflow graph releases](overview.md#release-identity) | Project-owned declarations need admission, rollback identity, and exact provenance. | Reconsider when native links supply equivalent project and per-link authorization. |

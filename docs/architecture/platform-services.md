@@ -11,6 +11,7 @@ The host checks whether it implements the imported functions when it loads the c
 An absent pair refuses, without other version ranges, normalization, or namespace guesses.
 An application component can import `wamn:postgres/statements@0.4.0` with the Postgres grant.
 Each query uses the operation transaction.
+Every package component can import `wamn:topic/publisher@0.1.0` to [publish a topic message](#publish-a-topic-message). The edge bundle refuses this import.
 The platform's own native workloads use their separate publication authority.
 
 Ambient interfaces support execution without a declared external effect.
@@ -362,11 +363,12 @@ If a handler needs order, use the position. A later event can arrive before an e
 
 Workflow admission rejects invalid envelopes.
 Subjects use `evt.<org>.<env>.<project>.<package>.<model>.<op>`.
-Each project has its own source stream. Length-prefixed stream names distinguish the full org, environment, and project coordinates.
-The stream keeps messages for up to seven days and holds up to 256 MiB. It discards the oldest messages first.
+Each project has two streams: `EVT_` for Data change events and `TOPIC_` for [topic messages](#publish-a-topic-message).
+Length-prefixed stream names distinguish the full org, environment, and project coordinates.
+Each stream keeps messages for up to seven days and holds up to 256 MiB. When a stream is full, it discards the oldest messages first.
 
-The platform runs three NATS members in operator mode. Each member runs JetStream, and each source stream uses three replicas.
-Consumers inherit the three replicas from their source stream.
+The platform runs three NATS members in operator mode. Each member runs JetStream, and each project stream uses three replicas.
+Consumers inherit the three replicas from their stream.
 TLS protects standard client connections and traffic between members. NATS user JWTs authenticate clients.
 Identity signs internal logins for `STANDARD` connections only.
 At the next environment apply, the worker asks identity to sign the stored keys again.
@@ -380,14 +382,14 @@ NATS sends clients no list of member addresses.
 Ordinary clients reconnect through the NATS Service.
 [NATS cluster timings and known failure](../operations/deployment.md#nats-cluster-timings-and-known-failure)
 
-The environment worker looks up the project stream through the NATS Service.
+The environment worker looks up both project streams through the NATS Service.
 For an existing stream, the worker disables atomic publishing in place.
 If the stream allows per-message expiry and its maximum age is zero, the worker sets the maximum age to seven days.
 NATS 2.15.4 refuses to disable per-message expiry once enabled, so the worker leaves that setting unchanged.
 The reader sends no expiry header. The stream enforces the age and byte limits.
 The worker preserves all other fields and compares the proposed configuration and the NATS response with the stream declaration.
 If a required field differs, provisioning fails. The worker never recreates an existing stream.
-If NATS reports that the stream is missing or that JetStream is not enabled for the account, the worker connects directly to each member.
+If NATS reports that a stream is missing or that JetStream is not enabled for the account, the worker connects directly to each member.
 It uses its stream administrator credentials for these connections.
 Each connection loads the environment account and enables JetStream on that member.
 The worker keeps those connections open until it gets the stream request result.
@@ -464,10 +466,88 @@ On reactivation, the worker replaces revoked host and reader credentials before 
 
 The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
 The NATS plugin sets `workloadConfig: deny`.
-The `workflow` binding limits access to the application's project stream and subjects.
+The `workflow` binding limits access to the two streams of the application's project and their subjects.
+The native workflow login is the only login that can publish to `topic.<org>.<env>.>`. NATS refuses a publish from the `workflow` login to these subjects.
 The NATS HTTP monitor binds to loopback.
 
+### Publish a topic message
+
+A topic message is text that application code sends to the handlers of a project.
+Use Data change when a message must not be lost. The host can [lose a topic message](#what-can-be-lost).
+
+```wit
+publish: async func(topic: string, body: string) -> result<_, publish-error>;
+
+variant publish-error {
+    invalid-topic(string),
+    too-large,
+    read-operation,
+    unavailable,
+}
+```
+
+`topic` is the full name `<package>.<topic>` without wildcards. It has at most 200 characters.
+`<topic>` has one or more parts separated by dots. A part uses letters, digits, `_` and `-`. The first part cannot be `wamn`.
+No package declares the topics that it publishes, so a new topic needs no deploy.
+
+A component can publish under its own package name and under the name of each base package that its manifest pins.
+The host cannot tell the members of a composed component apart. All code in the component can use each of these names.
+
+The host builds the subject `topic.<org>.<env>.<project>.<app>.<package>.<topic>`. The app is the one that runs the operation.
+The host also sets these headers:
+
+- `Nats-Msg-Id` is a new UUIDv7.
+- `wamn-depth` is the [depth](execution.md#workflows) of the publishing operation.
+- `traceparent` and `tracestate` carry the trace of the call.
+
+The host does not interpret the body. The publisher chooses the format.
+
+| Error | Cause |
+| --- | --- |
+| `invalid-topic` | The name breaks a rule, or the component cannot use the package name. The text gives the rule. |
+| `too-large` | The body has more than 1,000,000 bytes, or the messages of one transaction have more than 4 MiB. The host also returns this error when the headers and body exceed the NATS message limit. |
+| `read-operation` | The caller entered through a read operation, which cannot publish. |
+| `unavailable` | The host holds too many messages, a send without a transaction failed, or the transaction already ended. |
+
+The 4 MiB limit counts the subject, headers and body of each message. A batch write has one transaction for each item.
+Each host holds at most 64 MiB of messages, from the call until it sends or drops them. Above that limit, `publish` returns `unavailable`.
+
+### When the host sends
+
+In an operation with a transaction, `publish` keeps the message with the transaction and returns without a call to NATS.
+The host sends the message after the commit succeeds. After a rollback, it drops the message.
+This applies to commands, workflow nodes and handlers. The send continues if the request ends or the caller cancels it after the commit.
+Success means that the host holds the message. A later failure appears only in the host log.
+A repeated request with a completed [write-log claim](data-access.md#the-write-log) returns the stored result and publishes nothing.
+
+The host waits at most five seconds for each JetStream acknowledgement and retries with the same message ID. The delay starts at 500 milliseconds and doubles.
+If each attempt fails at once, the host makes attempts at 0, 0.5, 1.5, 3.5, 7.5 and 15.5 seconds after the commit.
+JetStream remembers message IDs for 120 seconds, so these retries store one copy.
+The host drops the message 30 seconds after the commit. It then logs one `topic message lost` error with the app, topic, message ID and cause.
+
+In an operation without a transaction, `publish` sends once and waits for the acknowledgement. An event handler without SQL has no transaction.
+It waits at most five seconds and never past the operation deadline. A failure returns `unavailable`.
+NATS can store a message although `publish` returned `unavailable`. A new call uses a new message ID and can store a second copy.
+Background work that publishes after the host ended the operation's transaction also gets `unavailable`.
+
+The host does not promise an order. Parallel sends and retries can change it.
+
+### What can be lost
+
+A topic message is lost in these cases:
+
+- The host stops after the commit and before the send. At shutdown, the host sends the remaining messages within its [drain budget](execution.md#process-lifecycle). A host that fails leaves no log of the messages that it held.
+- Each attempt to send fails. When attempts fail at once, the host makes the last one 15.5 seconds after the commit and drops the message at 30 seconds. A NATS outage of about 16 seconds or more can therefore lose a message.
+- The result of the commit is unknown, for example after a lost PostgreSQL connection or a request that ends during the commit. The host does not send, even if PostgreSQL completed the commit. It logs one error with the message IDs: `topic messages not sent because the commit outcome is unknown`.
+- The Topic stream is full or the message is seven days old. The oldest messages go first.
+- The handler's consumer did not exist when the stream stored the message.
+- Delivery to the handler ends after a permanent refusal or at the [delivery limit](#data-change-delivery).
+
+The last three cases also apply to a Data change event. The first three do not, because the reader publishes committed changes from the PostgreSQL log and retries until JetStream acknowledges them.
+
 ### Data change handlers
+
+This section covers Data change topics and the rules for handlers of both types. [Topic handlers](#topic-handlers) lists what differs for topic messages.
 
 Declare a private `event_handler` in `custom_operations` in `wamn.k`.
 Give it an active role and at least one topic. For example, this handler observes inserts.
@@ -480,8 +560,8 @@ Give it an active role and at least one topic. For example, this handler observe
 ```
 
 Write `<package>.wamn.cdc.<model>.<op>`. Use `insert`, `update`, `delete` or `*` for the operation.
-Name the source package and model exactly. Only Data change topics are available.
-Topics within one handler must not overlap. Different handlers can listen to the same change.
+Name the source package and model exactly.
+One handler can list topics of both types. Topics within one handler must not overlap, wildcards included. Different handlers can listen to the same topic.
 The handler has no public route, workflow call, custom input, result value or declared errors.
 
 ```wit
@@ -494,6 +574,7 @@ interface observe {
 
 `message-id` is the broker message ID. Optional `app` identifies the writing application.
 `subject` is the full broker subject. `body` is the whole event as JSON text, without a CloudEvents wrapper.
+`topic` is the exact topic without wildcards, for example `platform_fixture.wamn.cdc.counter.insert`. Use it to tell the messages of one handler apart.
 A Rust handler can return success without SQL.
 
 ```rust
@@ -512,16 +593,46 @@ Its writes carry that depth. Depth 15 runs at 16. An event at depth 16 ends deli
 
 With SQL, one host transaction claims the unversioned operation and message ID in `platform.write_log`, runs the SQL and commits.
 The service acknowledges after commit. A completed claim lets it acknowledge a repeat without running the handler again.
-Without SQL there is no claim or transaction. Make outside calls safe to repeat.
+Without SQL there is no claim or transaction. Make outside calls safe to repeat. A repeated delivery also publishes its topic messages again.
 Keep SQL and outside calls separate. As for commands, the host does not enforce this practice.
+
+### Topic handlers
+
+Write `<package>.<topic>` in `topics`. This handler receives each message that has one part after `notice`.
+
+```kcl
+"events.receive" = manifest.EventHandler("events.receive") {
+    topics = ["platform_fixture.notice.*"]
+    role = "admin"
+}
+```
+
+Wildcards are valid only in `<topic>`. `*` is one part. `>` is the rest of the name and is valid only at the end.
+`platform_fixture.>` selects every topic message of the package. It never includes a Data change event, because those use another stream.
+Deploy cannot tell whether a component publishes the topic. If the source package is missing, deploy prints a warning and continues.
+
+`event-input` has the same fields for a topic message:
+
+- `app` is always set. It is the publishing app from the subject.
+- `topic` is the exact name `<package>.<topic>`.
+- `body` is the text that the publisher sent.
+
+The host needs exactly one `Nats-Msg-Id` header and one valid `wamn-depth` header.
+Delivery ends immediately if one of these headers is missing, repeated or invalid, or if the depth is 16 or more. It also ends for a wrong subject or a body that is not UTF-8.
+The handler runs at `wamn-depth` plus one and continues the trace of the publish call. If the trace headers are missing, repeated or invalid, the handler still runs, without the trace of the publisher.
+
+If two apps run the same package, either app can run the handler for a message of the other app.
+The app that pulls the message supplies the code and the connections. Its name goes on the rows and topic messages that the handler writes.
+Read the publishing app from `event-input`.
 
 ### Data change delivery
 
+This policy covers handlers of both types.
 Each project has one durable pull consumer per handler package, local handler name and topic.
 Its name is `handler_` followed by the SHA-256 digest in hexadecimal of those three values, with lengths for the first two.
 Apps that run the same package share the consumer. Different versions of the package compete for the same messages when the handler and topic are the same.
 When the workflow service requests its list, the host creates missing consumers. A new consumer starts with new messages.
-Events before the first creation of the consumer are not delivered. JetStream removes a consumer after seven days of inactivity.
+Messages before the first creation of the consumer are not delivered. JetStream removes a consumer after seven days of inactivity.
 Delivery is at least once within retention and retry limits. There is no order guarantee.
 
 The workflow service pulls messages and extends the acknowledgement wait during execution.

@@ -28,18 +28,23 @@ If a replacement needs a different consumer filter or start sequence, disable th
 ## Upgrade Data change workflows
 
 1. Before the platform rollout, pause writes and [let pending deliveries finish](#let-pending-deliveries-finish) if you cannot skip changes. Record and disable every enabled Data change workflow in every app of the affected environments.
-2. Wait for environment refresh to finish and verify that all readers and host pods run the new version. Refresh updates active readers before hosts. An old reader ignores transaction metadata with `app`, so those events have no user and depth zero. An old host ends delivery of an event with `app`.
-3. Redeploy every app with the new platform bundle. The application chart supplies the workflow service, which must match the host version. Plan for downtime until they match. Deploy the first package with a handler only after refresh.
-4. After the first deploy with a handler, make sure that [its consumer exists](#find-event-consumers). A new consumer starts at new messages, so JetStream does not deliver earlier changes to the handler.
-5. Enable the workflows you disabled, then resume writes. This creates new consumers with one exact [subject](../architecture/platform-services.md#events) filter per operation, including the package and model.
+2. Install the new platform with `wamn platform deploy`. Do not deploy an app until step 4 is complete. A host from before the refresh refuses the new app release, and the app does not start.
+3. Make sure that every NATS member is up. Then run `wamn platform rollout`, which refreshes each environment. Refresh creates the `TOPIC_` stream of each active project and renews the NATS logins, so that hosts can publish topic messages. If a member is down, refresh stops and names it. Run the rollout again after the member returns.
+4. Wait for environment refresh to finish and make sure that all readers and host pods run the new version. Refresh updates active readers before hosts. An old reader ignores transaction metadata with `app`, so those events have no user and depth zero. An old host ends delivery of an event with `app`.
+5. Build and publish each package with a handler again. `event-input` has the new field `topic`, and a handler built without it fails on the new host with `handler invocation failed`. After 32 failures, that handler loses the message.
+6. Redeploy every app with the new platform bundle. The application chart supplies the workflow service, which must match the host version. An app that you do not redeploy does not start on the new host, so plan for downtime until its redeploy.
+7. After the first deploy with a handler, make sure that [its consumer exists](#find-event-consumers). A new consumer starts at new messages, so JetStream does not deliver earlier messages to the handler.
+8. Enable the workflows you disabled, then resume writes. This creates new consumers with one exact [subject](../architecture/platform-services.md#events) filter per operation, including the package and model.
 
 The new consumer starts after the stream position recorded at enable. It skips changes made while disabled.
 If a stored version has a condition, move the check to the first node after entry and save a new version without the condition before enabling it.
 A run admitted before the upgrade from a version with a condition fails during recovery.
 The workflow input is the whole event. Use `op` for the operation.
 
-For a platform rollback, disable Data change workflows again and restore app releases without handlers and with the workflow service that matches the old host.
-An old host cannot read a `wamn.app` with handlers. Rolling back the platform leaves retained events unchanged.
+An inactive project gets its `TOPIC_` stream at the next environment apply or activation.
+
+For a platform rollback, disable Data change workflows again and restore the app releases that ran on the old host. Their workflow service matches that host.
+An old host cannot read a `wamn.app` with topic names or base packages. A host from before handlers also cannot read one with Data change handlers. Rolling back the platform leaves retained events and topic messages unchanged.
 Wait until the old readers and hosts are in place before enabling workflows, so the new consumers skip retained events with `app`.
 
 Events without `app` still work with the new host. A message in an incompatible older format ends delivery like any permanent refusal.
@@ -48,18 +53,18 @@ The host logs one error with the subject and message ID. Storage faults count to
 ## Find event consumers
 
 You need `kubectl` access to the `platform` namespace and `jq`.
-Set the org, environment and project. The command reads the consumers of the project stream from the NATS monitor.
+Set the org, environment and project. The command reads the consumers of both project streams from the NATS monitor.
 
 ```bash
 (
   set -o pipefail
   org='<org>' env='<env>' project='<project>'
-  stream="EVT_${#org}_${org}_${#env}_${env}_${#project}_${project}"
+  name="${#org}_${org}_${#env}_${env}_${#project}_${project}"
   for member in wamn-nats-0 wamn-nats-1 wamn-nats-2; do
     kubectl -n platform exec "$member" -c nats -- \
       wget -q -T 5 -O- 'http://127.0.0.1:8222/jsz?accounts=true&streams=true&consumers=true&config=true&limit=-1' |
-      jq -r --arg member "$member" --arg stream "$stream" '
-        .account_details[]?.stream_detail[]? | select(.name == $stream) |
+      jq -r --arg member "$member" --arg name "$name" '
+        .account_details[]?.stream_detail[]? | select(.name == "EVT_" + $name or .name == "TOPIC_" + $name) |
         .consumer_detail[]? | select(.cluster.leader == $member) |
         [.name, (.config.filter_subject // (.config.filter_subjects | join(","))),
          .created, "pending=\(.num_pending)", "unacknowledged=\(.num_ack_pending)"] | @tsv' ||
@@ -74,8 +79,12 @@ The command reads each consumer from its leader, because the other members can r
 If a member does not answer, the command names it and reads the other members. The consumers that it led are missing until JetStream moves them to a new leader. Wait a few seconds and run the command again until every known consumer appears.
 
 The name of a handler consumer starts with `handler_`. The name of a workflow consumer starts with `workflow_`.
-For each topic of the handler, find a `handler_` line with the filter `evt.<org>.<env>.<project>.<package>.<model>.<op>`.
-A topic that ends with `*` has a filter that ends with `*`.
+For each topic of the handler, find a `handler_` line with the matching filter:
+
+- A Data change topic has the filter `evt.<org>.<env>.<project>.<package>.<model>.<op>`.
+- A topic name has the filter `topic.<org>.<env>.<project>.*.<package>.<topic>`. The `*` after the project selects every app.
+
+The filter keeps the wildcards of the topic.
 If several handlers use one topic, each handler has its own line with the same filter.
 After you rename a handler, the old consumer can remain. The new consumer has the later creation time.
 
@@ -99,8 +108,8 @@ If the line does not appear, search the host logs for `handler consumer unavaila
      "select confirmed_flush_lsn >= '$position' from pg_replication_slots where slot_name like 'wamn_cdc_%'"
    ```
 
-4. [Read the consumers](#find-event-consumers) until the output has every known consumer and each line shows `pending=0` and `unacknowledged=0`.
-5. Handlers and workflows can write rows that start new events. Repeat steps 2 to 4 until the first read in step 4 shows only zeros.
+4. Wait 30 seconds, because a host can retry a topic message for that time after its commit. Then [read the consumers](#find-event-consumers) until the output has every known consumer and each line shows `pending=0` and `unacknowledged=0`.
+5. Handlers and workflows can write rows and publish topic messages that start new deliveries. Repeat steps 2 to 4 until the first read in step 4 shows only zeros.
 
 A consumer that no running application uses keeps its counts until JetStream removes it.
 
@@ -123,18 +132,30 @@ SQLSTATE `55000`, `actor-required`, means the statement had no bound user. Roll 
 
 ## Find a failing handler
 
+The steps are the same for Data change and topic messages.
 Search the host logs of every app that runs the package. Follow the handler, subject and message ID across pods.
-Each retry warning gives the target, delivery count and reason.
+Each `event delivery attempt failed` warning gives the target, delivery count and reason.
 If the database caused the failure, `step` names the failed step, such as `read role`, `begin and claim` or `commit`.
 `sqlstate` is the PostgreSQL error code. An error without a code has an `error_type` instead, such as `pool timeout` or `connection lost`.
 If the rollback also fails, `reason` keeps the first failure and `rollback_sqlstate` or `rollback_error_type` describes the rollback.
-The log never holds the database message, row values or handler text.
-Look for one `ended Data change delivery` error when delivery stops.
+The log never holds the database message, row values, handler text or message body.
+Look for one `ended event delivery` error when delivery stops.
 A permanent refusal ends immediately. Otherwise 32 failed deliveries end the attempt to process that message, even during a long database outage.
 
 Removing the handler package from one app leaves other apps on the same consumer.
 When the last app stops pulling, the host leaves the consumer in place. JetStream removes it after seven inactive days.
-Reinstalling after removal of the consumer starts with new messages. Earlier events are skipped.
+Reinstalling after removal of the consumer starts with new messages. Earlier messages are skipped.
+
+## Find a lost topic message
+
+Search the logs of every host pod in the environment for these errors. They never hold the message body.
+
+- `topic message lost` gives the app, topic, message ID and cause. The host drops a message 30 seconds after the commit, or earlier if the host stops.
+- `topic messages not sent because the commit outcome is unknown` gives only the message IDs. The rows can be in the database.
+
+The `wamn.topic` [span](observability.md#authorization-and-database-spans) of a sampled call links a message ID to its operation.
+If the log has no error, [find the handler's consumer](#find-event-consumers). A message that arrived before the consumer existed is not delivered.
+A full `TOPIC_` stream drops its oldest messages without a host log. See [what can be lost](../architecture/platform-services.md#what-can-be-lost).
 
 ## Run now
 

@@ -326,6 +326,7 @@ A matching schema alone does not establish operation or business compatibility.
 ## Inputs, queries, and transactions
 
 Code sends mail and makes HTTP, Kubernetes API, and NATS requests before a database transaction begins or after it ends. This rule applies to all network calls. It limits the time that code holds row locks and pooled connections. It also prevents slow or failed calls from deciding a commit.
+A [topic message](platform-services.md#publish-a-topic-message) follows the same rule: the host keeps it with the transaction and sends it after the commit.
 
 Create input omits server-owned identity, generated, revision, and audit fields.
 Omission lets the declared database default apply, while explicit null requires a nullable writable field.

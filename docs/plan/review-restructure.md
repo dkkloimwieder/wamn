@@ -317,20 +317,23 @@ Data change handlers and workflow admission follow the same [delivery limits](..
 
 ### W5. Topics
 
+Built on `app-topics` (`wamn-u2qhh`). [Decision 25](audit.md#25-handlers-for-data-change-and-topic-in-application-code) records the contract.
+
 - Topic messages get a second stream per project and environment, separate from the data change stream, with the same limits as environment data: 256 MiB and 7 days, dropping the oldest message when full.
 - The subject is `topic.<org>.<env>.<project>.<app>.<package>.<topic>`.
-- Apps publish through a WAMN call. The host sets app, package, depth and trace context. It sends after commit. Use Data change if losing a message between commit and send is unacceptable.
+- Apps publish through a WAMN call with the full name `<package>.<topic>`. The host sets app, depth, message ID and trace context. A read operation cannot publish.
+- With a transaction, the host sends after commit and retries for 30 seconds. Without one, it sends at once. Use Data change if losing a message between commit and send is unacceptable.
 - A new topic needs no deploy.
-- The body on the wire and in the stream is bytes, passed on unread. The publisher picks the format.
-- Three formulas must count two streams per project: the account's stream count and disk storage (`crates/identity/src/nats/claims.rs::account`), and the NATS store and its volume (`deploy/charts/platform/values.yaml`).
+- The body is text with at most 1,000,000 bytes, passed on unread. The publisher picks the format.
 - The edge device must support topics. That work is deferred.
 
 ### W6. Handlers in application code
 
 [Decision 25](audit.md#25-handlers-for-data-change-and-topic-in-application-code) covers both types.
 [Data change handlers](../architecture/platform-services.md#data-change-handlers) merged on 2026-12-24.
-Topic handlers are decided and not built. They use `event_handler` with `topics` and `role`.
-Write `<package>.<topic>` with wildcards only in the topic.
+[Topic handlers](../architecture/platform-services.md#topic-handlers) are built on `app-topics` (`wamn-u2qhh`). They use `event_handler` with `topics` and `role`.
+Write `<package>.<topic>` with wildcards only in the topic. One handler can list both types.
+`event-input` has the field `topic` for both types: the exact name without wildcards.
 
 ### W7. Topic entry and publish in workflows
 
@@ -338,6 +341,7 @@ Write `<package>.<topic>` with wildcards only in the topic.
 - Its consumer starts at new messages after enable. Authoring refuses overlapping subjects in one entry.
 - The workflow input is `{"subject": ..., "body": ...}`. A `bytes` body arrives as base64 text. The node contract does not change.
 - A workflow publishes through the platform node component `topic-publish`, built like `blob-put`. It uses the host publish call from W5. Its message id is built from `delivery-id`, `node-id` and `occurrence`. Its subject is under the workflow's own application only.
+- Open (`wamn-img2i`): the `bytes` setting and the message ID above disagree with decision 25. The publish call takes text, and the host makes each message ID. Settle both before this work starts.
 
 ### W8. Chain depth
 

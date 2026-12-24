@@ -19,13 +19,13 @@ Run the infrastructure install when you change the kind value `envDefaultCpuMill
 
 NATS runs three members, including on kind. Each member runs JetStream.
 On kind, each NATS member pod requests 70 millicores of CPU, for a total of 210 millicores across all three pods.
-Project event streams use three replicas. Consumers inherit the three replicas from their stream.
+Each project has a [Data change stream and a Topic stream](../architecture/platform-services.md#events). Both use three replicas. Consumers inherit the three replicas from their stream.
 The JetStream file store size and volume size apply to each member.
 Kubernetes prefers to place NATS members on different nodes and can place them together on one node.
 
-The environment worker looks up the project stream through the NATS Service.
+The environment worker looks up both project streams through the NATS Service.
 To refresh an existing stream, the worker uses that connection to check the stream.
-If NATS reports that the stream is missing or that JetStream is not enabled for the account, the worker connects to each member.
+If NATS reports that a stream is missing or that JetStream is not enabled for the account, the worker connects to each member.
 It uses its stream administrator credentials for these connections.
 
 If a member refuses the login, the worker waits about one second and tries that member once more, inside the same deadline.
@@ -1138,7 +1138,7 @@ That login creates and owns the empty publication. The worker revokes `CREATE` b
 CloudNativePG updates the same publication when the first captured table appears.
 When the last table drops, Helm removes the Publication object. The `retain` policy keeps the SQL publication.
 The CDC reader waits up to 120 seconds for its slot before it starts replication.
-The worker obtains a short-lived stream administration JWT from identity and creates the stream. It then saves the project configuration, including app removals.
+The worker obtains a short-lived stream administration JWT from identity and creates both project streams. It then saves the project configuration, including app removals.
 The reader stays paused while a capture gap is open.
 The shared host group uses the runtime operator chart at version 2.14.0.
 At startup, the host uses `POD_NAME` as its host ID and generates a scheduler user key in memory.
@@ -1154,11 +1154,11 @@ Run `wamn env deactivate-project ORG/ENV/PROJECT --data` to remove kept resource
 If the project release exists, the worker uninstalls it.
 For each instance, the worker reinstalls the same release with the keep policy off, then uninstalls it and waits for deletion.
 Type the same `ORG/ENV/PROJECT` at the terminal prompt, or pass `--confirm ORG/ENV/PROJECT` with `--data`.
-Plain deactivation keeps the project stream and the registered reader credential. Identity revokes other project users.
+Plain deactivation keeps both project streams and the registered reader credential. Identity revokes other project users.
 The worker removes application access to the retained database.
 For the last active project, the worker removes the host group. The environment boundary release keeps the shared host credentials.
 With `--data`, the worker stops the reader and clears its registration.
-It then removes the stream, the project credential from the shared Secret, the replication slot and the database.
+It then removes both streams, the project credential from the shared Secret, the replication slot and the database.
 The next apply creates a new Cluster and reader.
 
 These lifecycle requests return Jobs. The CLI polls `env.operation_status`.
@@ -1277,7 +1277,7 @@ The lifecycle lock excludes application deployment during reset.
 Reset stops application hosts and event users.
 It drops the objects owned by the migration login and restores that login's grants.
 It clears application catalog state and its history, runs, authored workflows, and application request claims.
-Reset keeps the event stream and handler consumers. A pending delivery from before reset can run a handler against the new tables, even if the handler committed before reset but had yet to acknowledge the message.
+Reset keeps both project streams and their consumers. A pending delivery from before reset can run a handler against the new tables, even if the handler committed before reset but had yet to acknowledge the message.
 It starts all number counters again at 1 and keeps counter-set claims within the write log's retention period.
 It clears package migration history and keeps platform migration history.
 It then applies every selected package's migrations in dependency order.
@@ -1539,19 +1539,20 @@ If a table with a parent is already published, WAMN refuses every later package 
 To correct this, add a migration that runs `ALTER TABLE <parent> DETACH PARTITION <table>` or `ALTER TABLE <table> NO INHERIT <parent>`. The parent then no longer includes the rows of that table.
 The check runs after the migrations of each package and covers all published tables. A release applies base packages first, so the check of a base package can refuse before a later package runs its migration.
 The deployment worker accepts only DEFAULT and FULL. It names invalid tables, keeps published tables and skips invalid additions after a failure.
-Before upgrading to events with `app`, [disable all enabled Data change workflows](queued-automation.md#upgrade-data-change-workflows) in each affected environment.
+Before a platform upgrade that changes the event or handler contract, [disable all enabled Data change workflows](queued-automation.md#upgrade-data-change-workflows) in each affected environment.
 Refresh updates the project readers before the environment host. It keeps application releases.
-Wait for refresh to finish before deploying any package with a handler.
-Redeploy each app with the matching workflow service before enabling its workflows again.
+Wait for refresh to finish before you deploy any app. A host from before the refresh refuses the new app release.
+Build and publish each package with a handler again before you redeploy its apps.
+Redeploy each app with the matching workflow service before enabling its workflows again. An app that you do not redeploy does not start on the new host.
 After the first deploy with a handler, make sure that [its consumer exists](queued-automation.md#find-event-consumers) before you resume writes.
 Refresh applies the project migration that supplies the [event trigger](../architecture/data-access.md#event-capture) function.
 Deploy waits up to five seconds for a table lock to change the trigger. If the lock times out, let the blocking transaction finish and retry the deploy.
 For [direct SQL](queued-automation.md#write-through-sql), bind the user before writing to a captured table.
 
-The configure Job sets the stream replica count to the number of NATS members (three by default in the platform chart).
+The configure Job sets the replica count of both project streams to the number of NATS members (three by default in the platform chart).
 It uses a 120-second duplicate detection window.
-It compares an existing stream with the source declaration before it starts the reader.
-The release chart scopes application access to the project stream and the `evt.<org>.<env>.<project>.>` subjects. See [broker accounts and retention](../architecture/platform-services.md#events).
+It compares an existing stream with its declaration before it starts the reader.
+The release chart scopes application access to the two project streams and the `evt.<org>.<env>.<project>.>` and `topic.<org>.<env>.<project>.>` subjects. See [broker accounts and retention](../architecture/platform-services.md#events).
 
 A physical schema change follows the selected mode and recorded disposable authorization described above.
 
