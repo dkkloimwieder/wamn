@@ -154,7 +154,6 @@ pub(super) fn emit_error_mapper<'a>(
 /// Emit an operation export that validates before calling the application.
 pub(super) fn emit_export_adapter(
     type_name: &str,
-    direct: bool,
     transacted: bool,
     generated_export: bool,
 ) -> TokenStream {
@@ -166,15 +165,7 @@ pub(super) fn emit_export_adapter(
     let optional_import = (!generated_export).then(|| quote!(
         #[allow(unused_imports, reason = "authored exports can use the operation helpers directly")]
     ));
-    let (input, output, error, export) = if direct {
-        let request = rust_ident(&[type_name, "Request"].concat());
-        (
-            quote!(contract::#request),
-            quote!(contract::#request),
-            None,
-            quote!(export_direct),
-        )
-    } else {
+    let (input, output, error, export) = {
         let item = rust_ident(&[type_name, "Item"].concat());
         let outcome = rust_ident(&[type_name, "Outcome"].concat());
         let error = rust_ident(&[type_name, "Error"].concat());

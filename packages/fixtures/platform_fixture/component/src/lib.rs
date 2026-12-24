@@ -9,6 +9,7 @@
     expect(unsafe_code, reason = "wit-bindgen generated FFI glue")
 )]
 mod data;
+mod events;
 
 mod number;
 mod widget;

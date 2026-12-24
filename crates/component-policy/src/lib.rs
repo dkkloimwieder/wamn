@@ -45,6 +45,16 @@ pub trait ComponentAdmission: Send + Sync {
         &self,
         bytes: &[u8],
         request: ComponentAdmissionRequest,
+    ) -> anyhow::Result<ComponentDescriptor> {
+        self.admit_with_handlers(bytes, request, &BTreeSet::new())
+    }
+
+    /// Check package event exports against the platform event signature.
+    fn admit_with_handlers(
+        &self,
+        bytes: &[u8],
+        request: ComponentAdmissionRequest,
+        handlers: &BTreeSet<wamn_package::registered_operation::RegisteredOperation>,
     ) -> anyhow::Result<ComponentDescriptor>;
 }
 

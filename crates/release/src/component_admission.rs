@@ -81,13 +81,22 @@ pub(crate) fn admit(
 ) -> anyhow::Result<ComponentDescriptor> {
     wamn_component_policy::validate_app_member(component_bytes)
         .context("refuse application-owned entry authority")?;
-    let mut admitted = engine.admit(
+    let handlers = package_manifest
+        .custom_operations
+        .iter()
+        .filter(|(_, op)| op.type_ == wamn_package::OperationType::EventHandler)
+        .map(|(name, _)| {
+            wamn_package::manifest::canonical_operation_identity(&package_manifest.package, name)
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut admitted = engine.admit_with_handlers(
         component_bytes,
         ComponentAdmissionRequest {
             declaration,
             admitted_platform_packages,
             base_digests,
         },
+        &handlers,
     )?;
     let expected = expected_operation_contracts(package_manifest)?;
     let selected = validate_component_operation_assignment(package_manifest, &admitted, &expected)?;
@@ -128,6 +137,28 @@ mod tests {
     use wamn_component_policy::AdmittedComponentOperation;
 
     use super::*;
+
+    #[test]
+    fn handlers_use_a_host_transaction_only_with_sql() {
+        let mut manifest = overlay_manifest();
+        let selected = expected_operation_contracts(&manifest)
+            .unwrap()
+            .into_keys()
+            .collect();
+        let transactions = host_transaction_exports(&manifest, &selected).unwrap();
+        let (name, handler) = manifest.custom_operations.iter_mut().next().unwrap();
+        let export =
+            wamn_package::manifest::canonical_operation_identity(&manifest.package, name).unwrap();
+        assert!(transactions.contains(&export));
+        handler.statements.clear();
+        handler.relations.clear();
+        handler.connection = None;
+        assert!(
+            !host_transaction_exports(&manifest, &selected)
+                .unwrap()
+                .contains(&export)
+        );
+    }
 
     #[test]
     fn private_manifest_operation_cannot_cross_component_ownership() {
@@ -204,6 +235,8 @@ mod tests {
         let mut manifest = overlay_manifest();
         let declaration = manifest.custom_operations.get_mut("audit.observe").unwrap();
         declaration.type_ = wamn_package::OperationType::Projection;
+        declaration.role = None;
+        declaration.topics = None;
         declaration.visibility = wamn_package::manifest::OperationVisibility::Public;
         declaration.permission = Some("audit.observe".parse().unwrap());
         declaration

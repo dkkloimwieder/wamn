@@ -4,6 +4,7 @@ use anyhow::Context as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use wamn_package::canonical_name::CanonicalName;
+use wamn_package::registered_operation::RegisteredOperation;
 
 use wamn_component_policy::{
     AdmittedComponentEffect, ComponentAdmission, ComponentAdmissionRequest, ComponentDescriptor,
@@ -25,13 +26,14 @@ const HANDLER_SIGNATURE: &str =
 pub struct EngineComponentAdmission;
 
 impl ComponentAdmission for EngineComponentAdmission {
-    fn admit(
+    fn admit_with_handlers(
         &self,
         bytes: &[u8],
         request: ComponentAdmissionRequest,
+        handlers: &BTreeSet<RegisteredOperation>,
     ) -> anyhow::Result<ComponentDescriptor> {
         let engine = build_engine(&[])?;
-        validate_component_admission(&engine, bytes, request).map_err(Into::into)
+        validate_with_handlers(&engine, bytes, request, handlers).map_err(Into::into)
     }
 }
 
@@ -79,6 +81,15 @@ pub fn validate_component_admission(
     component_bytes: &[u8],
     request: ComponentAdmissionRequest,
 ) -> Result<ComponentDescriptor, ComponentAdmissionError> {
+    validate_with_handlers(engine, component_bytes, request, &BTreeSet::new())
+}
+
+fn validate_with_handlers(
+    engine: &Engine,
+    component_bytes: &[u8],
+    request: ComponentAdmissionRequest,
+    handlers: &BTreeSet<RegisteredOperation>,
+) -> Result<ComponentDescriptor, ComponentAdmissionError> {
     let component_name = request.declaration.component.clone();
     let component = Component::new(engine.inner(), component_bytes)
         .map_err(|source| ComponentAdmissionError::new(component_name.as_str(), source))?;
@@ -86,7 +97,13 @@ pub fn validate_component_admission(
     let component_type = component.component_type();
     let embedded = embedded_components(component_bytes)
         .map_err(|source| ComponentAdmissionError::new(component_name.as_str(), source))?;
-    let declared = check_exports(&component_type, raw, &request.declaration, &embedded)?;
+    let declared = check_exports(
+        &component_type,
+        raw,
+        &request.declaration,
+        &embedded,
+        handlers,
+    )?;
     let imports = check_imports(&component_type, raw, &request, &embedded, &declared)?;
 
     let component_digest = wamn_digest::bytes_sha256(component_bytes);
@@ -99,6 +116,7 @@ fn check_run_signature(
     raw: &wasmtime::Engine,
     component_type: &types::Component,
     reference_run: &mut Option<ComponentFunc>,
+    event: bool,
     export: &str,
     item: &ComponentItem,
 ) -> anyhow::Result<()> {
@@ -111,6 +129,19 @@ fn check_run_signature(
     let ComponentItem::ComponentFunc(run) = run.ty else {
         anyhow::bail!("interface member run is not a component function");
     };
+    if event {
+        let reference = match reference_run {
+            Some(run) => run,
+            None => reference_run.insert(reference_function(raw, "wamn:reference/handler")?),
+        };
+        anyhow::ensure!(
+            run.async_()
+                && run.params().eq(reference.params())
+                && run.results().eq(reference.results()),
+            "expected async run(input: event-input) -> result<_, node-error>"
+        );
+        return Ok(());
+    }
     let params: Vec<_> = run.params().collect();
     if params
         .get(1)
@@ -135,7 +166,7 @@ fn check_run_signature(
         };
         let handler = match reference_run {
             Some(run) => run,
-            None => reference_run.insert(node_reference_run(raw)?),
+            None => reference_run.insert(reference_function(raw, NODE_HANDLER)?),
         };
         anyhow::ensure!(
             params[0].1 == handler.params().next().expect("node context").1,
@@ -165,7 +196,7 @@ fn check_run_signature(
     .map_err(anyhow::Error::from)
 }
 
-fn node_reference_run(raw: &wasmtime::Engine) -> anyhow::Result<ComponentFunc> {
+fn reference_function(raw: &wasmtime::Engine, export: &str) -> anyhow::Result<ComponentFunc> {
     // Derive context and refusal types from the same WIT as the host bindings.
     let reference = Component::new(
         raw,
@@ -173,7 +204,7 @@ fn node_reference_run(raw: &wasmtime::Engine) -> anyhow::Result<ComponentFunc> {
     )?;
     let ComponentItem::ComponentInstance(handler) = reference
         .component_type()
-        .get_export(raw, NODE_HANDLER)
+        .get_export(raw, export)
         .context("node reference has no handler")?
         .ty
     else {
@@ -194,6 +225,7 @@ fn check_exports(
     raw: &wasmtime::Engine,
     declaration: &wamn_package::ComponentDeclaration,
     embedded: &EmbeddedComponents,
+    handlers: &BTreeSet<RegisteredOperation>,
 ) -> Result<BTreeSet<CanonicalName>, ComponentAdmissionError> {
     let component_name = declaration.component.as_str();
     let declared_exports: BTreeSet<_> = declaration.operations.keys().cloned().collect();
@@ -224,18 +256,33 @@ fn check_exports(
     }
     // Only typed exports need the reference. Reuse it for all of them.
     let mut reference_run = None;
+    let mut event_run = None;
     for export in &declared_exports {
         let item = component_type
             .get_export(raw, export.as_str())
             .expect("the byte exports contain every declared operation");
+        let event = handlers.contains(export.as_str());
+        if event && !declaration.operations[export].output_ports.is_empty() {
+            return Err(ComponentAdmissionError::new(
+                component_name,
+                anyhow::anyhow!("event handler {export} has output ports"),
+            ));
+        }
         check_run_signature(
             raw,
             component_type,
-            &mut reference_run,
+            if event {
+                &mut event_run
+            } else {
+                &mut reference_run
+            },
+            event,
             export.as_str(),
             &item.ty,
         )
-        .map_err(|error| operation_signature_mismatch(component_name, export.as_str(), error))?;
+        .map_err(|error| {
+            operation_signature_mismatch(component_name, export.as_str(), event, error)
+        })?;
     }
     Ok(declared_exports)
 }
@@ -330,11 +377,17 @@ fn owned_operation_value(ty: &Type) -> bool {
 fn operation_signature_mismatch(
     component: &str,
     export: &str,
+    event: bool,
     detail: impl fmt::Display,
 ) -> ComponentAdmissionError {
+    let signature = if event {
+        "async run(input: event-input) -> result<_, node-error>"
+    } else {
+        HANDLER_SIGNATURE
+    };
     ComponentAdmissionError::new(
         component,
-        anyhow::anyhow!("operation export {export:?} does not match {HANDLER_SIGNATURE}: {detail}"),
+        anyhow::anyhow!("operation export {export:?} does not match {signature}: {detail}"),
     )
 }
 
@@ -449,7 +502,16 @@ mod tests {
     // like any other non-dependency import.
     const NODE_TYPES_IMPORT: &str = "wamn:node/types@0.2.0";
 
-    const DEPENDENCY_WITS: [(&str, &str); 7] = [
+    const DEPENDENCY_WITS: [(&str, &str); 8] = [
+        (
+            "events.wit",
+            r"package sample:events@1.0.0;
+            interface track {
+                use wamn:node/event@0.2.0.{event-input};
+                use wamn:node/types@0.2.0.{node-error};
+                run: async func(input: event-input) -> result<_, node-error>;
+            }",
+        ),
         (
             "modbus.wit",
             "package wamn:modbus@1.0.0; interface read { read-registers: func(addr: u16, count: u16) -> result<list<u16>, string>; }",
@@ -758,6 +820,37 @@ mod tests {
         assert!(run.async_(), "the fixture's run is async-lifted");
         validate_component_admission(&engine, &bytes, request)
             .expect("an async-lifted run on the async handler contract is admitted");
+    }
+
+    #[test]
+    fn event_signature_is_required_only_for_declared_handlers() {
+        let engine = build_engine(&[]).unwrap();
+        for (name, event) in [
+            ("sample:events/track@1.0.0", true),
+            ("platform-fixture:widget/record-batch@1.0.0", false),
+        ] {
+            let bytes = component_bytes_exporting(
+                name,
+                "",
+                "",
+                ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback),
+            );
+            let mut request = request();
+            let mut operation = request.declaration.operations.remove(OPERATION).unwrap();
+            operation.output_ports.clear();
+            request
+                .declaration
+                .operations
+                .insert(name.parse().unwrap(), operation);
+            let handlers = BTreeSet::from([name.parse().unwrap()]);
+            let result = validate_with_handlers(&engine, &bytes, request.clone(), &handlers);
+            if event {
+                result.unwrap();
+                assert!(validate_component_admission(&engine, &bytes, request).is_err());
+            } else {
+                assert!(result.is_err());
+            }
+        }
     }
 
     #[test]

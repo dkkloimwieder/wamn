@@ -284,10 +284,15 @@ fn publish_component_operation(
             name: "input".parse().expect("fixed input port"),
             schema: input,
         }],
-        output_ports: vec![ComponentPortDeclaration {
-            name: "main".parse().expect("fixed output port"),
-            schema: result,
-        }],
+        output_ports: description
+            .result
+            .as_ref()
+            .map(|_| ComponentPortDeclaration {
+                name: "main".parse().expect("fixed output port"),
+                schema: result,
+            })
+            .into_iter()
+            .collect(),
         parameters: manifest.components[component]
             .parameters
             .get(local.as_str())
@@ -451,7 +456,7 @@ fn document_fields(schema: &mut Value, fields: &[FieldIr]) {
 fn result_schema(compiled: &CompiledOperation) -> Value {
     let description = &compiled.description;
     let Some(result) = &description.result else {
-        return object_schema(&compiled.input_fields, true);
+        return Value::Null;
     };
     let row = object_schema(&fields_of(&result.fields), true);
     let mut value = match result.class {

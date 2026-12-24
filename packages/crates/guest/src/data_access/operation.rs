@@ -133,33 +133,6 @@ macro_rules! export_batch {
     };
 }
 
-/// Export a single typed request with no outcome envelope.
-#[macro_export]
-macro_rules! export_direct {
-    ($component:ty, $contract:path, $node:path, $state:expr, $handler:path, $operation:ident) => {
-        const _: () = {
-            use $contract as __contract;
-            use $node as __node;
-            use $operation as __operation;
-            impl __contract::Guest for $component {
-                async fn run(
-                    _context: __node::NodeContext,
-                    mut input: __operation::Input,
-                ) -> Result<__operation::Output, __node::NodeError> {
-                    __operation::normalize(&mut input).map_err(|error| {
-                        __node::NodeError::InvalidInput(__node::ErrorDetail {
-                            message: error.context().into(),
-                            code: Some("invalid_input".into()),
-                        })
-                    })?;
-                    let mut state = $state;
-                    $handler(&mut state, input).await
-                }
-            }
-        };
-    };
-}
-
 /// Export one query. Its read metadata stays with the host authority.
 #[macro_export]
 macro_rules! export_query {

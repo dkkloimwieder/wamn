@@ -13,6 +13,14 @@ manifest.Package {
         pick_label = {pattern = "B{seq:batch,per=batch_id,width=4}-{seq:line,reset=batch,width=3}"}
     }
     models = {
+        counter_event = manifest.Model("counter_event", _schema) {
+            table = "counter_event"
+            owner = "platform_fixture"
+            default_sort = {field = "id", direction = "ascending"}
+            audit_log = {columns = [], retention = "none"}
+            cdc = "excluded"
+            operations = {}
+        }
         changes_line = manifest.Model("changes_line", _schema) {
             table = "changes_line"
             owner = "platform_fixture"
@@ -146,6 +154,15 @@ manifest.Package {
         }
     }
     custom_operations = {
+        "events.track" = manifest.EventHandler("events.track") {
+            topics = ["platform_fixture.wamn.cdc.counter.*"]
+            role = "admin"
+            statements = {save = {fetch = "one", binds = ["message_id", "body"]}}
+        }
+        "events.observe" = manifest.EventHandler("events.observe") {
+            topics = ["platform_fixture.wamn.cdc.counter.insert"]
+            role = "admin"
+        }
         "changes_line.screen" = manifest.Projection("changes_line.screen") {
             changes = True
             lists = {"model" = "changes_line", "key_field" = "id", "display_field" = "label"}

@@ -4,7 +4,24 @@ fn main() {
     let source = "../../wit/wamn-node";
     println!("cargo:rerun-if-changed={source}");
     let mut resolve = wit_parser::Resolve::new();
-    let (package, _) = resolve.push_dir(source).expect("read node contract");
+    resolve.push_dir(source).expect("read node contract");
+    let package = resolve
+        .push_str(
+            "reference.wit",
+            r"
+        package wamn:reference;
+        interface handler {
+            use wamn:node/event@0.2.0.{event-input};
+            use wamn:node/types@0.2.0.{node-error};
+            run: async func(input: event-input) -> result<_, node-error>;
+        }
+        world node {
+            export wamn:node/handler@0.2.0;
+            export handler;
+        }
+    ",
+        )
+        .expect("read operation signatures");
     let world = resolve
         .select_world(&[package], Some("node"))
         .expect("resolve node world");
