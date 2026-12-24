@@ -307,10 +307,6 @@ pub(crate) async fn install_event_triggers(
     db: &mut sqlx::PgConnection,
     tables: &[wamn_package::package_schema::PublicationTable],
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        event_function_exists(db).await?,
-        "missing event transaction migration, refresh the environment first"
-    );
     // An unchanged deploy only reads the catalog, regardless of the number of tables.
     let missing: Vec<String> = sqlx::query_scalar(
         "SELECT format('%I.%I', t.schema, t.name)

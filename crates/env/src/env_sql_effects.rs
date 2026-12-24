@@ -223,11 +223,11 @@ pub(crate) async fn host_capacity(
 }
 
 pub(crate) async fn require_published_capture(
-    owner: &str,
+    project: &mut sqlx::PgConnection,
     publication: &str,
     manifests: &BTreeMap<PackageName, PackageManifest>,
 ) -> anyhow::Result<()> {
-    let published = published_tables(owner, publication).await?;
+    let published = publication_members(project, publication).await?;
     for (package, manifest) in manifests {
         for (id, model) in &manifest.models {
             if &model.owner == package && model.cdc.is_some() {
@@ -240,15 +240,34 @@ pub(crate) async fn require_published_capture(
             }
         }
     }
+    if !published.is_empty()
+        || manifests.values().any(|manifest| {
+            wamn_package::package_schema::captured_models(manifest)
+                .next()
+                .is_some()
+        })
+    {
+        ensure!(
+            crate::capture_sql::event_function_exists(project).await?,
+            "missing event transaction migration, refresh the environment first"
+        );
+    }
     Ok(())
 }
 
-/// Read the actual membership, including tables with no committed mapping.
+#[cfg(test)]
 pub(crate) async fn published_tables(
     owner: &str,
     publication: &str,
 ) -> anyhow::Result<Vec<PublicationTable>> {
-    let mut project = connect(owner).await?;
+    publication_members(&mut connect(owner).await?, publication).await
+}
+
+/// Read the actual membership, including tables with no committed mapping.
+async fn publication_members(
+    project: &mut sqlx::PgConnection,
+    publication: &str,
+) -> anyhow::Result<Vec<PublicationTable>> {
     let retained: Vec<(String, String)> = sqlx::query_as(
         "SELECT n.nspname::text, c.relname::text
          FROM pg_publication p JOIN pg_publication_rel r ON r.prpubid=p.oid
@@ -256,7 +275,7 @@ pub(crate) async fn published_tables(
          WHERE p.pubname=$1",
     )
     .bind(publication)
-    .fetch_all(&mut project)
+    .fetch_all(project)
     .await?;
     let mut tables = Vec::with_capacity(retained.len());
     for (schema, name) in retained {

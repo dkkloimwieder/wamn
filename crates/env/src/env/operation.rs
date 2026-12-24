@@ -422,19 +422,20 @@ async fn apply_sql(
         .iter()
         .map(|(id, _, manifest)| (id, manifest))
         .collect();
+    let instance = env_sql_effects::instance(system, triple).await?;
+    let publication =
+        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
     let _warnings = {
         let mut client = wamn_postgres::connect(owner).await?;
         for (id, next) in &packages.manifests {
             require_release_capture(&mut client, current.get(id).copied(), next).await?;
         }
+        env_sql_effects::require_published_capture(&mut client, &publication, &packages.manifests)
+            .await?;
         handler_check::check(&mut client, &packages.manifests, &current).await?
     };
     env_sql_effects::check_capture_workflows(owner, &triple.env, &packages.manifests).await?;
     let migration = wamn_postgres::migration_scope::project_configuration(owner).await?;
-    let instance = env_sql_effects::instance(system, triple).await?;
-    let publication =
-        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
-    env_sql_effects::require_published_capture(owner, &publication, &packages.manifests).await?;
     let paused = env_sql_effects::capture_gap_open(system, triple).await?;
     let mut result = Ok(());
     for (id, artifact) in order {

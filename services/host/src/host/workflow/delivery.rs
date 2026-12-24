@@ -92,7 +92,12 @@ pub(super) fn reject(
         Handler(H::UnknownCommit) => "commit outcome unknown",
         Handler(H::RolledBack) => "commit rolled back",
     };
-    if count <= MAX_DELIVERIES {
+    if count < MAX_DELIVERIES
+        && !matches!(
+            failure,
+            Admission(Refusal::InvalidInput(_) | Refusal::IdempotencyConflict)
+        )
+    {
         tracing::warn!(
             ?target,
             count,
@@ -100,13 +105,6 @@ pub(super) fn reject(
             node_error,
             "Data change attempt failed"
         );
-    }
-    if count < MAX_DELIVERIES
-        && !matches!(
-            failure,
-            Admission(Refusal::InvalidInput(_) | Refusal::IdempotencyConflict)
-        )
-    {
         let delay = 500_u64 << count.saturating_sub(1);
         return Rejection::RetryAfterMs(delay.min(60_000));
     }

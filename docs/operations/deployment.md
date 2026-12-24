@@ -1271,8 +1271,8 @@ Before stopping users, WAMN resolves all retained package artifacts and validate
 The lifecycle lock excludes application deployment during reset.
 Reset stops application hosts and event users.
 It drops the objects owned by the migration login and restores that login's grants.
-It clears application catalog state and its history, runs, queued events, and authored workflows.
-It clears application request claims.
+It clears application catalog state and its history, runs, authored workflows, and application request claims.
+Reset keeps the event stream and handler consumers. A pending delivery from before reset can run a handler against the new tables, even if the handler committed before reset but had yet to acknowledge the message.
 It starts all number counters again at 1 and keeps counter-set claims within the write log's retention period.
 It clears package migration history and keeps platform migration history.
 It then applies every selected package's migrations in dependency order.
@@ -1530,12 +1530,13 @@ A CI completion order does not set deployment precedence.
 
 Published tables must be permanent and have a primary key, even with [REPLICA IDENTITY FULL](../application-schema-changes.md#capture-previous-values).
 The deployment worker accepts only DEFAULT and FULL. It names invalid tables, keeps published tables and skips invalid additions after a failure.
-After the platform upgrade, wait for environment refresh to finish before the first application deploy.
+Before upgrading to events with `app`, [disable all enabled Data change workflows](queued-automation.md#upgrade-data-change-workflows) in each affected environment.
+Refresh updates the project readers before the environment host. It keeps application releases.
+Wait for refresh to finish before deploying any package with a handler.
+Redeploy each app with the matching workflow service before enabling its workflows again.
 Refresh applies the project migration that supplies the [event trigger](../architecture/data-access.md#event-capture) function.
 Deploy waits up to five seconds for a table lock to change the trigger. If the lock times out, let the blocking transaction finish and retry the deploy.
 For [direct SQL](queued-automation.md#write-through-sql), bind the user before writing to a captured table.
-
-When upgrading, [recreate existing Data change workflow consumers](queued-automation.md#upgrade-data-change-workflows).
 
 The configure Job sets the stream replica count to the number of NATS members (three by default in the platform chart).
 It uses a 120-second duplicate detection window.

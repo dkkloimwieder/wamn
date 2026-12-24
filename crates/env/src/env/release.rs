@@ -378,6 +378,7 @@ impl<'a> ProjectRelease<'a> {
         )
         .await?;
         if let Some((_, previous)) = recovery {
+            prepare_capture(&mut connection, self.connection).await?;
             require_rollback_mappings(&mut connection, previous).await?;
         }
         if !check_runs {
@@ -639,6 +640,17 @@ pub(super) async fn update_capture(
     Ok(())
 }
 
+// Suspension and rollback can submit a publication before the first refresh.
+async fn prepare_capture(
+    db: &mut sqlx::PgConnection,
+    connection: &ConnectionConfig,
+) -> anyhow::Result<()> {
+    if !crate::capture_sql::event_function_exists(db).await? {
+        super::database::configure_database(db, connection).await?;
+    }
+    Ok(())
+}
+
 /// Compare the real tables before submitting the chart. CloudNativePG skips an
 /// unchanged Publication generation, even when a migration replaces a table.
 pub(super) async fn reconcile_publication(
@@ -655,6 +667,7 @@ pub(super) async fn reconcile_publication(
     platform.prepare_database(connection).await?;
     let mut database = wamn_postgres::connect(&connection.to_json()?).await?;
     let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    prepare_capture(&mut database, connection).await?;
     crate::capture_sql::install_event_triggers(&mut database, tables).await?;
     let Some(target) = platform
         .cluster

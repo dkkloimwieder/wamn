@@ -184,7 +184,7 @@ async fn host(
     Ok(host)
 }
 
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, Debug)]
 struct Attempt {
     count: u64,
     reason: String,
@@ -422,13 +422,10 @@ async fn handler_delivery() -> anyhow::Result<()> {
     assert_eq!(settled(&consumer, last).await?, 32);
     assert_eq!(rows(&mut observer).await?, 0);
     let (level, attempt, _) = logs.try_recv()?;
-    assert_eq!(level, tracing::Level::WARN);
+    assert_eq!(level, tracing::Level::ERROR);
     assert_eq!(attempt.count, 32);
     assert_eq!(attempt.node_error, "terminal");
-    let (level, last_failure, _) = logs.try_recv()?;
-    assert_eq!(level, tracing::Level::ERROR);
     assert!(!attempt.reason.is_empty());
-    assert_eq!(attempt, last_failure);
     assert!(logs.is_empty());
 
     wait_for_pulls(&broker, &name, &track.name).await?;
@@ -476,7 +473,6 @@ async fn handler_delivery() -> anyhow::Result<()> {
         let sequence = publish(&broker, n, "update", depth, "ok").await?;
         assert_eq!(settled(&consumer, sequence).await?, attempt);
         assert_eq!(rows(&mut observer).await?, 1);
-        assert_eq!(logs.try_recv()?.0, tracing::Level::WARN);
         assert_eq!(logs.try_recv()?.0, tracing::Level::ERROR);
         assert!(logs.is_empty());
     }

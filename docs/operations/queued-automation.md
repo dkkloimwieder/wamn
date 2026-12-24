@@ -27,13 +27,21 @@ If a replacement needs a different consumer filter or start sequence, disable th
 
 ## Upgrade Data change workflows
 
-Existing consumers keep their old filters. Disable each Data change workflow, then enable it again to create one exact [subject](../architecture/platform-services.md#events) filter per operation, including the package and model.
+1. Before the platform rollout, pause writes and let pending deliveries finish if you cannot skip changes. Record and disable every enabled Data change workflow in every app of the affected environments.
+2. Wait for environment refresh to finish and verify that all readers and host pods run the new version. Refresh updates active readers before hosts. An old reader ignores transaction metadata with `app`, so those events have no user and depth zero. An old host ends delivery of an event with `app`.
+3. Redeploy every app with the new platform bundle. The application chart supplies the workflow service, which must match the host version. Plan for downtime until they match. Deploy the first package with a handler only after refresh.
+4. Enable the workflows you disabled, then resume writes. This creates new consumers with one exact [subject](../architecture/platform-services.md#events) filter per operation, including the package and model.
+
 The new consumer starts after the stream position recorded at enable. It skips changes made while disabled.
 If a stored version has a condition, move the check to the first node after entry and save a new version without the condition before enabling it.
 A run admitted before the upgrade from a version with a condition fails during recovery.
 The workflow input is the whole event. Use `op` for the operation.
 
-WAMN neither migrates stored events nor decodes the old format. An old message delivered for admission ends delivery like any permanent refusal.
+For a platform rollback, disable Data change workflows again and restore app releases without handlers and with the workflow service that matches the old host.
+An old host cannot read a `wamn.app` with handlers. Rolling back the platform leaves retained events unchanged.
+Wait until the old readers and hosts are in place before enabling workflows, so the new consumers skip retained events with `app`.
+
+Events without `app` still work with the new host. A message in an incompatible older format ends delivery like any permanent refusal.
 The host logs one error with the subject and message ID. Storage faults count toward the [delivery limit](../architecture/platform-services.md#data-change-delivery).
 
 ## Write through SQL
@@ -55,7 +63,7 @@ SQLSTATE `55000`, `actor-required`, means the statement had no bound user. Roll 
 ## Find a failing handler
 
 Search the host logs of every app that runs the package. Follow the handler, subject and message ID across pods.
-Check the target, delivery count and reason in the warning for each failed attempt.
+Each retry warning gives the target, delivery count and reason.
 Look for one `ended Data change delivery` error when delivery stops.
 A permanent refusal ends immediately. Otherwise 32 failed deliveries end the attempt to process that message, even during a long database outage.
 
