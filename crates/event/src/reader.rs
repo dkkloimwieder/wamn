@@ -259,6 +259,19 @@ fn trace_headers(message: &TransactionMessage) -> Arc<[TraceHeader]> {
     let context = propagator.extract_with_context(&opentelemetry::Context::new(), message);
     let mut fields = HashMap::new();
     propagator.inject_context(&context, &mut fields);
+    // The parser also takes short numbers and a plus sign. Compare the length and both IDs.
+    let exact = message
+        .traceparent
+        .as_deref()
+        .zip(fields.get("traceparent"))
+        .is_some_and(|(sent, written)| {
+            sent.len() == written.len()
+                && sent.get(2..53) == written.get(2..53)
+                && !sent.contains('+')
+        });
+    if !exact {
+        return Arc::default();
+    }
     ["traceparent", "tracestate"]
         .into_iter()
         .filter_map(|name| Some((name, fields.remove(name)?)))
@@ -1909,6 +1922,17 @@ mod tests {
             (PARENT, "no member", vec![parent.clone()]),
             (PARENT, "vendor=1\r\nNats-Msg-Id: other", vec![parent]),
             ("parent", "vendor=1", vec![]),
+            ("00-1-1-01", "vendor=1", vec![]),
+            (
+                "00-+af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+                "vendor=1",
+                vec![],
+            ),
+            (
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-+1",
+                "vendor=1",
+                vec![],
+            ),
         ] {
             let sent = read_rows(
                 [
