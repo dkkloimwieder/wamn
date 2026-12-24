@@ -39,7 +39,8 @@ pub struct Authority {
     pub transaction: Option<OperationTransaction>,
     pub wal_position: Option<String>,
     pub(crate) read: bool,
-    pub(crate) http_outcome_unknown: bool,
+    /// The operation sent an HTTP request or a topic message and lost the answer.
+    pub(crate) outcome_unknown: bool,
 }
 
 /// Register the project_env_key identity for a component id from workload bind.
@@ -137,6 +138,11 @@ pub(super) fn active_read(scopes: &InvocationScopes, scope: &str) -> bool {
     scopes
         .read::<Authority, _>(scope, |record| record.read)
         .unwrap_or(false)
+}
+
+/// Record that an outside call of `scope` was sent and got no answer.
+pub(crate) fn set_outcome_unknown(scopes: &InvocationScopes, scope: &str) {
+    scopes.update_existing::<Authority, _>(scope, |record| record.outcome_unknown = true);
 }
 
 /// Bind `transaction` as the operation transaction of `scope`.

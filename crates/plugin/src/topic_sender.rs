@@ -8,7 +8,9 @@ use async_nats::HeaderMap;
 use async_nats::connection::State;
 use async_nats::header::NATS_MESSAGE_ID;
 use async_nats::jetstream::ErrorCode;
-use async_nats::jetstream::context::{PublishError as NatsError, PublishErrorKind};
+use async_nats::jetstream::context::{
+    PublishAckFuture, PublishError as NatsError, PublishErrorKind,
+};
 use bytes::Bytes;
 use futures_util::future::join_all;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -32,6 +34,8 @@ const PARALLEL_SENDS: usize = 64;
 pub(crate) const ATTEMPT_LIMIT: Duration = Duration::from_secs(5);
 /// The wait after the first failed attempt. It doubles after each attempt.
 const FIRST_RETRY: Duration = Duration::from_millis(500);
+/// The longest wait between attempts.
+const LONGEST_RETRY: Duration = Duration::from_secs(5);
 /// The host drops a message at this time after the commit.
 const RETRY_LIMIT: Duration = Duration::from_secs(30);
 
@@ -149,15 +153,21 @@ pub(crate) struct HeldMessage {
 
 impl HeldMessage {
     /// Make one attempt and wait for the JetStream acknowledgement until `limit`.
-    pub(crate) async fn send(&self, limit: Instant) -> Result<(), SendFailure> {
+    async fn send(&self, limit: Instant) -> Result<(), SendFailure> {
+        let answer = self.dispatch(limit).await?;
+        acknowledged(answer, limit).await
+    }
+
+    /// Give the message to the connected client. After an error, NATS never gets it.
+    pub(crate) async fn dispatch(&self, limit: Instant) -> Result<PublishAckFuture, SendFailure> {
         let context = tokio::time::timeout_at(limit, self.connection.context())
             .await
-            .map_err(|_| SendFailure::NotConnected("connect to NATS timed out".into()))?
+            .map_err(|_| SendFailure::NotSent("connect to NATS timed out".into()))?
             // The outer context names the failed step. The full error can name the server.
-            .map_err(|error| SendFailure::NotConnected(error.to_string()))?;
+            .map_err(|error| SendFailure::NotSent(error.to_string()))?;
         // The client keeps a publish while it is disconnected and sends it later.
         if context.client().connection_state() != State::Connected {
-            return Err(SendFailure::NotConnected("NATS is disconnected".into()));
+            return Err(SendFailure::NotSent("NATS is disconnected".into()));
         }
         let TopicMessage {
             subject,
@@ -165,26 +175,35 @@ impl HeldMessage {
             body,
             ..
         } = &self.message;
-        tokio::time::timeout_at(limit, async {
-            // An acknowledgement of a duplicate is also success.
-            context
-                .publish_with_headers(subject.clone(), headers.clone(), body.clone())
-                .await?
-                .await
-        })
+        let publish = context.publish_with_headers(subject.clone(), headers.clone(), body.clone());
+        tokio::time::timeout_at(limit, publish)
+            .await
+            .map_err(|_| SendFailure::NotSent("the NATS client is full".into()))?
+            .map_err(|error| SendFailure::NotSent(format!("NATS client: {}", error.kind())))
+    }
+}
+
+/// Wait for the answer of JetStream until `limit`.
+pub(crate) async fn acknowledged(
+    answer: PublishAckFuture,
+    limit: Instant,
+) -> Result<(), SendFailure> {
+    tokio::time::timeout_at(limit, answer)
         .await
         .map_err(|_| SendFailure::NoAcknowledgement)?
+        // An acknowledgement of a duplicate is also success.
         .map(drop)
         .map_err(|error| SendFailure::from(&error))
-    }
 }
 
 /// Why one attempt failed.
 #[derive(Debug)]
 pub(crate) enum SendFailure {
-    NotConnected(String),
+    /// The client did not take the message. The text names the step.
+    NotSent(String),
     NoStream,
     Refused(ErrorCode),
+    /// The client took the message. JetStream can have stored it.
     NoAcknowledgement,
     NotAttempted,
     HostStopped,
@@ -206,7 +225,7 @@ impl From<&NatsError> for SendFailure {
 impl std::fmt::Display for SendFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotConnected(step) => formatter.write_str(step),
+            Self::NotSent(step) => formatter.write_str(step),
             Self::NoStream => formatter.write_str("no stream takes the subject"),
             Self::Refused(code) => write!(formatter, "JetStream error {}", code.0),
             Self::NoAcknowledgement => formatter.write_str("no acknowledgement"),
@@ -221,7 +240,7 @@ impl std::error::Error for SendFailure {}
 impl SendFailure {
     pub(crate) fn outcome(&self) -> EffectOutcome {
         match self {
-            Self::NotConnected(_) | Self::NotAttempted => EffectOutcome::RefusedBeforeDispatch,
+            Self::NotSent(_) | Self::NotAttempted => EffectOutcome::RefusedBeforeDispatch,
             Self::NoStream | Self::Refused(_) => EffectOutcome::Responded,
             Self::NoAcknowledgement => EffectOutcome::Timeout,
             Self::HostStopped => EffectOutcome::Cancelled,
@@ -377,7 +396,7 @@ where
         }
         drop(permit);
         tokio::time::sleep_until((Instant::now() + wait).min(end)).await;
-        wait *= 2;
+        wait = (wait * 2).min(LONGEST_RETRY);
     }
 }
 

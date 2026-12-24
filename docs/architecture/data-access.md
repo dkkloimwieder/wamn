@@ -465,7 +465,7 @@ Outbound HTTP requests end at least one second before the invocation deadline.
 Integration exports and blob storage calls end at the invocation deadline.
 A commit whose answer is lost also leaves its outcome unknown.
 
-The host keeps the unfinished claim for an [unknown HTTP outcome](execution.md#unknown-http-outcome) outside a host transaction.
+The host keeps the unfinished claim for an [unknown outcome](execution.md#unknown-outcome) of an HTTP request or topic message outside a host transaction.
 Otherwise a refused item leaves no row, so its key is free again, and a later different request under that key does its work.
 A retry that answers a stored result commits nothing, so no event publishes a second time.
 When the write-log insert claims a key, it returns the supplied `idempotency_key`. An application row insert returns the new row's ID through `RETURNING`.

@@ -348,12 +348,15 @@ The device loop checks the result of each frame without storing it.
 A connection with store and forward saves outgoing writes independently. The sender deletes each request after the platform accepts it.
 A changed request under the same key is a conflict. A finished key returns its stored outcome.
 
-<a id="unknown-http-outcome"></a>
+<a id="unknown-outcome"></a>
 
 A POST or PATCH has an unknown outcome if the host sends it without an idempotency key and loses the answer.
 Dispatch starts when the connection is ready to send the request, after any TLS handshake.
 A timeout, transport failure, lost response or guest cancellation after dispatch can leave the outcome unknown.
 The same rule applies to a second attempt after HTTP 401 or 403, even if the guest receives the first response.
+A [topic message](platform-services.md#when-the-host-sends) that is sent without a transaction has an unknown outcome if the host gave it to the connected NATS client and got no answer from JetStream.
+The attempt limit, the operation deadline or a guest cancellation can end the wait for that answer.
+A failure before the send or a refusal from JetStream is a known outcome.
 If the operation returns an error without a host transaction, the host keeps the unfinished claim and answers `outcome-unknown`.
 If the component fails the whole request instead, the HTTP caller gets 503 `execution-failed`, and the host still keeps the claim.
 If the operation returns a value, the host commits as usual.
@@ -649,7 +652,7 @@ The invocation signal does not fire, so `cancelled` stays false and the event om
 A deadline or an explicit cancellation while the host reads the response body gives the outcome `response_lost`.
 The event keeps any known outcome, returned response, failed attempt and uncertain effect beside `cancelled`.
 A timeout or cancellation after dispatch marks the effect as `uncertain`, as does any transport failure.
-See [how an unknown HTTP outcome affects the claim](#unknown-http-outcome).
+See [how an unknown outcome affects the claim](#unknown-outcome).
 
 With a trusted application identity, the host sets `audience` to `application` and records the requested requirement even if no connection is bound.
 Otherwise it sets `audience` to `platform`.

@@ -128,7 +128,7 @@ fn unanswered_device_writes_are_uncertain_even_with_a_guest_key() {
         event.attempts.observed.dispatched = dispatched;
         event.finish(&Err(ConnectionError::Timeout));
         assert_eq!(
-            scopes.read::<Authority, _>("call", |a| a.http_outcome_unknown),
+            scopes.read::<Authority, _>("call", |a| a.outcome_unknown),
             Some(uncertain)
         );
         assert_eq!(

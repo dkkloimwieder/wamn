@@ -10,6 +10,7 @@ use wamn_authority::effect_span::{
     EFFECT_OPERATION, EffectIdentity, EffectOutcomeGuard, EffectRun, effect_span, record_effect_ms,
     record_graph,
 };
+use wamn_engine::invocation_scope::InvocationScopes;
 use wamn_engine::invocation_trace::invocation_trace;
 use wamn_package::event_topic::EventTopic;
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx};
@@ -18,7 +19,7 @@ use wash_runtime::wasmtime::component::Accessor;
 use super::bindings::wamn::topic::publisher::{self, PublishError};
 use super::resources::plugin_of;
 use super::scope_registry::{self, Authority};
-use super::topic_sender::{ATTEMPT_LIMIT, TopicMessage};
+use super::topic_sender::{ATTEMPT_LIMIT, SendFailure, TopicMessage, acknowledged};
 use super::{OperationHost, invocation};
 
 const MAX_BODY_BYTES: usize = 1_000_000;
@@ -176,7 +177,20 @@ impl OperationHost {
         let held = sender.hold(message).ok_or(PublishError::Unavailable)?;
         outcome.settle(EffectOutcome::Cancelled);
         let limit = (Instant::now() + ATTEMPT_LIMIT).min(execution.deadline());
-        let sent = execution.run(held.send(limit)).await;
+        let mut unanswered = Unanswered {
+            scopes: &self.scopes,
+            scope,
+            sent: false,
+        };
+        let sent = execution
+            .run(async {
+                let answer = held.dispatch(limit).await?;
+                unanswered.sent = true;
+                let result = acknowledged(answer, limit).await;
+                unanswered.sent = matches!(result, Err(SendFailure::NoAcknowledgement));
+                result
+            })
+            .await;
         outcome.settle(match &sent {
             Some(Ok(())) => EffectOutcome::Responded,
             Some(Err(failure)) => failure.outcome(),
@@ -186,6 +200,21 @@ impl OperationHost {
         match sent {
             Some(Ok(())) => Ok(()),
             _ => Err(PublishError::Unavailable),
+        }
+    }
+}
+
+/// A direct send. Its drop records an unknown outcome if a sent message has no answer.
+struct Unanswered<'a> {
+    scopes: &'a InvocationScopes,
+    scope: &'a str,
+    sent: bool,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if self.sent {
+            scope_registry::set_outcome_unknown(self.scopes, self.scope);
         }
     }
 }

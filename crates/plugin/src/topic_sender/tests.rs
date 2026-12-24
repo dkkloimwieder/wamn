@@ -140,7 +140,10 @@ async fn retries_double_their_wait_until_the_limit() {
         Err(SendFailure::NoAcknowledgement)
     };
     for (hangs, starts) in [
-        (false, &[0, 500, 1_500, 3_500, 7_500, 15_500][..]),
+        (
+            false,
+            &[0, 500, 1_500, 3_500, 7_500, 12_500, 17_500, 22_500, 27_500][..],
+        ),
         (true, &[0, 5_500, 11_500, 18_500, 27_500][..]),
     ] {
         let committed = Instant::now();
@@ -187,7 +190,7 @@ async fn each_message_of_a_large_commit_retries_from_the_commit() {
     let sender = unconnected(HELD_BYTES);
     let count = PARALLEL_SENDS + 1;
     commit(&sender, count);
-    tokio::time::sleep(Duration::from_secs(20)).await;
+    tokio::time::sleep(Duration::from_secs(28)).await;
     hang_connect(&sender);
     sender.drain().await;
     assert_eq!(

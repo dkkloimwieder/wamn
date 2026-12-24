@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_nats::jetstream;
 use serde_json::json;
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
-use wamn_app::app_config::{AppComponent, AppConfig, AppOperation};
+use wamn_app::app_config::{AppComponent, AppConfig, AppOperation, AppOperationType};
 use wamn_authentication::authorization::Authorization;
 use wamn_broker::nats::NativeConnection;
 use wamn_connection::connection::ConnectionInvocation;
@@ -26,9 +26,14 @@ const DIRECT: &str = "orders:order/send@1.0.0";
 const TRANSACTED: &str = "orders:order/record@1.0.0";
 
 fn host(connection: NativeConnection) -> OperationHost {
-    let pools = Arc::new(WamnPostgres::with_provider(Arc::new(
-        StaticCredentialProvider::default(),
-    )));
+    let provider = StaticCredentialProvider::default();
+    host_with(
+        Arc::new(WamnPostgres::with_provider(Arc::new(provider))),
+        connection,
+    )
+}
+
+fn host_with(pools: Arc<WamnPostgres>, connection: NativeConnection) -> OperationHost {
     let authorization = Arc::new(Authorization::new(Arc::clone(&pools)));
     OperationHost::new(pools, authorization, 4096, Arc::default())
         .with_topic_sender(Arc::new(TopicSender::new(Arc::new(connection), HELD_BYTES)))
@@ -41,8 +46,8 @@ fn unconnected() -> NativeConnection {
     }
 }
 
-/// Enter one operation of the package `orders`, which has the base package `base`.
-fn enter(host: &OperationHost, operation: &str, read: bool) -> ScopeLifetime {
+/// The package `orders`, which has the base package `base`.
+fn app() -> AppConfig {
     let operations = [(DIRECT, false), (TRANSACTED, true)].map(|(name, host_transaction)| {
         let policy = AppOperation {
             handler: None,
@@ -56,7 +61,7 @@ fn enter(host: &OperationHost, operation: &str, read: bool) -> ScopeLifetime {
         };
         (name.parse().unwrap(), policy)
     });
-    let app = AppConfig {
+    AppConfig {
         org: "acme".parse().unwrap(),
         project: "shop".parse().unwrap(),
         env: "dev".parse().unwrap(),
@@ -74,7 +79,12 @@ fn enter(host: &OperationHost, operation: &str, read: bool) -> ScopeLifetime {
             written_join_order: false,
             operations: operations.into(),
         }],
-    };
+    }
+}
+
+/// Enter one operation of the package `orders`.
+fn enter(host: &OperationHost, operation: &str, read: bool) -> ScopeLifetime {
+    let app = app();
     let invocation =
         ConnectionInvocation::for_operation(&app, &operation.parse().unwrap()).unwrap();
     host.scopes
@@ -323,6 +333,116 @@ async fn an_operation_without_a_transaction_sends_at_once() -> anyhow::Result<()
         (ATTEMPT_LIMIT..ATTEMPT_LIMIT + Duration::from_secs(1)).contains(&elapsed),
         "{elapsed:?}"
     );
+    server.unpause().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn a_failed_command_keeps_its_claim_only_after_an_unanswered_publish() -> anyhow::Result<()> {
+    use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
+    use wamn_connection::connection::GraphPosition;
+    use wamn_engine::operation::node_types::Emission;
+
+    use crate::operation::WorkflowNode;
+
+    let (database, nats) =
+        tokio::try_join!(wamn_test_infrastructure::database::project(), nats(1 << 20))?;
+    let (server, context) = nats;
+    context
+        .update_stream(jetstream::stream::Config {
+            max_message_size: 1_000,
+            ..context
+                .get_stream("TOPIC")
+                .await?
+                .cached_info()
+                .config
+                .clone()
+        })
+        .await?;
+    let pools = Arc::new(wamn_test_infrastructure::database::local_store(&database)?);
+    let connected = NativeConnection {
+        server: server.url().into(),
+        context: tokio::sync::OnceCell::from(Arc::new(context)),
+    };
+    let operation = DIRECT.parse()?;
+    let mut app = app();
+    app.components[0]
+        .operations
+        .get_mut(&operation)
+        .unwrap()
+        .type_ = Some(AppOperationType::Write);
+    let app = Arc::new(app);
+    let [connected, unconnected] = [connected, unconnected()].map(|connection| {
+        let host = Arc::new(host_with(Arc::clone(&pools), connection));
+        host.bind_entry_instance("fixture", "orders", Arc::clone(&app))
+            .map(|()| host)
+    });
+    let (connected, unconnected) = (connected?, unconnected?);
+    let caller = AuthenticatedCaller::new(
+        "orders".parse()?,
+        uuid::Uuid::new_v4().into(),
+        CredentialType::Session,
+        false,
+        std::collections::HashSet::new(),
+        None,
+    );
+    // Publish once, give up after `patience`, and return an error for the item.
+    let run = async |host: &Arc<OperationHost>, id: &str, size: usize, patience: Duration| {
+        let node = WorkflowNode {
+            route: "orders",
+            sibling: "orders",
+            operation: &operation,
+            caller: caller.clone(),
+            position: GraphPosition {
+                graph_hash: wamn_digest::bytes_sha256(b"orders"),
+                app: "sales".parse()?,
+                graph_id: "graph".parse()?,
+                graph_version: 1,
+                node_id: "send".parse()?,
+                occurrence: 0,
+                configuration: Arc::default(),
+            },
+            workflow_run: None,
+            depth: 0,
+        };
+        let result = host
+            .dispatch_workflow_node(
+                node,
+                json!([{"request_id": id}]).to_string(),
+                Instant::now() + wamn_app::MAX_HOST_CALL_DURATION,
+                |scope, _| {
+                    let scope = scope.to_owned();
+                    async move {
+                        let publish = host.publish_topic(&scope, "orders.done", "b".repeat(size));
+                        if let Ok(result) = tokio::time::timeout(patience, publish).await {
+                            assert!(matches!(result, Err(PublishError::Unavailable)));
+                        }
+                        Ok(Ok(Emission {
+                            port: None,
+                            payload: json!([{"request_id": id, "error": {"code": "retry"}}])
+                                .to_string(),
+                        }))
+                    }
+                },
+            )
+            .await?
+            .unwrap();
+        let [answer]: [serde_json::Value; 1] = serde_json::from_str(&result.payload)?;
+        anyhow::Ok(answer["error"]["code"].as_str().unwrap().to_owned())
+    };
+
+    // The second run shows whether the claim of the first one is still open.
+    let full = ATTEMPT_LIMIT * 2;
+    for _ in 0..2 {
+        assert_eq!(run(&unconnected, "unconnected", 1, full).await?, "retry");
+        assert_eq!(run(&connected, "refused", 2_000, full).await?, "retry");
+    }
+    server.pause().await?;
+    for (id, patience) in [("unanswered", full), ("cancelled", Duration::from_secs(1))] {
+        assert_eq!(run(&connected, id, 1, patience).await?, "outcome-unknown");
+        assert_eq!(run(&connected, id, 1, patience).await?, "in-progress");
+    }
     server.unpause().await?;
     Ok(())
 }

@@ -942,7 +942,7 @@ where
             .postgres
             .scopes
             .update_existing::<scope_registry::Authority, _>(open.scope(), |record| {
-                std::mem::take(&mut record.http_outcome_unknown)
+                std::mem::take(&mut record.outcome_unknown)
             })
             .unwrap_or_default();
         let abandoned = matches!(settlement, Settlement::Abandon);

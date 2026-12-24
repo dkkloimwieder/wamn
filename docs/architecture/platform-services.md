@@ -520,14 +520,16 @@ This applies to commands, workflow nodes and handlers. The send continues if the
 Success means that the host holds the message. A later failure appears only in the host log.
 A repeated request with a completed [write-log claim](data-access.md#the-write-log) returns the stored result and publishes nothing.
 
-The host waits at most five seconds for each JetStream acknowledgement and retries with the same message ID. The delay starts at 500 milliseconds and doubles.
-If each attempt fails at once, the host makes attempts at 0, 0.5, 1.5, 3.5, 7.5 and 15.5 seconds after the commit.
+The host waits at most five seconds for each JetStream acknowledgement and retries with the same message ID. The delay starts at 500 milliseconds and doubles to at most five seconds.
+If each attempt fails at once, the host makes attempts at 0, 0.5, 1.5, 3.5, 7.5, 12.5, 17.5, 22.5 and 27.5 seconds after the commit.
 JetStream remembers message IDs for 120 seconds, so these retries store one copy.
 The host drops the message 30 seconds after the commit. It then logs one `topic message lost` error with the app, topic, message ID and cause.
 
 In an operation without a transaction, `publish` sends once and waits for the acknowledgement. An event handler without SQL has no transaction.
 It waits at most five seconds and never past the operation deadline. A failure returns `unavailable`.
 NATS can store a message although `publish` returned `unavailable`. A new call uses a new message ID and can store a second copy.
+If a command sent the message, got no answer and then returns an error, the host keeps the claim and answers `outcome-unknown`. A repeat with the same key does not publish again. See [unknown outcomes](execution.md#unknown-outcome).
+After a failure before the send or a refusal from JetStream, the host releases the claim, and a repeat can publish.
 Background work that publishes after the host ended the operation's transaction also gets `unavailable`.
 
 The host does not promise an order. Parallel sends and retries can change it.
@@ -537,7 +539,7 @@ The host does not promise an order. Parallel sends and retries can change it.
 A topic message is lost in these cases:
 
 - The host stops after the commit and before the send. At shutdown, the host sends the remaining messages within its [drain budget](execution.md#process-lifecycle). A host that fails leaves no log of the messages that it held.
-- Each attempt to send fails. When attempts fail at once, the host makes the last one 15.5 seconds after the commit and drops the message at 30 seconds. A NATS outage of about 16 seconds or more can therefore lose a message. If one commit has more than 384 messages and each attempt waits its full 5 seconds, a message can get no attempt, and the log cause is `no attempt before the retry limit`.
+- Each attempt to send fails. When attempts fail at once, the host makes the last one 27.5 seconds after the commit and drops the message at 30 seconds. A NATS outage of about 28 seconds or more can therefore lose a message. A shorter one can lose a message if an attempt hangs. If one commit has more than 384 messages and each attempt waits its full 5 seconds, a message can get no attempt, and the log cause is `no attempt before the retry limit`.
 - The result of the commit is unknown, for example after a lost PostgreSQL connection or a request that ends during the commit. The host does not send, even if PostgreSQL completed the commit. It logs one error with the message IDs: `topic messages not sent because the commit outcome is unknown`.
 - The Topic stream is full or the message is seven days old. The oldest messages go first.
 - The handler's consumer did not exist when the stream stored the message.
@@ -593,7 +595,8 @@ Its writes carry that depth. Depth 15 runs at 16. An event at depth 16 ends deli
 
 With SQL, one host transaction claims the unversioned operation and message ID in `platform.write_log`, runs the SQL and commits.
 The service acknowledges after commit. A completed claim lets it acknowledge a repeat without running the handler again.
-Without SQL there is no claim or transaction. Make outside calls safe to repeat. A repeated delivery also publishes its topic messages again.
+Without SQL there is no claim or transaction. Make outside calls safe to repeat.
+A handler without SQL can publish a message twice. A repeated delivery runs it again, and each publish gets a new message ID, so JetStream stores both copies. For example, NATS can store a message without an acknowledgement, and the handler then returns an error.
 Keep SQL and outside calls separate. As for commands, the host does not enforce this practice.
 
 ### Topic handlers
