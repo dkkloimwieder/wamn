@@ -251,6 +251,8 @@ async fn stop_compute(
         )?;
         values["cdcReader"]["pause"] = true.into();
         let release = ProjectRelease::new(platform, &triple, &connection, capacity)?;
+        super::release::reconcile_publication(platform, &triple, &instance, &connection, &applied)
+            .await?;
         release.pause_reader(&values).await?;
     }
     Ok(())

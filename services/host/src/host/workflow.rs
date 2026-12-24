@@ -2,7 +2,9 @@
 
 mod admission;
 mod broker;
+mod delivery;
 mod entry;
+mod handler;
 pub(super) mod lifecycle;
 mod node;
 mod request;
@@ -247,7 +249,7 @@ impl HostPlugin for Workflow {
     }
 }
 
-type BoundService = Result<(Arc<Workflow>, Arc<Workload>), Refusal>;
+type BoundService<E = Refusal> = Result<(Arc<Workflow>, Arc<Workload>), E>;
 type WasmResult<T> = wash_runtime::wasmtime::Result<T>;
 
 fn service<T: 'static + Send>(accessor: &Accessor<T, SharedCtx>) -> WasmResult<BoundService> {

@@ -54,10 +54,22 @@ pub struct AppComponent {
     pub operations: BTreeMap<wamn_package::canonical_name::CanonicalName, AppOperation>,
 }
 
+/// Subscription and execution identity of a private handler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppHandler {
+    pub package: wamn_package::PackageName,
+    pub operation: wamn_package::local_operation::LocalOperation,
+    pub topics: Vec<wamn_package::event_topic::EventTopic>,
+    pub role: wamn_role::RoleName,
+}
+
 /// The host policy of one component export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AppOperation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handler: Option<AppHandler>,
     /// The sibling component name used for dispatch in the WorkloadDaemonSet.
     pub component: String,
     pub public: bool,
@@ -122,14 +134,13 @@ pub fn binding<'a>(app: &'a AppConfig, component: &str, name: &str) -> Option<&'
 /// Find the declared export on an exact workload sibling.
 pub fn workflow_call<'a>(
     app: &'a AppConfig,
-    sibling: &wamn_package::canonical_name::CanonicalName,
+    sibling: &str,
     export: &wamn_package::canonical_name::CanonicalName,
 ) -> Option<(&'a AppComponent, &'a AppOperation)> {
-    let component = app
-        .components
-        .iter()
-        .find(|item| item.name == sibling.as_str())?;
-    Some((component, component.operations.get(export)?))
+    let component = app.components.iter().find(|item| item.name == sibling)?;
+    let operation = component.operations.get(export)?;
+    (operation.handler.is_none() && operation.component == sibling)
+        .then_some((component, operation))
 }
 
 /// Validate an authored graph against this workload's available exports.
@@ -139,7 +150,7 @@ pub fn check_authored_workflow<'a>(
     role: Option<&str>,
 ) -> Result<wamn_workflow_graph::authoring::Checked<'a>, wamn_workflow_graph::GraphError> {
     wamn_workflow_graph::authoring::check(graph, app.app.as_str(), role, |sibling, export| {
-        let (component, operation) = workflow_call(app, sibling, export)?;
+        let (component, operation) = workflow_call(app, sibling.as_str(), export)?;
         let palette = component.package.as_str() == wamn_package::PALETTE_PACKAGE_ID;
         Some(match operation.type_ {
             Some(AppOperationType::Write | AppOperationType::Delete) => true,
@@ -161,7 +172,7 @@ pub fn check_workflow_references(
         if let wamn_workflow_graph::GraphNode::Call {
             sibling, export, ..
         } = node
-            && workflow_call(app, sibling, export).is_none()
+            && workflow_call(app, sibling.as_str(), export).is_none()
         {
             return Err(wamn_workflow_graph::GraphError::InvalidDefinition {
                 message: format!("node {id} names an unavailable sibling export"),
@@ -201,6 +212,7 @@ mod tests {
                         .iter()
                         .map(|export| {
                             let operation = AppOperation {
+                                handler: None,
                                 component: (*sibling).to_owned(),
                                 public: true,
                                 host_transaction: true,
@@ -215,6 +227,23 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn workflow_calls_exclude_event_handlers() {
+        let mut app = release(&[(SIBLING, &[EXPORT])]);
+        let export = EXPORT.parse().unwrap();
+        app.components[0]
+            .operations
+            .get_mut(&export)
+            .unwrap()
+            .handler = Some(AppHandler {
+            package: "shop".parse().unwrap(),
+            operation: "orders.place".parse().unwrap(),
+            topics: vec!["shop.wamn.cdc.order.*".parse().unwrap()],
+            role: "reader".parse().unwrap(),
+        });
+        assert!(workflow_call(&app, SIBLING, &export).is_none());
     }
 
     #[test]

@@ -294,3 +294,117 @@ pub(crate) fn cdc_schema_sql_bundle(
     }
     bundle
 }
+
+pub(crate) async fn event_function_exists(db: &mut sqlx::PgConnection) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT to_regprocedure('wamn_authority.event_transaction()') IS NOT NULL",
+    )
+    .fetch_one(db)
+    .await?)
+}
+
+pub(crate) async fn install_event_triggers(
+    db: &mut sqlx::PgConnection,
+    tables: &[wamn_package::package_schema::PublicationTable],
+) -> anyhow::Result<()> {
+    // An unchanged deploy only reads the catalog, regardless of the number of tables.
+    let missing: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%I.%I', t.schema, t.name)
+         FROM jsonb_to_recordset($1) AS t(schema text, name text)
+         WHERE NOT EXISTS (
+             SELECT FROM pg_trigger
+             WHERE tgrelid=format('%I.%I', t.schema, t.name)::regclass
+               AND tgname='wamn_event_transaction'
+               AND tgfoid='wamn_authority.event_transaction()'::regprocedure
+         )",
+    )
+    .bind(sqlx::types::Json(tables))
+    .fetch_all(&mut *db)
+    .await?;
+    for relation in missing {
+        change_event_trigger(db, &relation, true).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn remove_unpublished_triggers(
+    db: &mut sqlx::PgConnection,
+    publication: &str,
+) -> anyhow::Result<()> {
+    let relations: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%I.%I', n.nspname, c.relname)
+         FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+         JOIN pg_namespace n ON n.oid=c.relnamespace
+         WHERE t.tgname='wamn_event_transaction'
+           AND t.tgfoid=to_regprocedure('wamn_authority.event_transaction()')
+           AND NOT EXISTS (SELECT FROM pg_publication_rel r JOIN pg_publication p ON p.oid=r.prpubid
+                           WHERE p.pubname=$1 AND r.prrelid=c.oid)",
+    )
+    .bind(publication)
+    .fetch_all(&mut *db)
+    .await?;
+    for relation in relations {
+        change_event_trigger(db, &relation, false).await?;
+    }
+    Ok(())
+}
+
+async fn has_event_trigger(db: &mut sqlx::PgConnection, relation: &str) -> anyhow::Result<bool> {
+    let matches: Option<bool> = sqlx::query_scalar(
+        "SELECT tgfoid='wamn_authority.event_transaction()'::regprocedure
+         FROM pg_trigger WHERE tgrelid=$1::regclass AND tgname='wamn_event_transaction'",
+    )
+    .bind(relation)
+    .fetch_optional(db)
+    .await?;
+    anyhow::ensure!(
+        matches != Some(false),
+        "wamn_event_transaction on {relation} calls another function"
+    );
+    Ok(matches.is_some())
+}
+
+// Release each table before waiting for the next. Recheck ownership under the DDL lock.
+async fn change_event_trigger(
+    db: &mut sqlx::PgConnection,
+    relation: &str,
+    install: bool,
+) -> anyhow::Result<()> {
+    use sqlx::Connection as _;
+    let mut tx = db.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    let change = async {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "LOCK TABLE ONLY {relation} IN SHARE ROW EXCLUSIVE MODE"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        if has_event_trigger(&mut tx, relation).await? != install {
+            let sql = if install {
+                format!("CREATE TRIGGER wamn_event_transaction BEFORE INSERT OR UPDATE OR DELETE ON {relation}
+                         FOR EACH STATEMENT WHEN (pg_catalog.current_setting('wamn.transaction_sent', true) IS DISTINCT FROM '1')
+                         EXECUTE FUNCTION wamn_authority.event_transaction()")
+            } else {
+                format!("DROP TRIGGER wamn_event_transaction ON {relation}")
+            };
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if change
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<sqlx::Error>())
+        .and_then(sqlx::Error::as_database_error)
+        .is_some_and(|e| e.code().as_deref() == Some("55P03"))
+    {
+        anyhow::bail!(
+            "lock timeout changing the event trigger on {relation}, run the deploy again"
+        );
+    }
+    change
+}

@@ -316,6 +316,30 @@ impl Transaction {
     /// back the transaction.
     /// Returns `Ok` if the connection was lost.
     pub(crate) async fn rollback(&self) -> Result<(), SqlError> {
+        match self.try_rollback().await {
+            Err(SqlError::ConnectionUnavailable) => Ok(()),
+            finished => finished,
+        }
+    }
+
+    /// Roll the transaction back before `deadline` and report a lost connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error and destroys the connection if the host cannot roll
+    /// back the transaction before the deadline.
+    /// Returns [`SqlError::ConnectionUnavailable`] if the connection was lost.
+    pub(crate) async fn rollback_before(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), SqlError> {
+        // On a timeout, the dropped guard destroys the connection.
+        tokio::time::timeout_at(deadline, self.try_rollback())
+            .await
+            .unwrap_or(Err(SqlError::DeadlineElapsed))
+    }
+
+    async fn try_rollback(&self) -> Result<(), SqlError> {
         struct FinishRollback<'a>(&'a Mutex<TxnState>);
 
         impl Drop for FinishRollback<'_> {
@@ -338,19 +362,14 @@ impl Transaction {
                     state.finished = false;
                     ConnectionGuard::new(connection)
                 }
-                None if state.finished => return Ok(()),
+                None if state.finished => return Err(SqlError::ConnectionUnavailable),
                 None => return Err(SqlError::closed_transaction()),
             }
         };
         let _finish = FinishRollback(&self.state);
-        let result =
-            super::identity::rollback_guest_transaction(connection, self.statement_timeout_ms)
-                .await
-                .map_err(|error| map_pg_error(&error));
-        match result {
-            Err(SqlError::ConnectionUnavailable) => Ok(()),
-            finished => finished,
-        }
+        super::identity::rollback_guest_transaction(connection, self.statement_timeout_ms)
+            .await
+            .map_err(|error| map_pg_error(&error))
     }
 }
 

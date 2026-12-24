@@ -42,6 +42,10 @@ impl AuthoredManifest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthoredOperation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics: Option<Vec<crate::event_topic::EventTopic>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<wamn_role::RoleName>,
     pub changes: Option<bool>,
     pub sync: Option<bool>,
     #[serde(
@@ -81,6 +85,8 @@ impl AuthoredOperation {
         statements: BTreeMap<SourceName, StaticSqlStatementDeclaration>,
     ) -> CustomOperationDeclaration {
         CustomOperationDeclaration {
+            topics: self.topics,
+            role: self.role,
             changes: self.changes,
             changes_source: None,
             sync: self.sync,
@@ -96,7 +102,7 @@ impl AuthoredOperation {
                 fields: self.input.fields,
             },
             result: self.wit_result,
-            errors: self.errors,
+            errors: (!self.errors.is_empty()).then_some(self.errors),
             error_details: self.error_details,
             constraint_errors: self.constraint_errors,
             relations: Vec::new(),

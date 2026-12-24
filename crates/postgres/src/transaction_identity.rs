@@ -19,7 +19,7 @@ use wamn_role::{
     SYSTEM_ROLE,
 };
 
-use crate::{SqlError, map_pg_error};
+use crate::{INVALID_IDENTITY, SqlError, map_pg_error};
 
 /// The complete host-injected identity set for an operation session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -71,7 +71,7 @@ fn validate_sql_identity(
         && !valid_schema(schema)
     {
         return Err(SqlError::QueryError((
-            "WAMN0".to_string(),
+            INVALID_IDENTITY.to_owned(),
             "invalid search_path schema".to_string(),
         )));
     }
@@ -79,7 +79,7 @@ fn validate_sql_identity(
         && !valid_runner(runner)
     {
         return Err(SqlError::QueryError((
-            "WAMN0".to_string(),
+            INVALID_IDENTITY.to_owned(),
             "invalid runner owner".to_string(),
         )));
     }
@@ -89,7 +89,7 @@ fn validate_sql_identity(
             .is_ok_and(|parsed| parsed.as_str() == role)
     {
         return Err(SqlError::QueryError((
-            "WAMN0".to_string(),
+            INVALID_IDENTITY.to_owned(),
             "invalid caller role".to_string(),
         )));
     }

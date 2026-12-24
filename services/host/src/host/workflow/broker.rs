@@ -27,12 +27,24 @@ impl Broker {
         workload: &Workload,
         workflow_id: &CanonicalName,
     ) -> anyhow::Result<Consumer> {
+        self.named(
+            workload,
+            wamn_registry::resource_names::workflow_event_consumer(&workload.app.app, workflow_id),
+        )
+        .await
+    }
+
+    pub(super) async fn named(
+        &self,
+        workload: &Workload,
+        name: String,
+    ) -> anyhow::Result<Consumer> {
         let app = &workload.app;
         let context = self.client.get_or_try_init(|| self.connect(app)).await?;
         Ok(Consumer {
             context: Arc::clone(context),
             stream: wamn_registry::name::stream_name(&app.org, &app.project, &app.env),
-            name: wamn_registry::resource_names::workflow_event_consumer(&app.app, workflow_id),
+            name,
         })
     }
 
@@ -93,6 +105,44 @@ impl Consumer {
         }
     }
 
+    fn config(&self, filter: &str) -> jetstream::consumer::pull::Config {
+        jetstream::consumer::pull::Config {
+            max_deliver: -1,
+            max_waiting: 64,
+            ..wamn_broker::events::event_consumer_config(
+                &self.name,
+                filter,
+                Duration::from_secs(30),
+                5,
+            )
+        }
+    }
+
+    pub(super) async fn ensure_handler(
+        self,
+        filter: &str,
+    ) -> anyhow::Result<super::wit_run::HandlerConsumer> {
+        if !self.exists().await? {
+            let config = jetstream::consumer::pull::Config {
+                deliver_policy: jetstream::consumer::DeliverPolicy::New,
+                inactive_threshold: Duration::from_hours(7 * 24),
+                ..self.config(filter)
+            };
+            if let Err(error) = self
+                .context
+                .create_consumer_strict_on_stream(config, &self.stream)
+                .await
+                && !self.exists().await?
+            {
+                return Err(error.into());
+            }
+        }
+        Ok(super::wit_run::HandlerConsumer {
+            stream: self.stream,
+            consumer: self.name,
+        })
+    }
+
     pub(super) async fn create(
         &self,
         filter_subjects: Vec<String>,
@@ -100,10 +150,8 @@ impl Consumer {
     ) -> anyhow::Result<()> {
         let config = jetstream::consumer::pull::Config {
             deliver_policy: jetstream::consumer::DeliverPolicy::ByStartSequence { start_sequence },
-            max_deliver: -1,
-            max_waiting: 64,
             filter_subjects,
-            ..wamn_broker::events::event_consumer_config(&self.name, "", Duration::from_secs(30), 5)
+            ..self.config("")
         };
         self.context
             .create_consumer_strict_on_stream(config, &self.stream)
@@ -135,3 +183,6 @@ fn consumer_missing(error: &jetstream::stream::ConsumerError) -> bool {
             if matches!(error.error_code(), ErrorCode::CONSUMER_NOT_FOUND | ErrorCode::STREAM_NOT_FOUND)
     )
 }
+
+#[cfg(test)]
+mod handlers;

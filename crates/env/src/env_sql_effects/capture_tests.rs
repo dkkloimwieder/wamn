@@ -168,6 +168,42 @@ async fn publication_requires_a_primary_key_and_default_or_full_identity() -> an
 
 #[tokio::test]
 #[ignore = "requires: docker"]
+async fn publication_refuses_a_table_with_a_parent() -> anyhow::Result<()> {
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let mut db = wamn_postgres::connect(postgres.admin_url()).await?;
+    sqlx::raw_sql(
+        "CREATE TABLE normal (id integer PRIMARY KEY);
+         CREATE TABLE inherited (PRIMARY KEY (id)) INHERITS (normal);
+         CREATE TABLE partitioned (id integer PRIMARY KEY) PARTITION BY RANGE (id);
+         CREATE TABLE part PARTITION OF partitioned FOR VALUES FROM (0) TO (10)",
+    )
+    .execute(&mut db)
+    .await?;
+    let [normal, inherited, part] = ["normal", "inherited", "part"].map(|name| PublicationTable {
+        schema: "public".parse().unwrap(),
+        name: name.parse().unwrap(),
+    });
+    require_replica_identity(&mut db, &[normal]).await?;
+    for child in [&inherited, &part] {
+        assert!(
+            require_replica_identity(&mut db, std::slice::from_ref(child))
+                .await
+                .is_err()
+        );
+    }
+    // The parent is the only cause of each refusal.
+    sqlx::raw_sql(
+        "ALTER TABLE inherited NO INHERIT normal;
+         ALTER TABLE partitioned DETACH PARTITION part",
+    )
+    .execute(&mut db)
+    .await?;
+    require_replica_identity(&mut db, &[inherited, part]).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
 async fn removing_the_last_model_keeps_capture_until_its_table_is_dropped() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let url = postgres.admin_url();
@@ -256,10 +292,36 @@ async fn failed_migration_skips_only_invalid_additions() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn excluded_model_can_return_only_after_the_published_table_is_gone() -> anyhow::Result<()> {
+async fn capture_requires_refresh_before_package_migrations() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let url = postgres.admin_url();
-    let mut db = wamn_postgres::connect(url).await?;
+    let mut db = wamn_postgres::connect(postgres.admin_url()).await?;
+    let empty = BTreeMap::new();
+    require_published_capture(&mut db, "changes", &empty).await?;
+    let manifest = source_manifest();
+    let incoming = BTreeMap::from([(manifest.package.id.clone(), manifest)]);
+    assert!(
+        require_published_capture(&mut db, "changes", &incoming)
+            .await
+            .is_err()
+    );
+    sqlx::raw_sql(
+        "CREATE TABLE item (id integer PRIMARY KEY); CREATE PUBLICATION changes FOR TABLE item",
+    )
+    .execute(&mut db)
+    .await?;
+    assert!(
+        require_published_capture(&mut db, "changes", &empty)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn excluded_model_can_return_only_after_the_published_table_is_gone() -> anyhow::Result<()> {
+    let project = database::project().await?;
+    let mut db = project.admin().await?;
     sqlx::raw_sql(
         "CREATE SCHEMA inventory;
          CREATE TABLE inventory.item (id integer PRIMARY KEY);
@@ -271,13 +333,13 @@ async fn excluded_model_can_return_only_after_the_published_table_is_gone() -> a
     manifest.models.values_mut().next().unwrap().cdc = Some(CdcDisposition::Excluded);
     let manifests = BTreeMap::from([(manifest.package.id.clone(), manifest)]);
     assert!(
-        require_published_capture(url, "changes", &manifests)
+        require_published_capture(&mut db, "changes", &manifests)
             .await
             .is_err()
     );
     sqlx::query("DROP TABLE inventory.item")
         .execute(&mut db)
         .await?;
-    require_published_capture(url, "changes", &manifests).await?;
+    require_published_capture(&mut db, "changes", &manifests).await?;
     Ok(())
 }

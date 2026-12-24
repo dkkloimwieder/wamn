@@ -4,11 +4,11 @@ use std::cell::Cell;
 use std::pin::pin;
 use std::rc::Rc;
 
-use futures::future::{Either, join3, select};
+use futures::future::{Either, join4, select};
 use wit_bindgen::spawn_local;
 
 use crate::bindings::wamn::workflow::run::{
-    self, DataChange, DataChangeConsumer, LeasedRun, Refusal,
+    self, DataChange, HandlerMessage, LeasedRun, Rejection,
 };
 use crate::bindings::wasi::clocks::{monotonic_clock as clock, system_clock};
 use crate::bindings::workflow::{self, MessageHandle, NatsError};
@@ -24,7 +24,7 @@ const FETCH_TIMEOUT_MS: u32 = 30_000;
 const PROGRESS_INTERVAL: u64 = 10 * NANOS_PER_SECOND;
 
 pub(crate) async fn serve() {
-    join3(schedules(), recover(), consumers()).await;
+    join4(schedules(), recover(), consumers(false), consumers(true)).await;
 }
 
 async fn schedules() {
@@ -88,30 +88,51 @@ async fn run_leased(run: LeasedRun) {
     }
 }
 
+#[derive(PartialEq)]
+struct Consumer {
+    stream: String,
+    name: String,
+    workflow_id: Option<String>,
+}
+
 struct Worker {
-    spec: DataChangeConsumer,
+    spec: Consumer,
     enabled: Cell<bool>,
 }
 
-fn same_consumer(a: &DataChangeConsumer, b: &DataChangeConsumer) -> bool {
-    a.workflow_id == b.workflow_id && a.stream == b.stream && a.consumer == b.consumer
-}
-
-async fn consumers() {
+async fn consumers(handlers: bool) {
     let mut workers = Vec::<Rc<Worker>>::new();
     loop {
-        match run::data_change_consumers().await {
+        let enabled: Result<Vec<Consumer>, _> = if handlers {
+            run::handler_consumers().await.map(|list| {
+                list.into_iter()
+                    .map(|item| Consumer {
+                        stream: item.stream,
+                        name: item.consumer,
+                        workflow_id: None,
+                    })
+                    .collect()
+            })
+        } else {
+            run::data_change_consumers().await.map(|list| {
+                list.into_iter()
+                    .map(|item| Consumer {
+                        stream: item.stream,
+                        name: item.consumer,
+                        workflow_id: Some(item.workflow_id),
+                    })
+                    .collect()
+            })
+        };
+        match enabled {
             Ok(enabled) => {
                 workers.retain(|worker| {
-                    let active = enabled.iter().any(|spec| same_consumer(spec, &worker.spec));
+                    let active = enabled.contains(&worker.spec);
                     worker.enabled.set(active);
                     active
                 });
                 for spec in enabled {
-                    if workers
-                        .iter()
-                        .any(|worker| same_consumer(&spec, &worker.spec))
-                    {
+                    if workers.iter().any(|worker| spec == worker.spec) {
                         continue;
                     }
                     let worker = Rc::new(Worker {
@@ -122,7 +143,7 @@ async fn consumers() {
                     spawn_local(pull(worker));
                 }
             }
-            Err(error) => eprintln!("list data-change workflow consumers: {error:?}"),
+            Err(error) => eprintln!("list data-change consumers: {error:?}"),
         }
         clock::wait_for(CONSUMER_REFRESH).await;
     }
@@ -130,7 +151,7 @@ async fn consumers() {
 
 async fn pull(worker: Rc<Worker>) {
     while worker.enabled.get() {
-        match workflow::open_pull_consumer(worker.spec.stream.clone(), worker.spec.consumer.clone())
+        match workflow::open_pull_consumer(worker.spec.stream.clone(), worker.spec.name.clone())
             .await
         {
             Ok(consumer) => {
@@ -138,24 +159,24 @@ async fn pull(worker: Rc<Worker>) {
                     match consumer.fetch(1, FETCH_TIMEOUT_MS).await {
                         Ok(batch) => {
                             for message in batch.messages {
-                                process_message(&worker.spec.workflow_id, &message).await;
+                                process_message(&worker.spec, &message).await;
                             }
                         }
                         Err(NatsError::NoMessages) => {}
                         Err(error) => {
-                            eprintln!("fetch data-change workflow event: {error:?}");
+                            eprintln!("fetch data-change event: {error:?}");
                             break;
                         }
                     }
                 }
             }
-            Err(error) => eprintln!("open data-change workflow consumer: {error:?}"),
+            Err(error) => eprintln!("open data-change consumer: {error:?}"),
         }
         clock::wait_for(CONSUMER_REOPEN_DELAY).await;
     }
 }
 
-async fn process_message(workflow_id: &str, handle: &MessageHandle) {
+async fn process_message(spec: &Consumer, handle: &MessageHandle) {
     let work = async {
         let message = handle.message();
         let message_ids = message
@@ -169,37 +190,49 @@ async fn process_message(workflow_id: &str, handle: &MessageHandle) {
                     .then_some(header.value)
             })
             .collect();
-        let admission = run::admit_data_change(DataChange {
-            workflow_id: workflow_id.into(),
-            subject: message.subject,
-            body: message.body,
-            message_ids,
-            stream_sequence: handle.sequence(),
-        })
-        .await;
+        let admission = if let Some(workflow_id) = &spec.workflow_id {
+            run::admit_data_change(DataChange {
+                workflow_id: workflow_id.clone(),
+                subject: message.subject,
+                body: message.body,
+                message_ids,
+                stream_sequence: handle.sequence(),
+                delivery_count: handle.delivery_count().into(),
+            })
+            .await
+        } else {
+            run::handle_event(HandlerMessage {
+                consumer: spec.name.clone(),
+                subject: message.subject,
+                body: message.body,
+                message_ids,
+                delivery_count: handle.delivery_count().into(),
+            })
+            .await
+            .map(|()| None)
+        };
         let leased = match admission {
             Ok(leased) => leased,
-            Err(error) => {
-                if matches!(
-                    error,
-                    Refusal::InvalidInput(_) | Refusal::IdempotencyConflict
-                ) {
-                    if let Err(error) = handle.term().await {
-                        eprintln!("end delivery of refused workflow event: {error:?}");
+            Err(rejection) => {
+                let result = match rejection {
+                    Rejection::End => handle.term().await,
+                    Rejection::RetryAfterMs(ms) => {
+                        handle
+                            .nak(Some(u32::try_from(ms).unwrap_or(u32::MAX)))
+                            .await
                     }
-                } else {
-                    eprintln!("admit data-change workflow event: {error:?}");
+                };
+                if let Err(error) = result {
+                    eprintln!("settle refused event: {error:?}");
                 }
-                return;
+                return None;
             }
         };
         if let Err(error) = handle.ack().await {
-            eprintln!("acknowledge admitted workflow event: {error:?}");
-            return;
+            eprintln!("acknowledge accepted event: {error:?}");
+            return None;
         }
-        if let Some(run) = leased {
-            run_leased(run).await;
-        }
+        leased
     };
     let progress = async {
         loop {
@@ -209,8 +242,11 @@ async fn process_message(workflow_id: &str, handle: &MessageHandle) {
             }
         }
     };
-    match select(pin!(work), pin!(progress)).await {
-        Either::Left(((), _)) => {}
+    let leased = match select(pin!(work), pin!(progress)).await {
+        Either::Left((leased, _)) => leased,
         Either::Right(_) => unreachable!("the progress loop does not return"),
+    };
+    if let Some(run) = leased {
+        run_leased(run).await;
     }
 }

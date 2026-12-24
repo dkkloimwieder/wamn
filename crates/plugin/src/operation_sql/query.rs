@@ -103,7 +103,7 @@ pub(super) fn stale_statement(error: &sqlx::Error) -> bool {
 
 pub(super) fn interrupted_sql_error(execution: &InvocationExecution) -> SqlError {
     if tokio::time::Instant::now() >= execution.deadline() {
-        SqlError::StatementTimeout
+        SqlError::DeadlineElapsed
     } else {
         SqlError::ConnectionUnavailable
     }

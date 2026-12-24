@@ -334,14 +334,17 @@ An update on a table with `REPLICA IDENTITY FULL` looks like this.
   "new": {"id": "7", "status": "paid"},
   "identity": {"system_id": 42, "timeline": 1, "commit_lsn": 8192, "row_ordinal": 0},
   "txid": 17, "commit_ts": "2026-07-18T12:00:00Z",
-  "actor": "00000000-0000-4000-8000-000000000001", "depth": 0
+  "actor": "00000000-0000-4000-8000-000000000001", "app": "store", "depth": 0
 }
 ```
 
 `key` contains only the primary key columns. Inserts use the new key. Updates and deletes use the previous key, even when the update changes it.
 The reader stops and names the table if it cannot obtain the key.
 Inserts and updates include `new`. Only updates and deletes on [FULL tables](../application-schema-changes.md#capture-previous-values) include `old`.
-`actor` identifies the transaction user when known. Writes outside an event chain have [depth](execution.md#workflows) zero.
+`actor` identifies the transaction user. `app` names the application that made the write.
+[Direct SQL](../operations/queued-automation.md#write-through-sql) has a user and no app. Package migrations use `wamn:apply-package`.
+A superuser can disable the [trigger](data-access.md#event-capture), so the format allows an absent actor.
+Writes outside an event chain have [depth](execution.md#workflows) zero.
 
 `"__wamn_nope"` means the reader did not send the value. PostgreSQL may omit an unchanged large value, or the reader may trim the event to fit the broker limit.
 The marker says nothing about whether the value changed. SQL NULL appears as `null`. Real text equal to the marker looks identical.
@@ -464,7 +467,69 @@ The NATS plugin sets `workloadConfig: deny`.
 The `workflow` binding limits access to the application's project stream and subjects.
 The NATS HTTP monitor binds to loopback.
 
-The workflow service acknowledges admitted data change messages and ends delivery on permanent refusals.
+### Data change handlers
+
+Declare a private `event_handler` in `custom_operations` in `wamn.k`.
+Give it an active role and at least one topic. For example, this handler observes inserts.
+
+```kcl
+"events.observe" = manifest.EventHandler("events.observe") {
+    topics = ["platform_fixture.wamn.cdc.counter.insert"]
+    role = "admin"
+}
+```
+
+Write `<package>.wamn.cdc.<model>.<op>`. Use `insert`, `update`, `delete` or `*` for the operation.
+Name the source package and model exactly. Only Data change topics are available.
+Topics within one handler must not overlap. Different handlers can listen to the same change.
+The handler has no public route, workflow call, custom input, result value or declared errors.
+
+```wit
+interface observe {
+    use wamn:node/event@0.2.0.{event-input};
+    use wamn:node/types@0.2.0.{node-error};
+    run: async func(input: event-input) -> result<_, node-error>;
+}
+```
+
+`message-id` is the broker message ID. Optional `app` identifies the writing application.
+`subject` is the full broker subject. `body` is the whole event as JSON text, without a CloudEvents wrapper.
+A Rust handler can return success without SQL.
+
+```rust
+impl observe::Guest for crate::Component {
+    async fn run(_input: EventInput) -> Result<(), NodeError> {
+        Ok(())
+    }
+}
+```
+
+See [how to add a handler](../operations/building.md#add-a-data-change-handler) for the component files.
+The host checks the subject and `Nats-Msg-Id` against the declaration and event.
+The handler runs as the workflow user with its declared role in the app that pulled the message.
+The host limits the call to 30 seconds. The handler runs at the incoming depth plus one.
+Its writes carry that depth. Depth 15 runs at 16. An event at depth 16 ends delivery immediately.
+
+With SQL, one host transaction claims the unversioned operation and message ID in `platform.write_log`, runs the SQL and commits.
+The service acknowledges after commit. A completed claim lets it acknowledge a repeat without running the handler again.
+Without SQL there is no claim or transaction. Make outside calls safe to repeat.
+Keep SQL and outside calls separate. As for commands, the host does not enforce this practice.
+
+### Data change delivery
+
+Each project has one durable pull consumer per handler package, local handler name and topic.
+Its name is `handler_` followed by the SHA-256 digest in hexadecimal of those three values, with lengths for the first two.
+Apps that run the same package share the consumer. Different versions of the package compete for the same messages when the handler and topic are the same.
+When the workflow service requests its list, the host creates missing consumers. A new consumer starts with new messages.
+Events before the first creation of the consumer are not delivered. JetStream removes a consumer after seven days of inactivity.
+Delivery is at least once within retention and retry limits. There is no order guarantee.
+
+The workflow service pulls messages and extends the acknowledgement wait during execution.
+On a handler error or unknown commit it requests delivery again after 500 ms. Each delay doubles up to 60 seconds.
+JetStream has no delivery count limit. The host uses the broker delivery count and ends delivery after 32 failed deliveries.
+A long database outage can exhaust all 32. A permanent refusal ends delivery immediately.
+The host logs one error at the end with the handler or workflow, subject and message ID, without the body.
+The same policy applies to [Data change workflow admission](execution.md#workflows).
 
 ## Org password login
 

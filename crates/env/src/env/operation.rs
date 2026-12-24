@@ -2,6 +2,10 @@
 
 #[cfg(test)]
 mod capture_recovery_live;
+#[path = "handler_check.rs"]
+mod handler_check;
+#[cfg(test)]
+mod reset_live;
 mod rollback;
 
 use super::database::DatabaseConnection;
@@ -15,7 +19,7 @@ use std::{
 use wamn_app::app_config::APP_CONFIG;
 use wamn_app::app_config::AppConfig;
 use wamn_package::PackageName;
-use wamn_registry::AppName;
+use wamn_registry::{AppName, EnvName};
 
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
@@ -28,6 +32,7 @@ use wamn_platform_install::release_chart::{
     PodRegistry, pod_registry_reference, registry_uses_http,
 };
 use wamn_registry::Triple;
+use wamn_release::deploy_packages::DeployPackages;
 use wamn_release::release_package::{OpenedPackage, open_package_digest};
 
 use super::{
@@ -412,7 +417,8 @@ async fn apply_sql(
 ) -> anyhow::Result<()> {
     let order = packages.order()?;
     let installed = stage::open(
-        platform,
+        &platform.packages,
+        platform.package_artifact_base.as_deref(),
         env_sql_effects::installed_packages_in_database(owner).await?,
     )
     .await?;
@@ -420,18 +426,20 @@ async fn apply_sql(
         .iter()
         .map(|(id, _, manifest)| (id, manifest))
         .collect();
-    {
+    let instance = env_sql_effects::instance(system, triple).await?;
+    let publication =
+        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+    let _warnings = {
         let mut client = wamn_postgres::connect(owner).await?;
         for (id, next) in &packages.manifests {
             require_release_capture(&mut client, current.get(id).copied(), next).await?;
         }
-    }
+        env_sql_effects::require_published_capture(&mut client, &publication, &packages.manifests)
+            .await?;
+        handler_check::check(&mut client, &packages.manifests, &current).await?
+    };
     env_sql_effects::check_capture_workflows(owner, &triple.env, &packages.manifests).await?;
     let migration = wamn_postgres::migration_scope::project_configuration(owner).await?;
-    let instance = env_sql_effects::instance(system, triple).await?;
-    let publication =
-        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
-    env_sql_effects::require_published_capture(owner, &publication, &packages.manifests).await?;
     let paused = env_sql_effects::capture_gap_open(system, triple).await?;
     let mut result = Ok(());
     for (id, artifact) in order {
@@ -492,7 +500,9 @@ fn deployment_result(
     }
     let mut message = format!("{error:#}");
     if !invalid.is_empty() {
-        message.push_str(". Published tables must be permanent and have a primary key without generated columns and REPLICA IDENTITY DEFAULT or FULL. Check these tables: ");
+        message.push_str(". ");
+        message.push_str(env_sql_effects::CAPTURE_REQUIREMENT);
+        message.push_str(". Check these tables: ");
         message.push_str(&invalid.join(", "));
     }
     if let Err(update) = capture {
@@ -727,7 +737,12 @@ pub(super) async fn publication_selection(
     platform.prepare_database(connection).await?;
     let owner = connection.to_json()?;
     let installed = env_sql_effects::installed_packages_in_database(&owner).await?;
-    let installed = stage::open(platform, installed).await?;
+    let installed = stage::open(
+        &platform.packages,
+        platform.package_artifact_base.as_deref(),
+        installed,
+    )
+    .await?;
     let selection = PublicationSelection::from_manifests(
         &owner,
         publication,
@@ -737,6 +752,39 @@ pub(super) async fn publication_selection(
     *schemas = selection.schemas;
     *tables = Some(selection.tables);
     Ok(())
+}
+
+/// Read the packages that a reset installs again. Refuse the reset if it cannot install them.
+async fn reset_packages(
+    registry: &DeployPackages,
+    artifact_base: Option<&str>,
+    project: &LifecycleLock,
+    env: &EnvName,
+) -> anyhow::Result<Packages> {
+    let unfinished = env_sql_effects::unfinished_runs(project, env, None).await?;
+    ensure!(
+        unfinished.is_empty(),
+        "{}",
+        super::drain::describe(&unfinished)
+    );
+    let installed = env_sql_effects::installed_packages(project).await?;
+    let mut packages = Packages {
+        manifests: BTreeMap::new(),
+        artifacts: BTreeMap::new(),
+    };
+    for (id, artifact, manifest) in stage::open(registry, artifact_base, installed).await? {
+        packages.manifests.insert(id.clone(), manifest);
+        packages.artifacts.insert(id, artifact);
+    }
+    packages.order()?;
+    // The reset keeps the roles, so apply_sql accepts the same handlers after the deletion.
+    handler_check::check(
+        &mut *project.client().await,
+        &packages.manifests,
+        &BTreeMap::new(),
+    )
+    .await?;
+    Ok(packages)
 }
 
 /// Reapply the installed SQL of a disposable project under its lifecycle lock.
@@ -756,22 +804,13 @@ pub(super) async fn reset(
         DatabaseConnection::Direct(&owner),
         triple,
         async |project| {
-            let unfinished = env_sql_effects::unfinished_runs(project, &triple.env, None).await?;
-            ensure!(
-                unfinished.is_empty(),
-                "{}",
-                super::drain::describe(&unfinished)
-            );
-            let installed = env_sql_effects::installed_packages(project).await?;
-            let mut packages = Packages {
-                manifests: BTreeMap::new(),
-                artifacts: BTreeMap::new(),
-            };
-            for (id, artifact, manifest) in stage::open(platform, installed).await? {
-                packages.manifests.insert(id.clone(), manifest);
-                packages.artifacts.insert(id, artifact);
-            }
-            packages.order()?;
+            let packages = reset_packages(
+                &platform.packages,
+                platform.package_artifact_base.as_deref(),
+                project,
+                &triple.env,
+            )
+            .await?;
             super::ensure::suspend_project(platform, system, triple, None).await?;
             let migration = wamn_postgres::migration_scope::project_configuration(&owner).await?;
             env_sql_effects::reset_database(system, &owner, &migration, triple).await?;

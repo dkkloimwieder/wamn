@@ -139,6 +139,7 @@ fn probe_app(
             operations: [(
                 operation,
                 AppOperation {
+                    handler: None,
                     component: "probe".into(),
                     public: true,
                     host_transaction: false,
@@ -478,7 +479,7 @@ impl BoundHttp for LostAnswer {
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn lost_http_answers_keep_only_unkeyed_post_claims() -> anyhow::Result<()> {
-    use crate::operation::{WorkflowNode, capture_tests::local_store};
+    use crate::operation::WorkflowNode;
     use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
     use wamn_connection::connection::GraphPosition;
     use wamn_engine::operation::node_types::Emission;
@@ -489,7 +490,7 @@ async fn lost_http_answers_keep_only_unkeyed_post_claims() -> anyhow::Result<()>
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
     let id = fixture_connection(&mut tx, "web", "http", json!({})).await?;
     tx.commit().await?;
-    let store = Arc::new(local_store(&db)?);
+    let store = Arc::new(wamn_test_infrastructure::database::local_store(&db)?);
     let auth = Arc::new(Authorization::new(Arc::clone(&store)));
     let host = Arc::new(crate::OperationHost::new(store, auth, 4096, Arc::default()));
     let operation: wamn_package::canonical_name::CanonicalName =
@@ -533,6 +534,7 @@ async fn lost_http_answers_keep_only_unkeyed_post_claims() -> anyhow::Result<()>
                 configuration: Arc::default(),
             },
             workflow_run: None,
+            depth: 0,
         };
         let result = host
             .dispatch_workflow_node(

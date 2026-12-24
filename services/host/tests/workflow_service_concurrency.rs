@@ -31,7 +31,9 @@ mod bindings {
 }
 
 use bindings::exports::wamn::workflow::entry;
-use bindings::wamn::workflow::run::{DataChange, DataChangeConsumer, LeasedRun, Refusal, Workflow};
+use bindings::wamn::workflow::run::{
+    DataChange, DataChangeConsumer, HandlerConsumer, LeasedRun, Refusal, Rejection, Workflow,
+};
 
 const ID: &str = "wamn-workflow";
 const RUN: &str = "wamn:workflow/run@0.1.0";
@@ -110,9 +112,9 @@ impl HostPlugin for Imports {
                                 let _ = deliveries.send(message.stream_sequence);
                                 Box::pin(async move {
                                     let refusal = if message.stream_sequence == 1 {
-                                        Refusal::InvalidInput("old event".into())
+                                        Rejection::End
                                     } else {
-                                        Refusal::Unavailable
+                                        Rejection::RetryAfterMs(500)
                                     };
                                     Ok((Err::<Option<LeasedRun>, _>(refusal),))
                                 })
@@ -133,6 +135,15 @@ impl HostPlugin for Imports {
                         linker.func_new_concurrent(export, move |_, _, _, _| {
                             waiting.notify_one();
                             Box::pin(std::future::pending())
+                        })?;
+                    }
+                    ComponentItem::ComponentFunc(_)
+                        if name == RUN && export == "handler-consumers" =>
+                    {
+                        linker.func_wrap_concurrent(export, |_, ()| {
+                            Box::pin(async {
+                                Ok((Ok::<Vec<HandlerConsumer>, Refusal>(Vec::new()),))
+                            })
                         })?;
                     }
                     ComponentItem::ComponentFunc(func) if func.async_() => {

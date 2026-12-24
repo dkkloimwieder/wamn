@@ -437,7 +437,8 @@ For an operation with SQL, the host opens one transaction per item.
 3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim through `platform.finish_write_log`, and it commits with the work. A refusal rolls back, and the claim goes with it.
 
 Before guest SQL, the host emits one transactional `wamn.transaction` message in each host-managed write transaction.
-It carries `depth` and, when available, `user`, `traceparent` and `tracestate`.
+It carries `depth` and, when available, `user`, `app`, `traceparent` and `tracestate`.
+The same batch sets `wamn.transaction_sent` to `1` for this transaction.
 The reader uses the first such message before the rows. Without valid metadata it omits `actor` and sets `depth` to zero.
 Any database role can emit this record. Never use it to authorize a call.
 
@@ -1417,11 +1418,19 @@ WAMN refuses a later change before it runs any package migration.
 If a package removes a model and drops its table, WAMN treats a later declaration as a new model.
 A package cannot exclude a table that the project still publishes.
 The publication omits record history, internal relations, platform tables and TRUNCATE operations.
-A Data change workflow cannot use a model that its source package excludes.
+Data change workflows and handlers cannot use a model that its source package excludes.
+
+After the model maps commit and before publication, deploy installs `wamn_event_transaction` on each captured table that lacks it.
+It removes the trigger when the table leaves capture.
+The trigger checks `wamn.transaction_sent` before each INSERT, UPDATE or DELETE statement.
+A host write skips the trigger function. Otherwise the function reads `wamn_authority.current_principal_id()` and `wamn_authority.current_app()`.
+It refuses a missing user with SQLSTATE `55000`, `actor-required`.
+It emits one transactional `wamn.transaction` message at depth zero, omits an empty app and sets the same transaction-local setting.
 
 Each package commits its relation maps and reader grants with its installed digest.
 WAMN updates the publication once for all committed packages, even if a later package fails.
 Each published table must be permanent and have a primary key and [DEFAULT or FULL replica identity](../application-schema-changes.md#capture-previous-values).
+WAMN refuses a table with a parent, which is a partition or an inherited table, because a write through the parent does not fire the event trigger of the child.
 Removing a model or package leaves its published table in capture until a migration drops the table.
 Project apply and refresh rebuild the table list from installed package manifests. An empty list keeps the publication, position and reader.
 

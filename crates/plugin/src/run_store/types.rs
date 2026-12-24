@@ -3,6 +3,7 @@
 use crate::workflow::WorkflowTrigger;
 use crate::{FailType, RunStatus};
 use std::fmt::{Debug, Display, Formatter};
+use wamn_postgres::{DatabaseCause, DatabaseFault};
 
 /// Stable category for a lease failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +18,7 @@ pub enum LeaseErrorType {
 pub struct LeaseError {
     pub type_: LeaseErrorType,
     operation: &'static str,
-    detail: String,
+    pub(super) detail: String,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
@@ -94,6 +95,19 @@ impl Display for LeaseError {
 impl std::error::Error for LeaseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source.as_deref().map(|source| source as _)
+    }
+}
+
+impl From<&LeaseError> for DatabaseCause {
+    fn from(error: &LeaseError) -> Self {
+        let fault = DatabaseFault::find(error).unwrap_or(DatabaseFault::Type(match error.type_ {
+            LeaseErrorType::Storage => "unknown",
+            LeaseErrorType::Contract => "invalid contract",
+        }));
+        Self {
+            step: error.operation,
+            fault,
+        }
     }
 }
 

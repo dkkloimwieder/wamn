@@ -187,10 +187,17 @@ pub(super) async fn run(root: &Path) -> Result<()> {
             describe,
             |staged| {
                 let manifest = staged.join("wamn.k");
-                let source = fs::read_to_string(&manifest)?;
+                let mut source = fs::read_to_string(&manifest)?;
                 let marker = if variant == "filtered" {
                     "        small_counter = manifest.Model(\"small_counter\", _schema) {"
                 } else {
+                    // Keep the handler exports but listen outside this capture test.
+                    source = source
+                        .replace(
+                            "platform_fixture.wamn.cdc.counter.",
+                            "other.wamn.cdc.counter.",
+                        )
+                        .replace("            cdc = \"excluded\"\n", "");
                     "            owner = \"platform_fixture\""
                 };
                 ensure!(

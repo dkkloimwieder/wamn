@@ -19,12 +19,12 @@ use futures_util::{future::BoxFuture, stream::BoxStream};
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
 
+pub use identity::transaction_message_sql;
 pub use native::{
     AdministrationCaller, administration_transaction, executor_write, prepare_administration,
     run_administration_transaction,
 };
 pub(crate) use transaction::{NumberSequenceLock, Transaction};
-use values::checkout_pg_error;
 pub(super) use wamn_engine::operation::logged::Claim;
 use wamn_postgres::{
     ConnectionGuard, GuestStatementCache, SessionIdentity, SqlError, WamnPostgres, prepare_identity,
@@ -98,7 +98,7 @@ pub(super) async fn begin(
     let (connection, policy) = postgres
         .checkout_guest(target.project, target.env)
         .await
-        .map_err(checkout_pg_error)?;
+        .map_err(SqlError::Checkout)?;
     begin_on_connection(
         ConnectionGuard::new(connection),
         identity,
@@ -128,7 +128,7 @@ async fn begin_on_connection(
         statement_timeout_ms,
     )?;
     if !read {
-        bound.append_statement(identity::transaction_message_sql(identity.user_id, depth));
+        bound.append_statement(transaction_message_sql(identity, depth));
     }
     let claim = claim.map(|(request, started)| (write_log::claim_sql(request), started));
     let (wal_position, claimed) = bound

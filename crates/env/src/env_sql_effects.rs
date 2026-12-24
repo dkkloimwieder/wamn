@@ -38,6 +38,8 @@ use wamn_workflow_graph::WorkflowGraph;
 
 #[cfg(test)]
 mod capture_tests;
+#[cfg(test)]
+mod event_transaction;
 
 use crate::{
     configuration::SequenceDefault,
@@ -221,11 +223,11 @@ pub(crate) async fn host_capacity(
 }
 
 pub(crate) async fn require_published_capture(
-    owner: &str,
+    project: &mut sqlx::PgConnection,
     publication: &str,
     manifests: &BTreeMap<PackageName, PackageManifest>,
 ) -> anyhow::Result<()> {
-    let published = published_tables(owner, publication).await?;
+    let published = publication_members(project, publication).await?;
     for (package, manifest) in manifests {
         for (id, model) in &manifest.models {
             if &model.owner == package && model.cdc.is_some() {
@@ -238,15 +240,34 @@ pub(crate) async fn require_published_capture(
             }
         }
     }
+    if !published.is_empty()
+        || manifests.values().any(|manifest| {
+            wamn_package::package_schema::captured_models(manifest)
+                .next()
+                .is_some()
+        })
+    {
+        ensure!(
+            crate::capture_sql::event_function_exists(project).await?,
+            "missing event transaction migration, refresh the environment first"
+        );
+    }
     Ok(())
 }
 
-/// Read the actual membership, including tables with no committed mapping.
+#[cfg(test)]
 pub(crate) async fn published_tables(
     owner: &str,
     publication: &str,
 ) -> anyhow::Result<Vec<PublicationTable>> {
-    let mut project = connect(owner).await?;
+    publication_members(&mut connect(owner).await?, publication).await
+}
+
+/// Read the actual membership, including tables with no committed mapping.
+async fn publication_members(
+    project: &mut sqlx::PgConnection,
+    publication: &str,
+) -> anyhow::Result<Vec<PublicationTable>> {
     let retained: Vec<(String, String)> = sqlx::query_as(
         "SELECT n.nspname::text, c.relname::text
          FROM pg_publication p JOIN pg_publication_rel r ON r.prpubid=p.oid
@@ -254,7 +275,7 @@ pub(crate) async fn published_tables(
          WHERE p.pubname=$1",
     )
     .bind(publication)
-    .fetch_all(&mut project)
+    .fetch_all(project)
     .await?;
     let mut tables = Vec::with_capacity(retained.len());
     for (schema, name) in retained {
@@ -267,15 +288,15 @@ pub(crate) async fn published_tables(
     Ok(tables)
 }
 
+pub(crate) const CAPTURE_REQUIREMENT: &str = "Capture requires a permanent table that is not a partition or an inherited table, with a primary key without generated columns and REPLICA IDENTITY DEFAULT or FULL";
+
 /// PostgreSQL must identify old rows for UPDATE and DELETE on every member.
 pub(crate) async fn require_replica_identity(
     project: &mut sqlx::PgConnection,
     tables: &[PublicationTable],
 ) -> anyhow::Result<()> {
     if let Some((schema, table)) = unpublishable_tables(project, tables).await?.first() {
-        bail!(
-            "Cannot publish {schema}.{table}. Capture requires a permanent table with a primary key without generated columns and REPLICA IDENTITY DEFAULT or FULL"
-        );
+        bail!("Cannot publish {schema}.{table}. {CAPTURE_REQUIREMENT}");
     }
     Ok(())
 }
@@ -317,7 +338,9 @@ async fn unpublishable_tables(
          WHERE NOT EXISTS (
              SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
              WHERE n.nspname=t.schema AND c.relname=t.name AND c.relkind='r'
-               AND c.relpersistence='p' AND EXISTS (
+               AND c.relpersistence='p'
+               AND NOT EXISTS (SELECT FROM pg_inherits h WHERE h.inhrelid=c.oid)
+               AND EXISTS (
                    SELECT FROM pg_index i WHERE i.indrelid=c.oid AND i.indisvalid
                      AND i.indisready AND i.indislive AND i.indisprimary
                      AND NOT EXISTS (
@@ -380,7 +403,7 @@ pub(crate) async fn wait_publication(
     })
     .await
     .with_context(|| format!("wait for publication {publication}"))??;
-    Ok(())
+    crate::capture_sql::remove_unpublished_triggers(&mut project, publication).await
 }
 
 /// Create each integration application principal and its declared dependency role.

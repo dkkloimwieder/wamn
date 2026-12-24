@@ -173,6 +173,7 @@ async fn check_changes(
     events: &mut mpsc::UnboundedReceiver<Envelope>,
 ) -> Result<()> {
     let metadata = TransactionMessage {
+        app: None,
         user: Some("00000000-0000-4000-8000-000000000001".parse()?),
         depth: 3,
         traceparent: None,

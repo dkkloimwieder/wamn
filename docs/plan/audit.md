@@ -34,7 +34,7 @@ This section is the one order of work for WAMN. It was added on 2026-12-12 at th
 | Outcome of each connection call | A span in a durable trace store (T16, Connection events). | One shared log archive (decisions 8 and 24.4). No SQL table per call. | This audit. |
 | Connection state changes | `platform.connection_event` rows (T16). Built (F, `deploy/sql/project-grants.sql`). | Durable state keeps its transactional owner. | Both agree. |
 | Host shutdown | "Design the fix separately" (T16, X5). | Decision 1. | This audit. |
-| Topic and Data change handlers in application code | W6. | Decision 25. | This audit. Built in group G. |
+| Topic and Data change handlers in application code | W6. | Decision 25. | Data change built on `event-handlers` (`wamn-j9zch`). Topic decided and not built. |
 | Change capture | Earlier text. | Section 27, with the rulings of 2026-12-12. | This audit. |
 | Threat model, T6 to T8 targets, workflow design W1 to W13 | Owns them. | Does not restate them. | Repository plan, as reference. |
 
@@ -149,7 +149,9 @@ Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of 
 
 ### G. Workflows, last
 
-Epic 8 of the repository plan: W1 to W13, with W12 undecided and the W13 entries deferred from the earlier audit. With it: decisions 17 and 18 (event format, actor, depth), decision 25 (handlers in application code), the Data change redelivery loop, DES-21 (the CDC placeholder), the workflow call sites of the shared logger (decision 8, deliverable 5), durable integration state (decision 24.3), `wamn-6n6uf` and `wamn-gdex`. No workflow code changes before this group (owner ruling 2026-12-12). Workflow findings made earlier go to beads only.
+Epic 8 covers the remaining work in W1 to W13, the workflow calls to the shared logger (decision 8, deliverable 5), durable integration state (decision 24.3), `wamn-6n6uf` and `wamn-gdex`.
+Decisions 17 and 18, including DES-21, merged on 2026-12-23.
+Decision 25 Part 1 builds Data change handlers and limits redelivery on `event-handlers` (`wamn-j9zch`). Part 2 is decided and not built.
 
 ### H. Cleanup and records
 
@@ -191,7 +193,7 @@ Method: trace callers, SQL/chart definitions, change history and relevant test a
 | The host stops in the stock order, with no wait for operator stops (2026-12-04). | The order is built. The wait is still there. See decision 1. |
 | Two hosts per environment, the application on every host through `WorkloadDaemonSet`, pending a cluster test (2026-12-04). | `WorkloadDaemonSet`, per-copy release checks and a `host_pods` setting are built; default 1. The cluster test is still pending. See decision 1. |
 | Admin routes move to `mgmt.<org>.<domain>` (2026-12-04). | Done at `b9b103cd5`. `log.read` is served on that origin. See decision 21. |
-| The Data change redelivery loop is fixed with the other CDC and Topic work (2026-12-04). | Not built. Workflow design is incomplete. |
+| Data change redelivery (decision 25). | Built on `event-handlers` (`wamn-j9zch`). |
 | Never assume one pod. More than one pod is possible, never required. | Host and web proxy counts are settings. Control is fixed at 1. See decision 23. |
 | App SQL is trusted inside its own project database (2026-12-10). | Built. No check after each statement and no transaction id test (F, `operation_sql/identity.rs::finish_guest_transaction`). |
 | Caller identity becomes transaction settings; `platform.tx_identity` goes (2026-12-10). | Built. Five transaction settings; the table is dropped (F, `deploy/sql/record-history.sql`). |
@@ -752,7 +754,7 @@ Keep the increment convention explicit. With the current boundary, a source even
 - The event carries `actor` and `depth`. It carries no run and no root.
 - The run ID stays inside the host for logs and leases. A workflow run stores only the depth.
 - Built-in Data change conditions are deleted. A workflow gets every event of its model and operations, and its input is the whole event.
-- A message that can never be admitted ends delivery and logs one error with the subject and the message ID. A storage fault is delivered again.
+- A message that can never be admitted ends delivery and logs one error with the subject and the message ID. Storage faults count toward the delivery limit in decision 25.
 
 ### 19. `user.disable` (slice 4 CP-03)
 
@@ -943,49 +945,24 @@ The table holds idempotency claims, not log lines. The rename is done in the sam
 
 ### 25. Handlers for Data change and Topic in application code
 
-**Owner's requirement (2026-12-10).** Application code can handle Data change events and Topic messages. Both use the same path. This is a basic capability, so it is in the audit.
+**Decision of 2026-12-23.** Handlers are private `event_handler` operations with `topics` and `role`.
+Written names start with the package. Use `<package>.wamn.cdc.<model>.<op>` for Data change and `<package>.<topic>` for Topic.
+Wildcards are allowed only in the operation and the topic part.
 
-**Today (F unless marked)**
+**Part 1.** Data change handlers are built on branch `event-handlers` (`wamn-j9zch`).
 
-- No handler path exists. No `wamn.k` declares a handler, and `wit/` has no handler interface (by search).
-- Data change reaches workflows only (`wit/wamn-workflow/package.wit`, `admit-data-change`).
-- No Topic code exists: no stream, no publish grant and no subscriber (by search).
-- A Data change subject is `evt.<org>.<env>.<project>.<model>.<op>` with no app/package in the subject. The event body **does** carry `package_id`; the reader maps relations to package/entity, not an authoritative owning application (F, `crates/event/src/lib.rs`, `reader.rs`).
-- Every application of a project uses one database and one app role (`deploy/sql/project-grants.sql`).
+- The subject is `evt.<org>.<env>.<project>.<package>.<model>.<op>`. The package owns the model, even when apps share it.
+- Data change events carry the app and user. Direct SQL has a user and no app.
+- Each project has one consumer for each package, handler and topic. Apps that run the same package share it.
+- The host ends delivery after 32 failed deliveries and logs one error. This includes a long database outage. Data change workflows use the same policy.
 
-**Ruled 2026-12-10**
+**Part 2.** Topic is decided and not built.
 
-- One declaration for both: a `topic` entry on the component in `wamn.k`. It holds the subjects, the role and the transaction setting. There is no separate `data_change` block.
-- The developer writes a short subject. The platform adds the org, the environment and the project in front at deploy.
-
-| Kind | Written in `wamn.k` |
-| --- | --- |
-| App topic | `<application>.<topic>` |
-| Data change | `<application>.wamn.cdc.<model>.<op>` |
-
-This is the owner's target subject form, **not a published compatibility contract**. Resolve authoritative app ownership for shared/base packages and effective model-name uniqueness before generating declarations or emitting changed subjects. Current code has no such handler declarations to migrate. Until that resolution, handler/routing implementation is blocked; ordinary diagnostic logging is not.
-
-- An app topic may not start with `wamn.`.
-- The model is always named. A wildcard is allowed in the operation place only.
-- A handler may listen to any application in its own project, for topics and for Data change. Another project stays out of reach: it has its own database and its own subject prefix.
-- Build checks model names against the package/application inputs it actually has. Deploy checks effective application membership, composed packages and cross-application models. Do not assume all deployed application context is available during a package build.
-
-**Proposed by this review, not yet confirmed by the owner**
-
-- One handler export for both. It takes the subject and the body as JSON text.
-- A Data change body is the platform's event (decisions 17 and 18). A Topic body is the publisher's own JSON. Binary data travels as a base64 field inside the JSON, as on the edge device. A message that is not valid text is dropped and logged.
-- No CloudEvents envelope. An integration that sends an event to an outside system can wrap it then.
-- `wamn` is refused as an application name. A platform event that belongs to no application can then be `wamn.<kind>`. Two cases are on record: platform tables (24.6) and a connection alert (24.7).
-- Two components may handle the same subject.
-
-**What changes under it**
-
-- The ruled subject contains an application, but its ownership mapping is unresolved for shared/base packages and writes made outside an invocation. `package_id` alone does not identify one app. Resolve that contract before changing CDC routing; do not fabricate an invoking app or add a new routing service by default.
-- The host creates the consumers, and the service in the workload pulls and calls the handler. A component that listens to both kinds gets one consumer for each stream (I: a NATS consumer belongs to one stream; NATS docs not opened).
-- Rulings this replaces: a handler names only a model of its own package, and one handler per package, model and operation (2026-11-17); one consumer per component and model (2026-11-21). If the proposed body form is confirmed, it also replaces the Topic body as bytes and the `json` or `bytes` setting on the workflow Topic entry (2026-11-21).
-- Unchanged intent: Topic has its own stream, publishing uses the stock call, and delivery is at least once with no ordering guarantee. Consumer ownership, acknowledgment and failure behavior remain part of the incomplete workflow/handler design; this audit does not mark them ready. Diagnostics from handlers use decision 8 and are not acknowledgments.
-
-**Owner decision 2026-12-23.** The Data change subject is `evt.<org>.<env>.<project>.<package>.<model>.<op>`. The package owns the model, so the subject needs no owning application for a shared or base package. This settles the open ownership point for Data change subjects. Handlers in application code and topics are not started.
+- Each project and environment gets a Topic stream of 256 MiB with seven days of retention.
+- The subject is `topic.<org>.<env>.<project>.<app>.<package>.<topic>`.
+- Apps publish through a small WAMN call instead of the stock `jetstream.publish`.
+- The host sets the app, package, depth and trace context and sends after commit.
+- A stop between commit and send can lose the message. An app that cannot lose it uses Data change.
 
 ### 26. Operational configuration without a product build
 
@@ -1184,7 +1161,7 @@ For the operator acceptance, report whether retained logs could contain a passwo
 
 The order is owned by "Plan of work", group A: the PostgreSQL 19 run (once, to the end, no stop at a red, no fix, one fault table), the owner's ruling on each fault, the merge to main, the throttle test under load, the capture window test, then the rest of DEP-02. After that the agent stops and reports the fix and removal commits, the actual test outcomes, the tests deleted or rewritten with their reasons, and the state of every open bead in one table. The earlier three-tries and stop-at-first-red instructions are withdrawn. Nothing here starts Decision 26, changes workflows, patches an upstream crate or does GKE or GCP work.
 
-Decisions 17/18/25's event-format, actor/depth and handler work remain separate. No new ordering promise or stale-event-suppression service is introduced. This review changes the audit only; it sends no implementation handoff and runs no build, test or cluster operation.
+Decisions 17 and 18 cover the event format. Decision 25 covers handlers. No new ordering promise or stale-event-suppression service is introduced. This review changes the audit only; it sends no implementation handoff and runs no build, test or cluster operation.
 
 ### 28. Audit fixes 1 (`wamn-3r37t`)
 
@@ -1296,7 +1273,7 @@ Section 27 records the capture rulings as well as the no-ordering ruling. Implem
 | 22 | Small items | None. |
 | 23 | Added in the walk | A read of control and the web proxy for two pods. |
 | 24 | Integration structure/state and connection diagnostics | Shared logging replaces SQL logging. Preserve transactional state. The 24.6 platform-table list stands (owner, 2026-12-12). |
-| 25 | Added 2026-12-10 | Five proposed handler points; delivery ownership. The package in the Data change subject settles the mapping for shared packages (2026-12-23). |
+| 25 | Decided 2026-12-23 | Data change handlers built on `event-handlers` (`wamn-j9zch`). Topic decided and not built. |
 | 26 | Operational configuration independent of product builds | Initial scope: DB tuning/input, one consistent resolution, effective config hash and reliable retry. Revision/provenance machinery deferred. Remains outside the current PG19/CDC block. |
 | 27 | CDC ordering dropped; capture by listed tables in the publication, a fixed capture setting, capture for the project's life and PostgreSQL 19 first are settled | Group A of "Plan of work": the run, the owner's ruling on its faults, the capture window test, then the rest of DEP-02; stop and report. No PG18 publication work, new revision framework or workflow change. |
 
@@ -1365,7 +1342,6 @@ Nothing was run. Nothing above rests on these unless it says so.
 - Every use of control's write connection and its background loop, and the web proxy's in-process state, read for two pods (decision 23).
 - Which line of the env chart README is stale (slice 1 K8s-Prod).
 - Check early refusals and partial responses for the remaining connection diagnostics in decision 24.4.
-- That a model name is unique inside one application. The Data change subject in decision 25 is exact only if it is.
 
 **Seen in the re-check, not checked**
 

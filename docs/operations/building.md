@@ -246,6 +246,14 @@ The schema module that `wamn.k` imports as `manifest` is [`crates/codegen/kcl/ma
 
 An overlay's `wamn.k` imports nothing from its base; `base_dependencies` stays a declaration (package, version, digest, operations) as today, because the pin is the contract and a language-level import would let the overlay drift from the sealed base. The language adds comments and defaults to the overlay; it does not compose the two packages.
 
+### Add a Data change handler
+
+1. Add a [handler declaration](../architecture/platform-services.md#data-change-handlers) to `custom_operations` in `wamn.k`. Choose an active role with the permissions the handler needs.
+2. Export `run` with the platform `event-input` and `node-error` types. Follow the [fixture WIT](../../packages/fixtures/platform_fixture/component/wit/deps/platform-fixture-events/custom.wit) and [Rust implementation](../../packages/fixtures/platform_fixture/component/src/events.rs).
+3. For SQL, declare `statements` and put the files under `command/`. For example, `events.track` uses [save.sql](../../packages/fixtures/platform_fixture/command/events/track/save.sql). Use `operation_transaction()` for the generated calls.
+4. Run [wamn build](#wamn-build). The build rejects overlapping topics, an incorrect input type and local models that are missing or excluded from capture.
+5. Deploy the package. Before migrations, deploy checks the role and the captured models of other installed or incoming packages. A missing source package produces a warning and deployment continues.
+
 ### Written join order
 
 Set `written_join_order = True` in a component's entry under `components` in `wamn.k`.

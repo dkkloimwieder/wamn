@@ -345,6 +345,54 @@ async fn guest_statement_error_allows_rollback_and_connection_reuse() -> anyhow:
     commit(&next).await
 }
 
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn bounded_rollback_reports_a_lost_connection() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let transaction = guest.begin().await?;
+    // The sleep lets PostgreSQL act on the signal inside the statement.
+    let ended = query_outcome(
+        &transaction,
+        "SELECT pg_terminate_backend(pg_backend_pid()), pg_sleep(5)::text",
+        Vec::new(),
+    )
+    .await?;
+    ensure!(
+        matches!(ended, Err(SqlError::QueryError((code, _))) if code == "57P01"),
+        "PostgreSQL did not end the session"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let result = transaction.rollback_before(deadline).await;
+    ensure!(
+        matches!(result, Err(SqlError::ConnectionUnavailable)),
+        "the bounded rollback did not report the lost connection"
+    );
+    transaction.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn rollback_past_its_deadline_discards_the_connection() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let transaction = guest.begin().await?;
+    let backend = backend_pid(&transaction).await?;
+    // A stopped backend cannot answer the rollback.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TEMP TABLE no_rows (line text);
+         COPY no_rows FROM PROGRAM 'kill -STOP {backend}'"
+    )))
+    .execute(&mut guest.project.admin().await?)
+    .await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+    let result = transaction.rollback_before(deadline).await;
+    ensure!(
+        matches!(result, Err(SqlError::DeadlineElapsed)),
+        "the rollback did not stop at its deadline"
+    );
+    ensure_replaced(&guest, backend).await
+}
+
 async fn mark_host_plan(transaction: &Transaction) -> anyhow::Result<i32> {
     transaction
         .wal_position()

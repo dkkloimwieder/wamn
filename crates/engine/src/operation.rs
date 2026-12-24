@@ -427,6 +427,137 @@ impl Drop for ActiveScope<'_> {
     }
 }
 
+/// The verified Data change passed to a handler export.
+pub struct EventInput {
+    pub message_id: String,
+    pub app: Option<String>,
+    pub subject: String,
+    pub body: String,
+}
+
+impl std::fmt::Debug for EventInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventInput").finish_non_exhaustive()
+    }
+}
+
+struct HandlerInvocation {
+    call: ScopedCall<Option<&'static str>>,
+    operation: CanonicalName,
+    input: EventInput,
+}
+
+impl OperationBinding {
+    pub async fn invoke_handler(
+        &self,
+        sibling: &str,
+        scopes: &InvocationScopes,
+        scope: Arc<str>,
+        operation: CanonicalName,
+        input: EventInput,
+        deadline: Instant,
+    ) -> anyhow::Result<Option<&'static str>> {
+        self.target(sibling)?
+            .call(scopes, scope, deadline, move |call| HandlerInvocation {
+                call,
+                operation,
+                input,
+            })
+            .await
+    }
+}
+
+impl GuestCall for HandlerInvocation {
+    fn describe(&self) -> &str {
+        self.operation.as_str()
+    }
+
+    fn deadline(&self) -> Duration {
+        self.call
+            .execution
+            .deadline()
+            .saturating_duration_since(Instant::now())
+    }
+
+    fn call(
+        self: Box<Self>,
+        accessor: &Accessor<SharedCtx>,
+        instance: Instance,
+    ) -> GuestCallFuture<'_> {
+        let Self {
+            call,
+            operation,
+            input,
+        } = *self;
+        let ScopedCall {
+            scope,
+            execution,
+            trace,
+            mut result,
+        } = call;
+        Box::pin(trace.run(async move {
+            let _active = ActiveScope::enter(accessor, scope);
+            drop(result.component_start.take());
+            let run = operation_run(accessor, instance, &operation)?;
+            let arguments = [Val::Record(vec![
+                ("message-id".into(), Val::String(input.message_id)),
+                (
+                    "app".into(),
+                    Val::Option(input.app.map(|app| Box::new(Val::String(app)))),
+                ),
+                ("subject".into(), Val::String(input.subject)),
+                ("body".into(), Val::String(input.body)),
+            ])];
+            let mut results = [Val::Bool(false)];
+            execution
+                .run(
+                    run.call_concurrent(accessor, &arguments, &mut results)
+                        .instrument(tracing::info_span!("wamn.component.invoke")),
+                )
+                .await
+                .context("handler invocation ended")??;
+            // Only WIT case names may leave the invocation.
+            let failure = match &results[0] {
+                Val::Result(Ok(None)) => None,
+                Val::Result(Err(Some(error))) => {
+                    let Val::Variant(name, _) = error.as_ref() else {
+                        anyhow::bail!("invalid handler error");
+                    };
+                    Some(match name.as_str() {
+                        "invalid-input" => "invalid-input",
+                        "terminal" => "terminal",
+                        "retryable" => "retryable",
+                        "rate-limited" => "rate-limited",
+                        "cancelled" => "cancelled",
+                        _ => anyhow::bail!("unknown handler error"),
+                    })
+                }
+                _ => anyhow::bail!("invalid handler result"),
+            };
+            result.send(accessor, failure)?;
+            Ok(failure)
+        }))
+    }
+}
+
+fn operation_run(
+    accessor: &Accessor<SharedCtx>,
+    instance: Instance,
+    operation: &CanonicalName,
+) -> anyhow::Result<wash_runtime::wasmtime::component::Func> {
+    accessor.with(|mut access| {
+        let handler = instance
+            .get_export_index(&mut access, None, operation.as_str())
+            .context("component has no operation export")?;
+        let export = instance
+            .get_export_index(&mut access, Some(&handler), "run")
+            .context("operation has no run entrypoint")?;
+        instance
+            .get_func(&mut access, export)
+            .context("operation run is not a function")
+    })
+}
+
 impl GuestCall for OperationInvocation {
     fn describe(&self) -> &str {
         self.operation.as_str()
@@ -477,17 +608,7 @@ pub async fn call_operation(
     mut result: CallResult<Result<node_types::Emission, node_types::NodeError>>,
 ) -> anyhow::Result<Option<&'static str>> {
     drop(result.component_start.take());
-    let run = accessor.with(|mut access| {
-        let handler = instance
-            .get_export_index(&mut access, None, operation.as_str())
-            .context("component has no operation export")?;
-        let export = instance
-            .get_export_index(&mut access, Some(&handler), "run")
-            .context("operation has no run entrypoint")?;
-        instance
-            .get_func(&mut access, export)
-            .context("operation run is not a function")
-    })?;
+    let run = operation_run(accessor, instance, operation)?;
     let ty = accessor
         .with(|mut access| run.ty(&mut access).params().nth(1).map(|(_, ty)| ty))
         .context("operation has no input")?;

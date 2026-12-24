@@ -27,21 +27,16 @@
       "type": "event_handler",
       "visibility": "private",
       "connection": "postgres",
+      "topics": ["source_fixture.wamn.cdc.item.insert"],
+      "role": "admin",
       "input": {
         "fields": [
-          {
-            "path": "new.id",
-            "type": "uuid",
-            "nullable": false
-          }
+          {"path": "message_id", "type": "text", "nullable": false},
+          {"path": "app", "type": "text", "nullable": true},
+          {"path": "subject", "type": "text", "nullable": false},
+          {"path": "body", "type": "text", "nullable": false}
         ]
       },
-      "errors": [
-        "invalid_input",
-        "retry",
-        "timeout",
-        "internal_error"
-      ],
       "constraint_errors": {},
       "relations": [
         {
@@ -57,8 +52,8 @@
           "fetch": "optional_one",
           "parameters": [
             {
-              "name": "id",
-              "type": "uuid",
+              "name": "body",
+              "type": "text",
               "nullable": false
             }
           ],

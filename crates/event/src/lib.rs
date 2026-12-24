@@ -20,6 +20,8 @@ pub const MAX_DEPTH: u32 = 16;
 pub struct TransactionMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<PrincipalId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<wamn_registry::AppName>,
     pub depth: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub traceparent: Option<String>,
@@ -58,6 +60,8 @@ pub struct Envelope {
     pub commit_ts: chrono::DateTime<chrono::Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<PrincipalId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<wamn_registry::AppName>,
     pub depth: u32,
 }
 
@@ -137,6 +141,7 @@ mod tests {
     fn event_requires_key_and_depth_and_omits_absent_actor() {
         let body = serde_json::to_value(SourceEvent::Cdc(admission_envelope())).unwrap();
         assert!(body.get("actor").is_none());
+        assert!(body.get("app").is_none());
         for field in ["key", "depth"] {
             let mut incomplete = body.clone();
             incomplete.as_object_mut().unwrap().remove(field).unwrap();
@@ -324,4 +329,20 @@ fn source_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Stri
     } else {
         Err(serde::de::Error::custom("invalid event source name"))
     }
+}
+
+/// The single broker filter of a Data change subscription.
+pub fn filter_subject(
+    org: &wamn_registry::OrgId,
+    project: &wamn_registry::ProjectId,
+    env: &wamn_registry::EnvName,
+    topic: &wamn_package::event_topic::EventTopic,
+) -> String {
+    let op = topic.operation.map_or("*", |op| op.as_str());
+    wamn_registry::name::event_subject(
+        org,
+        project,
+        env,
+        &format!("{}.{}.{op}", topic.package, topic.model.as_str()),
+    )
 }

@@ -162,6 +162,10 @@ impl From<ConnectionMode> for crate::ConnectionMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomOperationDeclaration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics: Option<Vec<crate::event_topic::EventTopic>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<wamn_role::RoleName>,
     /// Whether this authored read supports changes. Omitted means disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<bool>,
@@ -187,7 +191,8 @@ pub struct CustomOperationDeclaration {
     pub input: CustomOperationInputDeclaration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<CustomOperationResultDeclaration>,
-    pub errors: Vec<SourceName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errors: Option<Vec<SourceName>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub error_details: BTreeMap<SourceName, OperationErrorDetailDeclaration>,
     #[serde(default)]
@@ -1374,6 +1379,14 @@ fn validate_custom_operation_type(
     operation_name: &LocalOperation,
     operation: &CustomOperationDeclaration,
 ) -> Result<(), ManifestError> {
+    if operation.type_ != OperationType::EventHandler
+        && (operation.topics.is_some() || operation.role.is_some())
+    {
+        return Err(ManifestError::new(
+            ManifestErrorType::InvalidOperation,
+            format!("{operation_name} declares topics or role outside an event handler"),
+        ));
+    }
     match operation.type_ {
         OperationType::Projection => {
             if operation.result.is_none() {
@@ -1446,6 +1459,29 @@ fn validate_custom_operation_type(
             }
         }
         OperationType::EventHandler => {
+            let topics = operation.topics.as_deref().unwrap_or_default();
+            let invalid = |reason: &str| {
+                ManifestError::new(
+                    ManifestErrorType::InvalidOperation,
+                    format!("event handler {operation_name} {reason}"),
+                )
+            };
+            if topics.is_empty() || operation.role.is_none() {
+                return Err(invalid("requires topics and a role"));
+            }
+            for (index, topic) in topics.iter().enumerate() {
+                if topics[..index].iter().any(|other| topic.overlaps(other)) {
+                    return Err(invalid(&format!("has overlapping topic {topic}")));
+                }
+                if topic.package == manifest.package.id
+                    && !crate::package_schema::captured_models(manifest)
+                        .any(|(name, _)| name == &topic.model)
+                {
+                    return Err(invalid(&format!(
+                        "requires an owned captured model for {topic}"
+                    )));
+                }
+            }
             if operation.visibility != OperationVisibility::Private || operation.result.is_some() {
                 return Err(ManifestError::new(
                     ManifestErrorType::InvalidOperation,
@@ -1743,12 +1779,24 @@ fn validate_custom_operation_errors(
     operation_name: &LocalOperation,
     operation: &CustomOperationDeclaration,
 ) -> Result<(), ManifestError> {
-    let errors = operation
-        .errors
+    if operation.type_ == OperationType::EventHandler {
+        if operation.errors.is_none()
+            && operation.error_details.is_empty()
+            && operation.constraint_errors.is_empty()
+        {
+            return Ok(());
+        }
+        return Err(ManifestError::new(
+            ManifestErrorType::InvalidOperation,
+            format!("event handler {operation_name} must not declare errors"),
+        ));
+    }
+    let declared = operation.errors.as_deref().unwrap_or_default();
+    let errors = declared
         .iter()
-        .map(self::source_name::SourceName::as_str)
+        .map(SourceName::as_str)
         .collect::<BTreeSet<_>>();
-    if errors.is_empty() || errors.len() != operation.errors.len() {
+    if errors.is_empty() || errors.len() != declared.len() {
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
             format!("{operation_name} errors must be nonempty and unique"),
@@ -1907,6 +1955,9 @@ fn validate_static_sql_declarations(
         ));
     }
     if !has_connection && !has_relations && !has_statements {
+        if operation.type_ == OperationType::EventHandler {
+            return Ok(());
+        }
         if operation.type_ == OperationType::Command
             && (matching_dependencies == 1
                 || operation.idempotent_by == Some(CommandIdempotence::Stateless)
@@ -2190,6 +2241,80 @@ pub fn authored_name(rust: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::rust_identifier;
+
+    #[test]
+    fn handler_subscriptions() {
+        use serde_json::json;
+        let mut document = json!({
+            "package": {"id": "files", "version": "1.0.0"},
+            "models": {"document": {
+                "schema": "files", "table": "document", "owner": "files",
+                "default_sort": {"field": "id", "direction": "ascending"},
+                "audit_log": {"columns": [], "retention": "none"},
+                "operations": {"query": {"permission": "document.query", "result": "page"}}
+            }}, "connections": {}, "components": {"files": {}},
+            "custom_operations": {"file.changed": {
+                "type": "event_handler", "visibility": "private", "input": {"fields": []},
+                "role": "reader", "topics": ["files.wamn.cdc.document.*", "other.wamn.cdc.item.update"]
+            }}
+        });
+        let parse = |doc: &serde_json::Value| {
+            super::PackageManifest::<()>::from_authored_slice(&serde_json::to_vec(doc).unwrap())
+        };
+        let manifest = parse(&document).unwrap();
+        assert_eq!(
+            super::PackageManifest::<()>::from_slice(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap(),
+            manifest
+        );
+        for (field, value) in [
+            ("role", json!(null)),
+            ("role", json!("Reader")),
+            ("topics", json!([])),
+            ("topics", json!(["files.wamn.cdc.missing.*"])),
+            (
+                "topics",
+                json!([
+                    "files.wamn.cdc.document.*",
+                    "files.wamn.cdc.document.insert"
+                ]),
+            ),
+            ("errors", json!(["invalid_input"])),
+            ("errors", json!([])),
+        ] {
+            let mut invalid = document.clone();
+            invalid["custom_operations"]["file.changed"][field] = value;
+            assert!(parse(&invalid).is_err(), "{field}");
+        }
+        for field in ["topics", "role"] {
+            let mut command = document.clone();
+            let op = &mut command["custom_operations"]["file.changed"];
+            let extra = op[field].take();
+            *op = json!({"type":"command","visibility":"private","idempotent_by":"stateless",
+                "input":{"fields":[]},"result":{"class":"one","fields":[{"path":"id","type":"uuid","nullable":false}]},
+                "errors":["invalid_input","internal_error"]});
+            parse(&command).unwrap();
+            command["custom_operations"]["file.changed"][field] = extra;
+            assert!(parse(&command).is_err());
+        }
+        let mut sql = document.clone();
+        let handler = &mut sql["custom_operations"]["file.changed"];
+        handler["connection"] = json!("postgres");
+        handler["statements"] = json!({"change": {
+            "path": "change.sql", "fetch": "one", "row": [{"name":"id","type":"uuid"}]
+        }});
+        parse(&sql).unwrap();
+        document["models"]["document"]["cdc"] = json!("excluded");
+        assert!(parse(&document).is_err());
+        let model = document["models"]["document"].as_object_mut().unwrap();
+        model.remove("cdc");
+        model.remove("audit_log");
+        model.insert("owner".into(), json!("other"));
+        assert_eq!(
+            parse(&document).unwrap_err().error_type(),
+            super::ManifestErrorType::InvalidOperation
+        );
+    }
 
     #[test]
     fn authored_private_operations_refuse_permission_tokens() {

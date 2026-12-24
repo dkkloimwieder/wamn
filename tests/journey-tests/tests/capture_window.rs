@@ -170,7 +170,11 @@ async fn write_entries(env: &Env, db: &mut PgConnection) -> anyhow::Result<HashS
     let before = entries(db).await?;
     common::inject_project_fault(
         env,
-        "INSERT INTO inventory.entry (id) VALUES (uuidv7()), (uuidv7())",
+        "BEGIN;
+         SELECT set_config('wamn.principal_id', wamn_authority.platform_principal('wamn:provisioning')::text, true),
+                set_config('wamn.operation', 'admin:capture-window', true);
+         INSERT INTO inventory.entry (id) VALUES (uuidv7()), (uuidv7());
+         COMMIT",
     )
     .await
     .map_err(|_| anyhow::anyhow!("insert into inventory.entry failed"))?;

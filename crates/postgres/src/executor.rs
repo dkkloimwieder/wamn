@@ -6,8 +6,8 @@ use tracing::Instrument as _;
 
 use crate::WamnPostgres;
 use crate::connection_guard::ConnectionGuard;
-use crate::postgres_error_detail;
 use crate::transaction_identity::prepare_executor_identity;
+use crate::{DatabaseFault, postgres_error_detail};
 
 /// Failure to check out or start an executor transaction.
 #[derive(Debug)]
@@ -34,7 +34,7 @@ impl ExecutorOpenError {
         ExecutorReadError {
             operation: self.operation,
             detail: self.source.to_string(),
-            source: Some(self.source),
+            source: self.source,
         }
         .into()
     }
@@ -56,7 +56,7 @@ impl Error for ExecutorOpenError {
 struct ExecutorReadError {
     operation: &'static str,
     detail: String,
-    source: Option<Box<dyn Error + Send + Sync>>,
+    source: Box<dyn Error + Send + Sync>,
 }
 
 impl fmt::Display for ExecutorReadError {
@@ -71,7 +71,7 @@ impl fmt::Display for ExecutorReadError {
 
 impl Error for ExecutorReadError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.source.as_deref().map(|source| source as _)
+        Some(self.source.as_ref())
     }
 }
 
@@ -89,7 +89,8 @@ impl WamnPostgres {
             ExecutorReadError {
                 operation: "commit executor transaction",
                 detail: postgres_error_detail(error),
-                source: None,
+                // The native error can print row values.
+                source: Box::new(DatabaseFault::from(error)),
             }
             .into()
         })

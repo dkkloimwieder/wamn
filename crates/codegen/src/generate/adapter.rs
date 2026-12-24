@@ -45,11 +45,14 @@ pub(super) fn emit_custom_adapter(
     local_name: &str,
     compiled: &CustomDescription<'_>,
 ) -> Result<(), GenerateError> {
+    let Some(result) = &compiled.result else {
+        return Ok(());
+    };
     insert_rust(
         files,
         &format!("generated/wit/{group}_{local_name}_operation.rs"),
         HEADER,
-        emit_custom_export(local_name, compiled),
+        emit_custom_export(local_name, compiled, result),
     )
 }
 
@@ -92,12 +95,7 @@ fn emit_model_export(
             true,
         ));
         source.extend(emit_handler(&name, crud_is_keyed(action), true));
-        source.extend(emit_export_adapter(
-            &name,
-            false,
-            action.changes_records(),
-            true,
-        ));
+        source.extend(emit_export_adapter(&name, action.changes_records(), true));
     }
     source.extend(emit_row_adapter(
         facts
@@ -426,7 +424,11 @@ fn export_prelude(
     }
 }
 
-fn emit_custom_export(local_name: &str, compiled: &CustomDescription<'_>) -> TokenStream {
+fn emit_custom_export(
+    local_name: &str,
+    compiled: &CustomDescription<'_>,
+    result: &wamn_package::manifest::CustomOperationResultDeclaration,
+) -> TokenStream {
     let operation = compiled.declaration;
     let name = rust_type_identifier(local_name);
     let request = rust_ident(&[&name, "Request"].concat());
@@ -438,74 +440,63 @@ fn emit_custom_export(local_name: &str, compiled: &CustomDescription<'_>) -> Tok
         None,
         compiled.nested_options,
     );
-    if let Some(result) = &compiled.result {
-        let (min, max) = if generated_export {
-            (1, 1)
-        } else {
-            operation
-                .input
-                .envelope
-                .as_ref()
-                .map_or((ENVELOPE.minimum, ENVELOPE.maximum), |bounds| {
-                    (bounds.minimum, bounds.maximum)
-                })
-        };
-        let item = rust_ident(&[&name, "Item"].concat());
-        source.extend(export_prelude(
-            &item,
-            min,
-            max,
-            custom_is_keyed(operation),
-            generated_export,
-        ));
-        validation.extend(custom_limits(compiled));
-        if !validation.is_empty() {
-            source.extend(invalid_detail(&compiled.refusals["invalid_input"]));
-        }
-        source.extend(emit_normalizer(
-            &request,
-            &quote!(contract::InvalidInputDetail),
-            &validation,
-        ));
-        source.extend(emit_handler(
-            &name,
-            custom_is_keyed(operation),
-            generated_export,
-        ));
-        let error_name = [&name, "Error"].concat();
-        source.extend(emit_row_adapter(
-            result.fields.iter().map(|field| {
-                let enum_error =
-                    (generated_export && !field.values.is_empty()).then_some(error_name.as_str());
-                (field.path.as_str(), field.ty, field.nullable, enum_error)
-            }),
-            generated_export,
-        ));
-        source.extend(emit_error_mapper(
-            &error_name,
-            compiled
-                .refusals
-                .iter()
-                .map(|(code, detail)| (code.as_str(), detail)),
-            compiled.revision,
-            &BTreeMap::new(),
-            generated_export,
-        ));
-        source.extend(emit_export_adapter(
-            &name,
-            false,
-            operation.has_host_transaction(),
-            generated_export,
-        ));
+    let (min, max) = if generated_export {
+        (1, 1)
     } else {
-        if !validation.is_empty() {
-            source.extend(quote! {
-                fn invalid(field: &'static str) -> InputError { InputError::new(field) }
-            });
-        }
-        source.extend(emit_normalizer(&request, &quote!(InputError), &validation));
-        source.extend(emit_export_adapter(&name, true, false, false));
+        operation
+            .input
+            .envelope
+            .as_ref()
+            .map_or((ENVELOPE.minimum, ENVELOPE.maximum), |bounds| {
+                (bounds.minimum, bounds.maximum)
+            })
+    };
+    let item = rust_ident(&[&name, "Item"].concat());
+    source.extend(export_prelude(
+        &item,
+        min,
+        max,
+        custom_is_keyed(operation),
+        generated_export,
+    ));
+    validation.extend(custom_limits(compiled));
+    if !validation.is_empty() {
+        source.extend(invalid_detail(&compiled.refusals["invalid_input"]));
     }
+    source.extend(emit_normalizer(
+        &request,
+        &quote!(contract::InvalidInputDetail),
+        &validation,
+    ));
+    source.extend(emit_handler(
+        &name,
+        custom_is_keyed(operation),
+        generated_export,
+    ));
+    let error_name = [&name, "Error"].concat();
+    source.extend(emit_row_adapter(
+        result.fields.iter().map(|field| {
+            let enum_error =
+                (generated_export && !field.values.is_empty()).then_some(error_name.as_str());
+            (field.path.as_str(), field.ty, field.nullable, enum_error)
+        }),
+        generated_export,
+    ));
+    source.extend(emit_error_mapper(
+        &error_name,
+        compiled
+            .refusals
+            .iter()
+            .map(|(code, detail)| (code.as_str(), detail)),
+        compiled.revision,
+        &BTreeMap::new(),
+        generated_export,
+    ));
+    source.extend(emit_export_adapter(
+        &name,
+        operation.has_host_transaction(),
+        generated_export,
+    ));
     source
 }
 
@@ -667,15 +658,19 @@ mod tests {
                     owner: option<uuid>,
                     payload: option<option<list<u8>>>,
                 }
-                variant update-error { invalid-input }
-                run: async func(ctx: node-context, input: update-request) -> result<update-request, node-error>;
+                type update-result = update-request;
+                record invalid-input-detail { field: string }
+                record update-item { request-id: string, input: result<update-request, invalid-input-detail> }
+                variant update-error { invalid-input(invalid-input-detail), internal-error }
+                record update-outcome { request-id: string, outcome: result<update-result, update-error> }
+                run: async func(ctx: node-context, input: list<update-item>) -> result<list<update-outcome>, node-error>;
             }
             ";
         let mut manifest: AuthoredManifest = serde_json::from_value(json!({
             "package": {"id": "sample", "version": "1.0.0"},
             "models": {}, "connections": {}, "components": {"entity": {}},
             "custom_operations": {"entity.update": {
-                "type": "event_handler", "visibility": "private", "input": {}
+                "type": "command", "idempotent_by":"stateless", "visibility": "private", "input": {}
             }}
         }))
         .unwrap();
@@ -700,6 +695,7 @@ mod tests {
             .get_mut("entity.update")
             .unwrap();
         read.type_ = wamn_package::OperationType::Projection;
+        read.idempotent_by = None;
         read.changes = Some(true);
         for (member, with_nested_option) in [
             (
@@ -762,12 +758,16 @@ mod tests {
         let (_, operation) = components["entity"].operations.first_key_value().unwrap();
         let mut compiler = boon::Compiler::new();
         compiler
-            .add_resource("mem://input.json", operation.input_ports[0].schema.clone())
+            .add_resource(
+                "mem://input.json",
+                operation.input_ports[0].schema["items"]["properties"]["value"].clone(),
+            )
             .unwrap();
         compiler
             .add_resource(
                 "mem://output.json",
-                operation.output_ports[0].schema.clone(),
+                operation.output_ports[0].schema["items"]["oneOf"][0]["properties"]["value"]
+                    .clone(),
             )
             .unwrap();
         let mut schemas = boon::Schemas::new();
@@ -812,6 +812,12 @@ mod tests {
             &source,
             r#"
             mod contract {
+                #[derive(Debug)]
+                pub struct InvalidInputDetail { pub field: String }
+                pub struct UpdateItem { pub request_id: String, pub input: Result<UpdateRequest, InvalidInputDetail> }
+                pub type UpdateResult = UpdateRequest;
+                pub enum UpdateError { InvalidInput(InvalidInputDetail), InternalError }
+                pub struct UpdateOutcome { pub request_id: String, pub outcome: Result<UpdateResult, UpdateError> }
                 pub struct UpdateRequest {
                     pub id: Option<Option<String>>,
                     pub ids: Vec<Option<Option<String>>>,

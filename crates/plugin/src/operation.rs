@@ -21,12 +21,13 @@ use wamn_engine::operation::logged::{
 };
 use wamn_engine::operation::node_types::{ErrorDetail, NodeContext, NodeError};
 use wamn_engine::operation::{OPERATION_ID, OperationBinding, WamnOperation};
-use wamn_postgres::SessionIdentity;
+use wamn_postgres::{DatabaseCause, DatabaseFault, SessionIdentity, SqlError};
 use wash_runtime::engine::ctx::ActiveCtx;
 use wash_runtime::wasmtime::component::{Accessor, HasData, Resource, ResourceTable};
 
-use super::operation_sql::{Claim, ClaimRequest};
+use super::operation_sql::{Claim, ClaimRequest, CommitFailure};
 use super::scope_registry;
+use super::types::into_guest_error;
 use super::write_log::WriteLogStore;
 use super::{OperationHost, OperationTransaction, PgCommitFailure, WAMN_POSTGRES_ID};
 use wamn_authentication::authorization::{SessionIdentityError, SessionIdentityErrorType};
@@ -103,13 +104,17 @@ impl OperationHost {
             .iter()
             .enumerate()
             .flat_map(|(index, component)| {
-                component.operations.iter().map(move |(name, operation)| {
-                    let grant = operation
-                        .public
-                        .then(|| name.as_str().parse())
-                        .transpose()?;
-                    Ok((name.clone(), (index, grant)))
-                })
+                component
+                    .operations
+                    .iter()
+                    .filter(|(_, operation)| operation.handler.is_none())
+                    .map(move |(name, operation)| {
+                        let grant = operation
+                            .public
+                            .then(|| name.as_str().parse())
+                            .transpose()?;
+                        Ok((name.clone(), (index, grant)))
+                    })
             })
             .collect::<anyhow::Result<_>>()?;
         self.operation_workloads
@@ -177,6 +182,7 @@ impl OpenOperation {
             .update_existing::<crate::scope_registry::Authority, _>(self.scope(), |record| {
                 record.identity = SessionIdentity::default();
                 record.workflow_run = None;
+                record.depth = 0;
                 record.read = false;
                 record.transaction.take()
             });
@@ -644,9 +650,7 @@ async fn invoke_http_write(
     let invoke = |scope: Arc<str>, input| {
         let delivery = postgres
             .scopes
-            .read::<scope_registry::Authority, _>(&scope, |record| {
-                record.workflow_run.as_ref().map(|run| run.id.clone())
-            })
+            .read::<scope_registry::Authority, _>(&scope, |record| record.workflow_run.clone())
             .flatten()
             .unwrap_or_default();
         let mut context = context.clone();
@@ -773,10 +777,8 @@ fn authorize_entry(
             identity,
             caller: caller.cloned(),
             registered_operation: grant.as_ref(),
-            workflow_run: Some(crate::invocation::WorkflowRun {
-                id: delivery,
-                depth: 0,
-            }),
+            workflow_run: Some(delivery),
+            depth: 0,
             invocation: Some(
                 wamn_connection::connection::ConnectionInvocation::for_operation(
                     &facts.app, operation,
@@ -830,7 +832,7 @@ async fn claim_operation(
             .postgres
             .begin_claimed_transaction(open.scope(), request, known_result, &mut false)
             .await
-            .map_err(Refusal::Postgres)?;
+            .map_err(|error| Refusal::Postgres(into_guest_error(error)))?;
         if matches!(claim, Claim::New) {
             scope_registry::bind_operation_transaction(
                 &open.postgres.scopes,
@@ -1088,19 +1090,12 @@ struct SiblingAuthority<'a> {
     entry: InvocationEntry,
     operation: &'a CanonicalName,
     grant: Option<&'a RegisteredOperation>,
-    workflow_run: Option<crate::invocation::WorkflowRun>,
+    workflow_run: Option<String>,
+    depth: u32,
     read: bool,
 }
 
 impl OperationWorkload {
-    fn component(&self, sibling: &str) -> anyhow::Result<&AppComponent> {
-        self.app
-            .components
-            .iter()
-            .find(|component| component.name == sibling)
-            .context("application sibling is unknown")
-    }
-
     fn enter_sibling(
         &self,
         postgres: &OperationHost,
@@ -1125,6 +1120,7 @@ impl OperationWorkload {
                 context: self.context.as_ref().map(Arc::clone),
                 registered_operation: request.grant,
                 workflow_run: request.workflow_run,
+                depth: request.depth,
                 invocation: Some(ConnectionInvocation {
                     entry: request.entry,
                     package_id: component.package.clone(),
@@ -1146,7 +1142,8 @@ pub struct WorkflowNode<'a> {
     pub operation: &'a CanonicalName,
     pub caller: AuthenticatedCaller,
     pub position: wamn_connection::connection::GraphPosition,
-    pub workflow_run: Option<crate::invocation::WorkflowRun>,
+    pub workflow_run: Option<String>,
+    pub depth: u32,
 }
 
 impl OperationHost {
@@ -1193,12 +1190,9 @@ impl OperationHost {
         Fut: Future<Output = anyhow::Result<NodeOutcome>> + Send,
     {
         let facts = self.sibling_workload(node.route)?;
-        let component = facts.component(node.sibling)?;
-        let operation = component
-            .operations
-            .get(node.operation)
-            .filter(|operation| operation.component == node.sibling)
-            .context("workflow export is unknown on this sibling")?;
+        let (component, operation) =
+            wamn_app::app_config::workflow_call(&facts.app, node.sibling, node.operation)
+                .context("workflow export is unknown on this sibling")?;
         let grant = operation
             .public
             .then(|| node.operation.as_str().parse())
@@ -1213,6 +1207,7 @@ impl OperationHost {
                 operation: node.operation,
                 grant: grant.as_ref(),
                 workflow_run: node.workflow_run,
+                depth: node.depth,
                 read: operation.type_ == Some(AppOperationType::Read),
             },
         )?;
@@ -1321,4 +1316,177 @@ impl OperationHost {
 }
 
 #[cfg(test)]
-pub(crate) mod capture_tests;
+mod capture_tests;
+
+/// A handler selected from the pulling service's application.
+#[derive(Debug)]
+pub struct EventHandler<'a> {
+    pub route: &'a str,
+    pub component: &'a AppComponent,
+    pub operation: &'a CanonicalName,
+    pub caller: AuthenticatedCaller,
+    pub depth: u32,
+    pub input: wamn_engine::operation::EventInput,
+}
+
+/// Host diagnostics for a delivery. Guest payloads stay in the engine.
+#[derive(Debug)]
+pub struct HandlerFailure {
+    pub type_: HandlerFailureType,
+    /// The database failure that ended the attempt.
+    pub cause: Option<DatabaseCause>,
+    /// A rollback that failed after `type_` had ended the attempt.
+    pub rollback: Option<DatabaseFault>,
+}
+
+impl From<HandlerFailureType> for HandlerFailure {
+    fn from(type_: HandlerFailureType) -> Self {
+        Self {
+            type_,
+            cause: None,
+            rollback: None,
+        }
+    }
+}
+
+impl HandlerFailure {
+    fn database(type_: HandlerFailureType, step: &'static str, error: &SqlError) -> Self {
+        Self {
+            cause: Some(DatabaseCause::new(step, error)),
+            ..type_.into()
+        }
+    }
+}
+
+/// The reason that a delivery failed.
+#[derive(Debug)]
+pub enum HandlerFailureType {
+    Binding,
+    Database,
+    ClaimOpen,
+    Conflict,
+    Invocation,
+    DeadlineElapsed,
+    Guest(&'static str),
+    Stopping,
+    RolledBack,
+    UnknownCommit,
+}
+
+impl OperationHost {
+    /// Keep the claim and every SQL call in the same transaction until settlement.
+    pub async fn dispatch_event_handler<G: Send>(
+        &self,
+        handler: EventHandler<'_>,
+        binding: &OperationBinding,
+        deadline: tokio::time::Instant,
+        admit_commit: impl FnOnce() -> Option<G> + Send,
+    ) -> Result<(), HandlerFailure> {
+        use HandlerFailureType as Failure;
+        let facts = self
+            .sibling_workload(handler.route)
+            .map_err(|_| Failure::Binding)?;
+        let component = facts
+            .app
+            .components
+            .iter()
+            .find(|component| std::ptr::eq(*component, handler.component))
+            .ok_or(Failure::Binding)?;
+        let operation = component
+            .operations
+            .get(handler.operation)
+            .filter(|op| op.handler.is_some())
+            .ok_or(Failure::Binding)?;
+        let authority = facts
+            .enter_sibling(
+                self,
+                handler.route,
+                component,
+                SiblingAuthority {
+                    caller: handler.caller,
+                    entry: InvocationEntry::Handler,
+                    operation: handler.operation,
+                    grant: None,
+                    workflow_run: None,
+                    depth: handler.depth,
+                    read: false,
+                },
+            )
+            .map_err(|_| Failure::Binding)?;
+        let scope = authority.id();
+        let transaction = if operation.host_transaction {
+            let key = handler.input.message_id.as_str();
+            let request = ClaimRequest {
+                operation: handler.operation,
+                key,
+                bytes: &wamn_digest::sha256(key.as_bytes()),
+            };
+            let (transaction, claim) = self
+                .begin_claimed_transaction(scope, request, Some("null".into()), &mut false)
+                .await
+                .map_err(|error| {
+                    HandlerFailure::database(Failure::Database, "begin and claim", &error)
+                })?;
+            if !matches!(claim, Claim::New) {
+                transaction.session.rollback().await.map_err(|error| {
+                    HandlerFailure::database(Failure::Database, "rollback", &error)
+                })?;
+                return match claim {
+                    Claim::Finished(_) => Ok(()),
+                    Claim::Conflict => Err(Failure::Conflict.into()),
+                    Claim::OutcomeUnknown => Err(Failure::UnknownCommit.into()),
+                    Claim::InProgress => Err(Failure::ClaimOpen.into()),
+                    Claim::New => unreachable!(),
+                };
+            }
+            scope_registry::bind_operation_transaction(&self.scopes, scope, &transaction)
+                .map_err(|_| Failure::Binding)?;
+            Some(transaction)
+        } else {
+            None
+        };
+        let result = binding
+            .invoke_handler(
+                &component.name,
+                &self.scopes,
+                Arc::from(scope),
+                handler.operation.clone(),
+                handler.input,
+                deadline,
+            )
+            .await
+            .map_err(|_| {
+                if tokio::time::Instant::now() >= deadline {
+                    Failure::DeadlineElapsed
+                } else {
+                    Failure::Invocation
+                }
+            })
+            .and_then(|failure| failure.map_or(Ok(()), |name| Err(Failure::Guest(name))));
+        if let Some(transaction) = transaction {
+            scope_registry::revoke_operation_transaction(&self.scopes, scope);
+            if result.is_ok()
+                && let Some(_permission) = admit_commit()
+            {
+                return transaction
+                    .session
+                    .commit(self.scopes.execution(scope))
+                    .await
+                    .map_err(|failure| {
+                        let (type_, error) = match failure {
+                            CommitFailure::RolledBack(error) => (Failure::RolledBack, error),
+                            CommitFailure::Uncertain(error) => (Failure::UnknownCommit, error),
+                        };
+                        HandlerFailure::database(type_, "commit", &error)
+                    });
+            }
+            // Stop the rollback here, so that the caller gets the handler error.
+            let rollback = transaction.session.rollback_before(deadline).await;
+            return Err(HandlerFailure {
+                rollback: rollback.err().map(|error| (&error).into()),
+                ..result.err().unwrap_or(Failure::Stopping).into()
+            });
+        }
+        result.map_err(Into::into)
+    }
+}

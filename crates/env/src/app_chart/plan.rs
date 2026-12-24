@@ -291,21 +291,43 @@ fn component_operations<'a>(
     published_operations: Option<&BTreeMap<CanonicalName, PublishedOperation>>,
     typed_operations: &mut BTreeSet<&'a CanonicalName>,
 ) -> anyhow::Result<BTreeMap<CanonicalName, AppOperation>> {
-    let envelope_maximums: BTreeMap<_, _> = package
+    let compiled: BTreeMap<_, _> = package
         .compiled_operations
-        .values()
-        .filter_map(|description| {
-            let maximum = description.input.envelope.as_ref()?.limit.maximum;
-            Some((description.operation.operation.as_str(), maximum))
+        .iter()
+        .map(|(local, description)| {
+            (
+                description.operation.operation.as_str(),
+                (local, description),
+            )
         })
         .collect();
     let mut operations = BTreeMap::new();
     for (operation_name, operation) in &component.operations {
+        let description = compiled.get(operation_name.as_str()).copied();
+        let handler = if let Some((local, description)) = description
+            && description.operation.type_ == OperationType::EventHandler
+        {
+            let declaration = package
+                .custom_operations
+                .get(local)
+                .with_context(|| format!("missing handler declaration for {local}"))?;
+            Some(wamn_app::app_config::AppHandler {
+                package: package.package.id.clone(),
+                operation: local.clone(),
+                topics: declaration
+                    .topics
+                    .clone()
+                    .context("missing handler topics")?,
+                role: declaration.role.clone().context("missing handler role")?,
+            })
+        } else {
+            None
+        };
         let route = published_operations
             .and_then(|operations| operations.get(operation_name))
             .filter(|route| route.type_ != OperationType::EventHandler);
         let type_ = route.and_then(|route| AppOperationType::from_operation(route.type_));
-        if type_.is_some() {
+        if type_.is_some() || handler.is_some() {
             ensure!(
                 typed_operations.insert(operation_name),
                 "operation {operation_name} is declared by two components"
@@ -314,6 +336,7 @@ fn component_operations<'a>(
         operations.insert(
             operation_name.clone(),
             AppOperation {
+                handler,
                 component: name.to_owned(),
                 public: operation.registered_operation.is_some(),
                 host_transaction: operation.host_transaction,
@@ -324,7 +347,9 @@ fn component_operations<'a>(
                         .clone()
                         .unwrap_or_else(|| "request_id".to_owned())
                 }),
-                envelope_maximum: envelope_maximums.get(operation_name.as_str()).copied(),
+                envelope_maximum: description.and_then(|(_, description)| {
+                    Some(description.input.envelope.as_ref()?.limit.maximum)
+                }),
                 signed_result: wamn_component_policy::signed_file_reads(operation)?,
             },
         );
@@ -631,6 +656,41 @@ mod tests {
     fn sibling(packages: &BTreeMap<PackageName, PackageManifest>, component: &str) -> String {
         let (package, _) = packages.first_key_value().unwrap();
         super::component_name(package, &component.parse().unwrap())
+    }
+
+    #[test]
+    fn handler_subscription_reaches_the_application() {
+        use serde_json::json;
+        const EXPORT: &str = "source-fixture:item/changed@1.0.0";
+        let mut packages = packages(&[component("events", &[EXPORT], &[])]);
+        let package = packages.values_mut().next().unwrap();
+        package.custom_operations = serde_json::from_value(json!({"item.changed":{
+            "type":"event_handler", "visibility":"private", "input":{"fields":[]},
+            "topics":["source_fixture.wamn.cdc.item.*"], "role":"reader"
+        }}))
+        .unwrap();
+        package.compiled_operations = serde_json::from_value(json!({"item.changed":{"operation":{
+            "operation":EXPORT, "type":"event_handler", "visibility":"private"
+        }}}))
+        .unwrap();
+        let role = render(&packages, &[]).unwrap();
+        let config: wamn_app::app_config::AppConfig = serde_json::from_str(
+            role.config[wamn_app::app_config::APP_CONFIG]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let operation = &config.components[0].operations[&EXPORT
+            .parse::<wamn_package::canonical_name::CanonicalName>()
+            .unwrap()];
+        let handler = operation.handler.as_ref().unwrap();
+        assert_eq!(handler.package, config.components[0].package);
+        assert_eq!(handler.operation.as_str(), "item.changed");
+        assert_eq!(handler.role.as_str(), "reader");
+        assert_eq!(
+            handler.topics[0].to_string(),
+            "source_fixture.wamn.cdc.item.*"
+        );
     }
 
     #[test]

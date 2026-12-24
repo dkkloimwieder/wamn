@@ -10,13 +10,6 @@ use wamn_engine::invocation_scope::{InvocationScopes, ScopeLifetime};
 use wamn_engine::invocation_trace::InvocationTrace;
 use wamn_postgres::SessionIdentity;
 
-/// Workflow execution identity within the host.
-#[derive(Debug, Clone)]
-pub struct WorkflowRun {
-    pub id: String,
-    pub depth: u32,
-}
-
 /// An admitted call retains this owner through commit, replay and result signing.
 #[derive(Debug)]
 pub struct AuthorizedInvocation {
@@ -32,7 +25,8 @@ pub struct InvocationRequest<'a> {
     pub context: Option<Arc<ReleaseContext>>,
     pub caller: Option<AuthenticatedCaller>,
     pub registered_operation: Option<&'a wamn_package::registered_operation::RegisteredOperation>,
-    pub workflow_run: Option<WorkflowRun>,
+    pub workflow_run: Option<String>,
+    pub depth: u32,
     pub invocation: Option<ConnectionInvocation>,
     pub read: bool,
 }
@@ -50,6 +44,7 @@ impl AuthorizedInvocation {
             caller,
             registered_operation,
             workflow_run,
+            depth,
             invocation,
             read,
         } = request;
@@ -65,6 +60,7 @@ impl AuthorizedInvocation {
         let mut authorities: Vec<Box<dyn Any + Send + Sync>> = vec![Box::new(Authority {
             identity,
             workflow_run,
+            depth,
             read,
             ..Authority::default()
         })];

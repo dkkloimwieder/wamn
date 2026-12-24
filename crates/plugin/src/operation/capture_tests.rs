@@ -1,10 +1,8 @@
 use super::*;
 use crate::capture::Throttle;
 use wamn_authentication::authorization::Authorization;
-use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
-use wamn_postgres::{
-    ClassCredentials, CredentialProvider, ProjectConfig, ResolvedCredential, WamnPostgres,
-};
+use wamn_identity_protocol::AuthorityClass;
+use wamn_postgres::{CredentialProvider, ResolvedCredential, WamnPostgres};
 use wamn_registry::{ProjectEnvKey, ProjectId, Triple};
 use wamn_test_infrastructure::database;
 
@@ -52,6 +50,7 @@ fn throttled(
 
 fn policy(type_: AppOperationType, host_transaction: bool) -> AppOperation {
     AppOperation {
+        handler: None,
         component: "fixture".into(),
         public: false,
         host_transaction,
@@ -156,42 +155,6 @@ async fn http_session_uses_the_callers_active_role() -> anyhow::Result<()> {
     Ok(())
 }
 
-// The private test server listens on a local port.
-struct LocalProject(ProjectConfig);
-
-#[async_trait::async_trait]
-impl CredentialProvider for LocalProject {
-    async fn resolve(
-        &self,
-        _: &ProjectId,
-        class: AuthorityClass,
-        _: Option<&ProjectEnvKey>,
-    ) -> anyhow::Result<Option<ResolvedCredential>> {
-        Ok(self.0.select(class))
-    }
-}
-
-pub(crate) fn local_store(db: &database::Project) -> anyhow::Result<WamnPostgres> {
-    let credentials = ClassCredentials::default()
-        .with_class(
-            AuthorityClass::GuestSql,
-            db.login_url(WorkloadRoleFamily::App.login_name())?,
-        )
-        .with_class(
-            AuthorityClass::Platform,
-            db.login_url(WorkloadRoleFamily::Platform.login_name())?,
-        );
-    Ok(WamnPostgres::with_provider(Arc::new(LocalProject(
-        ProjectConfig {
-            credentials,
-            guest_pool_max_size: 1,
-            platform_pool_max_size: 1,
-            wait_timeout_ms: 5000,
-            statement_timeout_ms: 5000,
-        },
-    ))))
-}
-
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn reads_pass_during_throttling() -> anyhow::Result<()> {
@@ -201,7 +164,7 @@ async fn reads_pass_during_throttling() -> anyhow::Result<()> {
     let project = triple.project.clone();
     let operation: CanonicalName = "fixture:order/get@1.0.0".parse()?;
     let host = throttled(
-        local_store(&db)?,
+        database::local_store(&db)?,
         triple,
         operation.clone(),
         policy(AppOperationType::Read, true),

@@ -17,6 +17,7 @@ For example, use `ALTER TABLE shop.orders REPLICA IDENTITY FULL;`.
 PostgreSQL writes the previous row to its write-ahead log, increasing log volume and event size.
 Use `REPLICA IDENTITY DEFAULT` to return to key-only identification.
 Both settings require a primary key for capture. A captured table's primary key cannot include generated columns. Deployment refuses `USING INDEX` and `NOTHING`.
+Deployment also refuses to capture a table with a parent, which is a [partition or an inherited table](architecture/data-access.md#event-capture). Do not attach a captured table to a parent.
 
 Drop and add a primary key in one migration file.
 With `FULL`, let the reader catch up first. It reads the key columns from the current catalog.

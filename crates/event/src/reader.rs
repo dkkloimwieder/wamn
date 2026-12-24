@@ -564,6 +564,7 @@ async fn drain_frames<I: ReplicationInput>(
                     txid: frame.txid,
                     commit_ts: frame.commit_ts,
                     actor: metadata.and_then(|m| m.user),
+                    app: metadata.and_then(|m| m.app.clone()),
                     depth: metadata.map_or(0, |m| m.depth),
                 };
                 let event = SourceEvent::Cdc(envelope);
@@ -1619,7 +1620,7 @@ mod tests {
                 prefix: prefix.into(),
                 content: Bytes::from_static(content),
             };
-        let valid = br#"{"depth":3,"user":"00000000-0000-4000-8000-000000000001","traceparent":"parent","tracestate":"state"}"#;
+        let valid = br#"{"depth":3,"app":"shop","user":"00000000-0000-4000-8000-000000000001","traceparent":"parent","tracestate":"state"}"#;
         let sent = read_rows(
             [
                 begin(41),
@@ -1643,6 +1644,8 @@ mod tests {
             sent[0].event.actor,
             Some("00000000-0000-4000-8000-000000000001".parse().unwrap())
         );
+        assert_eq!(sent[0].event.app.as_ref().unwrap().as_str(), "shop");
+        assert_eq!(sent[1].event.app, None);
         assert_eq!(sent[0].event.depth, 3);
         assert_eq!(sent[1].event.actor, None);
         assert_eq!(sent[1].event.depth, 0);
@@ -1896,6 +1899,7 @@ mod tests {
         assert_eq!(
             parse_transaction_message(good),
             Some(TransactionMessage {
+                app: None,
                 user: None,
                 traceparent: None,
                 tracestate: None,

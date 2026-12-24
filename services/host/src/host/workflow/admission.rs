@@ -2,19 +2,19 @@
 
 use super::{
     Authority, BoundService, LEASE_MS, LEASE_TTL, Refusal, SharedCtx, WasmResult, Workflow,
-    Workload, service, storage_error, wit_run,
+    Workload, delivery, service, storage_error, wit_run,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
-use wamn_event::{MAX_DEPTH, SourceEvent};
+use wamn_event::SourceEvent;
 use wamn_identity_protocol::PrincipalId;
 use wamn_plugin::operation_sql::executor_write;
 use wamn_plugin::run_store::{
-    CheckpointResult, Completion, CompletionResult, LeaseError, LeaseRenewal, LeaseResult,
-    LeaseTurn, PostgresRunStore, RunAdmission, RunAdmitted, RunTrigger,
+    CheckpointResult, Completion, CompletionResult, LeaseError, LeaseErrorType, LeaseRenewal,
+    LeaseResult, LeaseTurn, PostgresRunStore, RunAdmission, RunAdmitted, RunTrigger,
 };
 use wamn_plugin::workflow::admission::{self as stored, Definition};
 use wamn_postgres::WamnPostgres;
@@ -222,59 +222,15 @@ async fn data_change(
     app: &wamn_app::app_config::AppConfig,
     runner: &str,
     message: &wit_run::DataChange,
-) -> Result<Option<Admitted>, Refusal> {
-    // Package and model names have no length limit. Allow a full NATS control line.
-    const MAX_SUBJECT: usize = 4096;
-    // cdc, six separators, project, environment, three u64s and one u32 in decimal.
-    const MAX_MESSAGE_ID: usize =
-        3 + 6 + 2 * wamn_registry::identifiers::MAX_PROJECT_ID_LEN + 3 * 20 + 10;
-
-    let refuse = |refusal, reason: &str| {
-        let subject = message
-            .subject
-            .chars()
-            .take(MAX_SUBJECT)
-            .collect::<String>();
-        let message_id = message
-            .message_ids
-            .first()
-            .map(|id| id.chars().take(MAX_MESSAGE_ID).collect::<String>());
-        tracing::error!(?subject, ?message_id, reason, "refused data-change event");
-        refusal
-    };
-    let invalid = |reason: &str| refuse(Refusal::InvalidInput(reason.into()), reason);
+) -> Result<Option<Admitted>, delivery::Failure> {
+    use delivery::Failure;
+    let invalid = |reason: &str| Refusal::InvalidInput(reason.into());
     if message.stream_sequence == 0 {
-        return Err(invalid("invalid stream sequence"));
+        return Err(invalid("invalid stream sequence").into());
     }
-    let event = SourceEvent::decode(&message.body).map_err(|error| {
-        invalid(&format!(
-            "JSON {:?} at line {}, column {}",
-            error.classify(),
-            error.line(),
-            error.column()
-        ))
-    })?;
+    let (event, source_id) =
+        delivery::verify(app, &message.body, &message.subject, &message.message_ids)?;
     let SourceEvent::Cdc(envelope) = &event;
-    if envelope.depth >= MAX_DEPTH {
-        return Err(invalid("event depth limit reached"));
-    }
-    let [header] = message.message_ids.as_slice() else {
-        return Err(invalid("expected one Nats-Msg-Id"));
-    };
-    let source_id =
-        wamn_event::verified_source_event_id(&app.project, &app.env, envelope, &[header])
-            .ok_or_else(|| invalid("invalid Nats-Msg-Id"))?;
-    if wamn_event::subject(
-        &app.org,
-        &app.project,
-        &app.env,
-        &envelope.package_id,
-        &envelope.entity,
-        envelope.op,
-    ) != message.subject
-    {
-        return Err(invalid("data-change subject disagrees with the envelope"));
-    }
     let write = async |connection: &mut sqlx::PgConnection| {
         let row = stored::data_change(connection, app, &message.workflow_id, envelope).await?;
         let Some(row) = row else { return Ok(None) };
@@ -305,18 +261,20 @@ async fn data_change(
     let result = admission_write(database, drain, &app.project, "admit data change", write)
         .await
         .map_err(|error| match &error.failure {
-            AdmissionFailure::Storage(source)
-                if source.type_ == wamn_plugin::run_store::LeaseErrorType::Contract =>
-            {
-                invalid(&source.to_string())
+            AdmissionFailure::Draining => {
+                Failure::Handler(wamn_plugin::HandlerFailureType::Stopping.into())
             }
-            _ => Refusal::from(error),
+            AdmissionFailure::Storage(source) => Failure::Admission(
+                match source.type_ {
+                    LeaseErrorType::Contract => invalid("invalid stored workflow contract"),
+                    LeaseErrorType::Storage => Refusal::Unavailable,
+                },
+                Some(source.into()),
+            ),
         })?;
     match result {
         Some(Admission::Leased(run)) => Ok(Some(*run)),
-        Some(Admission::Conflict) => {
-            Err(refuse(Refusal::IdempotencyConflict, "idempotency conflict"))
-        }
+        Some(Admission::Conflict) => Err(Refusal::IdempotencyConflict.into()),
         Some(Admission::Existing(_)) | None => Ok(None),
     }
 }
@@ -538,15 +496,20 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
     async fn admit_data_change(
         accessor: &Accessor<T, Self>,
         message: wit_run::DataChange,
-    ) -> WasmResult<Result<Option<wit_run::LeasedRun>, Refusal>> {
-        let (plugin, workload) = match service(accessor)? {
-            Ok(service) => service,
-            Err(error) => return Ok(Err(error)),
+    ) -> WasmResult<Result<Option<wit_run::LeasedRun>, wit_run::Rejection>> {
+        let reject = |failure| {
+            delivery::reject(
+                message.delivery_count,
+                &failure,
+                &message.workflow_id,
+                &message.subject,
+                &message.message_ids,
+            )
         };
-        if plugin.drain.is_draining() {
-            // The consumer leaves a temporary refusal unacknowledged for redelivery.
-            return Ok(Err(Refusal::Unavailable));
-        }
+        let (plugin, workload) = match delivery::start(message.delivery_count, service(accessor)?) {
+            Ok(service) => service,
+            Err(error) => return Ok(Err(reject(error))),
+        };
         Ok(data_change(
             &plugin.database,
             &plugin.drain,
@@ -555,7 +518,55 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             &message,
         )
         .await
-        .map(|run| run.map(|run| run.issue(&workload))))
+        .map(|run| run.map(|run| run.issue(&workload)))
+        .map_err(reject))
+    }
+
+    async fn handler_consumers(
+        accessor: &Accessor<T, Self>,
+    ) -> WasmResult<Result<Vec<wit_run::HandlerConsumer>, Refusal>> {
+        let (plugin, workload) = match service(accessor)? {
+            Ok(service) => service,
+            Err(error) => return Ok(Err(error)),
+        };
+        Ok(Ok(plugin.handler_consumers(&workload).await))
+    }
+
+    async fn handle_event(
+        accessor: &Accessor<T, Self>,
+        message: wit_run::HandlerMessage,
+    ) -> WasmResult<Result<(), wit_run::Rejection>> {
+        let reject = |target: &str, failure| {
+            delivery::reject(
+                message.delivery_count,
+                &failure,
+                target,
+                &message.subject,
+                &message.message_ids,
+            )
+        };
+        let (plugin, workload) = match delivery::start(message.delivery_count, service(accessor)?) {
+            Ok(service) => service,
+            Err(error) => return Ok(Err(reject(&message.consumer, error))),
+        };
+        let Some(subscription) =
+            super::handler::subscriptions(&workload.app).find(|item| item.name == message.consumer)
+        else {
+            return Ok(Err(reject(
+                &message.consumer,
+                Refusal::InvalidInput("unknown handler consumer".into()).into(),
+            )));
+        };
+        Ok(plugin
+            .handle_event(
+                &workload,
+                &subscription,
+                &message.subject,
+                &message.message_ids,
+                message.body,
+            )
+            .await
+            .map_err(|failure| reject(subscription.operation.as_str(), failure)))
     }
 
     async fn take_expired(
@@ -727,7 +738,39 @@ mod tests {
             body: serde_json::to_vec(event)?,
             message_ids: vec!["cdc:billing:dev:1:1:42:0".into()],
             stream_sequence: 1,
+            delivery_count: 1,
         })
+    }
+
+    fn refusal(failure: delivery::Failure) -> Refusal {
+        match failure {
+            delivery::Failure::Admission(refusal, _) => refusal,
+            delivery::Failure::Handler(failure) => panic!("expected a refusal: {failure:?}"),
+        }
+    }
+
+    /// Enable the workflow that `change` selects and return its author.
+    async fn enable_workflow(
+        pools: &WamnPostgres,
+        project: &ProjectId,
+    ) -> anyhow::Result<PrincipalId> {
+        let (mut platform, _) = pools.checkout_platform(project).await?;
+        let actor = identity::platform_principal_id(&mut platform, "wamn:executor").await?;
+        let mut transaction =
+            identity::transaction(&mut platform, &actor, "admin:seed-workflow").await?;
+        sqlx::query(
+            "INSERT INTO catalog.workflow
+            (env, app, workflow_id, version, graph_json, graph_hash, trigger, source_package,
+             entity, ops, enable_lsn, execution_type, execution_role, enabled, created_by)
+            VALUES ('dev','fixture','orders',1,'{}',$1,'data_change','shop','orders',
+                    ARRAY['insert'],'0/0','role','fixture',true,$2)",
+        )
+        .bind(wamn_digest::bytes_sha256(b"{}").to_string())
+        .bind(uuid::Uuid::from(actor))
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(actor)
     }
 
     #[tokio::test]
@@ -737,7 +780,9 @@ mod tests {
             WamnPostgres::with_provider(Arc::new(StaticCredentialProvider::default()));
         let drain = WorkloadDrain::default();
         let deliver = async |message: &wit_run::DataChange| {
-            data_change(&unavailable, &drain, &app, "pod", message).await
+            data_change(&unavailable, &drain, &app, "pod", message)
+                .await
+                .map_err(refusal)
         };
         let mut event = serde_json::json!({
             "type":"cdc", "op":"insert", "new":{"id":7},
@@ -783,23 +828,7 @@ mod tests {
         let database = database::project().await?;
         let app = event_app()?;
         let pools = admission_pool(&database, &app.project)?;
-        let (mut platform, _) = pools.checkout_platform(&app.project).await?;
-        let actor = identity::platform_principal_id(&mut platform, "wamn:executor").await?;
-        let mut transaction =
-            identity::transaction(&mut platform, &actor, "admin:seed-workflow").await?;
-        sqlx::query(
-            "INSERT INTO catalog.workflow
-            (env, app, workflow_id, version, graph_json, graph_hash, trigger, source_package,
-             entity, ops, enable_lsn, execution_type, execution_role, enabled, created_by)
-            VALUES ('dev','fixture','orders',1,'{}',$1,'data_change','shop','orders',
-                    ARRAY['insert'],'0/0','role','fixture',true,$2)",
-        )
-        .bind(wamn_digest::bytes_sha256(b"{}").to_string())
-        .bind(uuid::Uuid::from(actor))
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        drop(platform);
+        let actor = enable_workflow(&pools, &app.project).await?;
         let mut event = serde_json::json!({
             "type":"cdc", "op":"insert", "key":{"id":7}, "new":{"id":7},
             "package_id":"shop", "entity":"orders", "table":"orders",
@@ -809,7 +838,9 @@ mod tests {
         let mut message = change(&event)?;
         let drain = WorkloadDrain::default();
         let deliver = async |message: &wit_run::DataChange| {
-            data_change(&pools, &drain, &app, "pod", message).await
+            data_change(&pools, &drain, &app, "pod", message)
+                .await
+                .map_err(refusal)
         };
         assert!(matches!(
             deliver(&message).await,
@@ -849,6 +880,93 @@ mod tests {
             deliver(&message).await,
             Err(Refusal::IdempotencyConflict)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn a_failed_data_change_logs_its_step_and_sqlstate() -> anyhow::Result<()> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let (send, mut logs) = tokio::sync::mpsc::unbounded_channel();
+        // Keep a second dispatcher alive, as in the handler delivery test.
+        let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(delivery::tests::Attempts(send)),
+        );
+        let database = database::project().await?;
+        let app = event_app()?;
+        let pools = admission_pool(&database, &app.project)?;
+        let actor = enable_workflow(&pools, &app.project).await?;
+        let mut admin = database.admin().await?;
+        let role = WorkloadRoleFamily::Platform.acl_role();
+        let grant = "SELECT, UPDATE ON catalog.workflow";
+        database::execute(
+            &mut admin,
+            "CREATE FUNCTION wamn_run.refuse_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION '%', NEW.input_json USING ERRCODE = '40001'; END $$",
+        )
+        .await?;
+        for (fail, restore, text, reason, step, sqlstate, ends) in [
+            (
+                format!("REVOKE {grant} FROM {role}"),
+                format!("GRANT {grant} TO {role}"),
+                "private label",
+                "database unavailable",
+                "match data-change workflow",
+                "42501",
+                false,
+            ),
+            (
+                "CREATE CONSTRAINT TRIGGER refuse_commit AFTER INSERT ON wamn_run.run
+                     DEFERRABLE INITIALLY DEFERRED
+                     FOR EACH ROW EXECUTE FUNCTION wamn_run.refuse_commit()"
+                    .into(),
+                "DROP TRIGGER refuse_commit ON wamn_run.run".into(),
+                "private label",
+                "database unavailable",
+                "commit executor transaction",
+                "40001",
+                false,
+            ),
+            // PostgreSQL jsonb cannot store a null character.
+            (
+                "SELECT 1".into(),
+                "SELECT 1".into(),
+                "private label\0",
+                "invalid stored workflow contract",
+                "admit and lease workflow run",
+                "22P05",
+                true,
+            ),
+        ] {
+            let message = change(&serde_json::json!({
+                "type":"cdc", "op":"insert", "key":{"id":7}, "new":{"id":7,"text":text},
+                "package_id":"shop", "entity":"orders", "table":"orders",
+                "identity":{"system_id":1,"timeline":1,"commit_lsn":42,"row_ordinal":0},
+                "txid":7, "commit_ts":"2026-08-15T12:00:00Z", "actor":actor, "depth":0
+            }))?;
+            database::execute(&mut admin, &fail).await?;
+            let drain = WorkloadDrain::default();
+            let Err(failure) = data_change(&pools, &drain, &app, "pod", &message).await else {
+                anyhow::bail!("{step}: the admission did not fail");
+            };
+            database::execute(&mut admin, &restore).await?;
+            let rejection = delivery::reject(
+                1,
+                &failure,
+                "orders",
+                &message.subject,
+                &message.message_ids,
+            );
+            let (_, attempt, _) = logs.try_recv()?;
+            assert!(logs.is_empty(), "{step}: expected one log");
+            assert_eq!(attempt.reason, reason, "{step}");
+            assert_eq!(matches!(rejection, wit_run::Rejection::End), ends, "{step}");
+            let cause = attempt.cause();
+            assert_eq!(cause.get("step"), Some(&step));
+            assert_eq!(cause.get("sqlstate"), Some(&sqlstate), "{step}");
+            assert!(!attempt.contains("private label"), "{attempt:?}");
+        }
         Ok(())
     }
 

@@ -156,35 +156,63 @@ impl Sources {
     }
 }
 
+fn event_input(world: &Resolve, interface: &Interface) -> Option<Type> {
+    let run = interface.functions.get("run")?;
+    let [input] = run.params.as_slice() else {
+        return None;
+    };
+    let TypeDefKind::Result(result) = definition(world, run.result?).ok()? else {
+        return None;
+    };
+    let platform = |mut ty: Type, owner: &str, name: &str| {
+        while let Type::Id(id) = ty {
+            let def = &world.types[id];
+            if let TypeDefKind::Type(next) = def.kind {
+                ty = next;
+                continue;
+            }
+            return def.name.as_deref() == Some(name)
+                && matches!(def.owner, wit_parser::TypeOwner::Interface(id) if world.id_of(id).as_deref() == Some(owner));
+        }
+        false
+    };
+    (interface.functions.len() == 1
+        && matches!(run.kind, wit_parser::FunctionKind::AsyncFreestanding)
+        && input.name == "input"
+        && platform(input.ty, "wamn:node/event@0.2.0", "event-input")
+        && result.ok.is_none()
+        && platform(result.err?, "wamn:node/types@0.2.0", "node-error"))
+    .then_some(input.ty)
+}
+
 fn read_operation(
     world: &Resolve,
     interface: &Interface,
     name: &str,
     operation: &mut AuthoredOperation,
 ) -> Result<Vec<String>> {
+    if operation.type_ == OperationType::EventHandler {
+        let input = event_input(world, interface).context(
+            "expected run: async func(input: wamn:node/event@0.2.0.event-input) -> result<_, wamn:node/types@0.2.0.node-error>",
+        )?;
+        ensure!(
+            operation.result.is_none() && operation.error_text.is_empty(),
+            "event handlers have no result policy or business errors"
+        );
+        return read_input(world, interface, name, operation, input);
+    }
     let request = named_type(interface, name, "request").context("missing request type")?;
-    let result = named_type(interface, name, "result");
-    let event = operation.type_ == OperationType::EventHandler;
-    let run = interface
+    let result = named_type(interface, name, "result").context("missing result type")?;
+    let input = named_type(interface, name, "item").context("missing request item")?;
+    let run_input = interface
         .functions
         .get("run")
-        .context("missing run function")?;
-    let input = if event {
-        request
-    } else {
-        named_type(interface, name, "item").context("missing request item")?
-    };
-    let run_input = run
+        .context("missing run function")?
         .params
         .iter()
         .find(|param| {
             param.name == "input"
-                && event == result.is_none()
-                && if event {
-                    param.ty == input
-                } else {
-                    matches!(definition(world, param.ty), Ok(TypeDefKind::List(ty)) if *ty == input)
-                }
+                && matches!(definition(world, param.ty), Ok(TypeDefKind::List(ty)) if *ty == input)
         })
         .context("run must use the request and result for this operation")?;
     if operation.changes == Some(true) {
@@ -346,60 +374,53 @@ fn read_result(
     interface: &Interface,
     name: &str,
     operation: &mut AuthoredOperation,
-    result: Option<Type>,
+    result: Type,
 ) -> Result<()> {
     let changes = operation.changes == Some(true);
-    if let Some(result) = result {
-        let row = named_type(interface, name, "row");
-        let (class, members) = match (definition(world, result)?, row) {
-            (TypeDefKind::Variant(_), Some(row)) if changes => (ResultClass::BoundedList, row),
-            (TypeDefKind::Record(record), Some(row)) => {
-                let [carrier] = record.fields.as_slice() else {
-                    bail!("list result needs one row carrier");
-                };
-                match (carrier.name.as_str(), carrier.ty) {
-                    ("rows", Type::Id(id)) if matches!(world.types[id].kind, TypeDefKind::List(ty) if ty == row) => {
-                        (ResultClass::BoundedList, row)
-                    }
-                    ("value", Type::Id(id)) if matches!(world.types[id].kind, TypeDefKind::Option(ty) if ty == row) => {
-                        (ResultClass::OptionalOne, row)
-                    }
-                    _ => bail!("result needs a rows list or an optional value"),
+    let row = named_type(interface, name, "row");
+    let (class, members) = match (definition(world, result)?, row) {
+        (TypeDefKind::Variant(_), Some(row)) if changes => (ResultClass::BoundedList, row),
+        (TypeDefKind::Record(record), Some(row)) => {
+            let [carrier] = record.fields.as_slice() else {
+                bail!("list result needs one row carrier");
+            };
+            match (carrier.name.as_str(), carrier.ty) {
+                ("rows", Type::Id(id)) if matches!(world.types[id].kind, TypeDefKind::List(ty) if ty == row) => {
+                    (ResultClass::BoundedList, row)
                 }
-            }
-            (TypeDefKind::Record(_), None) => (ResultClass::One, result),
-            _ => bail!("unsupported operation result"),
-        };
-        let mut fields = Vec::new();
-        let TypeDefKind::Record(record) = definition(world, members)? else {
-            bail!("result fields must be in a record");
-        };
-        for field in &record.fields {
-            if changes && field.name == "row-version" {
-                ensure!(field.ty == Type::S64, "changes row-version must be s64");
-            } else {
-                read_fields(
-                    world,
-                    field.ty,
-                    &public_name(&field.name),
-                    None,
-                    &mut fields,
-                )?;
+                ("value", Type::Id(id)) if matches!(world.types[id].kind, TypeDefKind::Option(ty) if ty == row) => {
+                    (ResultClass::OptionalOne, row)
+                }
+                _ => bail!("result needs a rows list or an optional value"),
             }
         }
-        let output = operation.result.take().unwrap_or_default();
-        apply_labels(output.labels, &mut fields, "")?;
-        operation.wit_result = Some(CustomOperationResultDeclaration {
-            class,
-            fields,
-            signed_reads: output.signed_reads,
-        });
-    } else {
-        ensure!(
-            operation.result.is_none(),
-            "operation has result policy but no WIT result"
-        );
+        (TypeDefKind::Record(_), None) => (ResultClass::One, result),
+        _ => bail!("unsupported operation result"),
+    };
+    let mut fields = Vec::new();
+    let TypeDefKind::Record(record) = definition(world, members)? else {
+        bail!("result fields must be in a record");
+    };
+    for field in &record.fields {
+        if changes && field.name == "row-version" {
+            ensure!(field.ty == Type::S64, "changes row-version must be s64");
+        } else {
+            read_fields(
+                world,
+                field.ty,
+                &public_name(&field.name),
+                None,
+                &mut fields,
+            )?;
+        }
     }
+    let output = operation.result.take().unwrap_or_default();
+    apply_labels(output.labels, &mut fields, "")?;
+    operation.wit_result = Some(CustomOperationResultDeclaration {
+        class,
+        fields,
+        signed_reads: output.signed_reads,
+    });
     Ok(())
 }
 
@@ -642,5 +663,47 @@ fn contract_field(path: &str, ty: SqlValueType, nullable: bool) -> ContractField
         label: None,
         description: None,
         references: None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn handler_requires_platform_types_through_aliases() {
+    let accepts = |source: &str| {
+        let mut world = Resolve::default();
+        world
+            .push_source(
+                "wamn:node",
+                include_str!("../../../wit/wamn-node/package.wit"),
+            )
+            .unwrap();
+        let package = world.push_str("event.wit", source).unwrap();
+        event_input(
+            &world,
+            &world.interfaces[world.packages[package].interfaces["changed"]],
+        )
+        .is_some()
+    };
+    let source = r"package sample:events;
+        interface changed {
+            use wamn:node/event@0.2.0.{event-input};
+            use wamn:node/types@0.2.0.{node-error};
+            type message = event-input;
+            type error = node-error;
+            run: async func(input: message) -> result<_, error>;
+        }";
+    assert!(accepts(source));
+    for (from, to) in [
+        (
+            "type message = event-input;",
+            "record message { message-id: string, app: option<string>, subject: string, body: string }",
+        ),
+        ("async func", "func"),
+        ("input: message", "input: string"),
+        ("_, error", "message, error"),
+        ("_, error", "_, string"),
+        ("run:", "other: func(); run:"),
+    ] {
+        assert!(!accepts(&source.replace(from, to)));
     }
 }

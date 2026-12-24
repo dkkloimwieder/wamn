@@ -1267,12 +1267,17 @@ Type the project ID at the terminal prompt, or pass `--confirm PROJECT`. The res
 The registry must authorize data loss by recording the environment as disposable.
 Reset stays within the selected project database.
 
+Before a reset, pause writes and [let pending deliveries finish](queued-automation.md#let-pending-deliveries-finish).
+If a published table is a partition or an inherited table, [deploy a migration that removes its parent](#deployment-ordering) before the reset.
+Reset applies the packages again after it deletes the application data. A refusal at that point leaves the project without the refused package and the packages after it.
+
 Before stopping users, WAMN resolves all retained package artifacts and validates their migration files.
+It also checks the handlers of the installed packages. If a handler role is inactive, it refuses the reset and stops nothing.
 The lifecycle lock excludes application deployment during reset.
 Reset stops application hosts and event users.
 It drops the objects owned by the migration login and restores that login's grants.
-It clears application catalog state and its history, runs, queued events, and authored workflows.
-It clears application request claims.
+It clears application catalog state and its history, runs, authored workflows, and application request claims.
+Reset keeps the event stream and handler consumers. A pending delivery from before reset can run a handler against the new tables, even if the handler committed before reset but had yet to acknowledge the message.
 It starts all number counters again at 1 and keeps counter-set claims within the write log's retention period.
 It clears package migration history and keeps platform migration history.
 It then applies every selected package's migrations in dependency order.
@@ -1529,8 +1534,19 @@ The operation worker holds the environment lock through SQL and the application 
 A CI completion order does not set deployment precedence.
 
 Published tables must be permanent and have a primary key, even with [REPLICA IDENTITY FULL](../application-schema-changes.md#capture-previous-values).
+A partition or an inherited table [cannot be published](../architecture/data-access.md#event-capture).
+If a table with a parent is already published, WAMN refuses every later package deploy in that project.
+To correct this, add a migration that runs `ALTER TABLE <parent> DETACH PARTITION <table>` or `ALTER TABLE <table> NO INHERIT <parent>`. The parent then no longer includes the rows of that table.
+The check runs after the migrations of each package and covers all published tables. A release applies base packages first, so the check of a base package can refuse before a later package runs its migration.
 The deployment worker accepts only DEFAULT and FULL. It names invalid tables, keeps published tables and skips invalid additions after a failure.
-When upgrading, [recreate existing Data change consumers](queued-automation.md#upgrade-data-change-workflows).
+Before upgrading to events with `app`, [disable all enabled Data change workflows](queued-automation.md#upgrade-data-change-workflows) in each affected environment.
+Refresh updates the project readers before the environment host. It keeps application releases.
+Wait for refresh to finish before deploying any package with a handler.
+Redeploy each app with the matching workflow service before enabling its workflows again.
+After the first deploy with a handler, make sure that [its consumer exists](queued-automation.md#find-event-consumers) before you resume writes.
+Refresh applies the project migration that supplies the [event trigger](../architecture/data-access.md#event-capture) function.
+Deploy waits up to five seconds for a table lock to change the trigger. If the lock times out, let the blocking transaction finish and retry the deploy.
+For [direct SQL](queued-automation.md#write-through-sql), bind the user before writing to a captured table.
 
 The configure Job sets the stream replica count to the number of NATS members (three by default in the platform chart).
 It uses a 120-second duplicate detection window.

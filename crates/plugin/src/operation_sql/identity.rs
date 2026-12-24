@@ -8,8 +8,9 @@ use tracing::Instrument as _;
 use wamn_event::{TRANSACTION_MESSAGE, TransactionMessage};
 use wamn_postgres::ConnectionGuard;
 
-pub(super) fn transaction_message_sql(
-    user: Option<wamn_identity_protocol::PrincipalId>,
+/// Emit the host caller and suppress the database fallback in this transaction.
+pub fn transaction_message_sql(
+    identity: &wamn_postgres::SessionIdentity,
     depth: u32,
 ) -> sqlx::AssertSqlSafe<String> {
     let mut headers = hyper::HeaderMap::new();
@@ -23,14 +24,15 @@ pub(super) fn transaction_message_sql(
             .map(String::from)
     };
     let message = TransactionMessage {
-        user,
+        user: identity.user_id,
+        app: identity.app.clone(),
         depth,
         traceparent: header("traceparent"),
         tracestate: header("tracestate"),
     };
     let json = serde_json::to_string(&message).expect("transaction metadata serializes to JSON");
     sqlx::AssertSqlSafe(format!(
-        "SELECT pg_catalog.pg_logical_emit_message(true, '{TRANSACTION_MESSAGE}', {}::pg_catalog.text)",
+        "SELECT pg_catalog.pg_logical_emit_message(true, '{TRANSACTION_MESSAGE}', {}::pg_catalog.text), pg_catalog.set_config('wamn.transaction_sent', '1', true)",
         escape::escape_literal(&json)
     ))
 }

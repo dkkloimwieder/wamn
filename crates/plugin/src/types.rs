@@ -39,14 +39,17 @@ pub(super) fn into_guest_value(value: DatabaseValue) -> SqlValue {
 
 pub(super) fn into_guest_error(value: SqlError) -> PgError {
     match value {
-        SqlError::SerializationFailure => PgError::SerializationFailure,
-        SqlError::ConnectionUnavailable => PgError::ConnectionUnavailable,
-        SqlError::StatementTimeout => PgError::StatementTimeout,
+        SqlError::SerializationFailure | SqlError::DeadlockDetected => {
+            PgError::SerializationFailure
+        }
+        SqlError::ConnectionUnavailable | SqlError::Checkout(_) => PgError::ConnectionUnavailable,
+        SqlError::StatementTimeout | SqlError::DeadlineElapsed => PgError::StatementTimeout,
         SqlError::PermissionDenied => PgError::PermissionDenied,
         SqlError::UniqueViolation(value) => PgError::UniqueViolation(value),
         SqlError::ForeignKeyViolation(value) => PgError::ForeignKeyViolation(value),
         SqlError::CheckViolation(value) => PgError::CheckViolation(value),
         SqlError::ExclusionViolation(value) => PgError::ExclusionViolation(value),
         SqlError::QueryError(value) => PgError::QueryError(value),
+        SqlError::Client(_, message) => PgError::QueryError(("XX000".into(), message)),
     }
 }

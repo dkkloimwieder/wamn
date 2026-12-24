@@ -122,6 +122,11 @@ schema Projection[name: str](CustomOperation):
 
 schema EventHandler[name: str](CustomOperation):
     type = "event_handler"
+    visibility = "private"
+    permission = None
+    connection = "postgres" if statements else None
+    topics: [str]
+    role: str
 
 schema AuthoredSqlVariant:
     field: str

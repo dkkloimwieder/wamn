@@ -73,7 +73,7 @@ pub(super) fn db_span_for_project(
             component: component_id,
         },
         run.as_ref().map(|run| EffectRun {
-            run_id: &run.id,
+            run_id: run,
             requirement: "",
         }),
         db.system = "postgresql",

@@ -378,6 +378,7 @@ impl<'a> ProjectRelease<'a> {
         )
         .await?;
         if let Some((_, previous)) = recovery {
+            prepare_capture(&mut connection, self.connection).await?;
             require_rollback_mappings(&mut connection, previous).await?;
         }
         if !check_runs {
@@ -434,8 +435,7 @@ pub(crate) async fn require_rollback_mappings(
     connection: &mut sqlx::PgConnection,
     mut previous: &[u8],
 ) -> anyhow::Result<()> {
-    let mut schemas = Vec::new();
-    let mut names = Vec::new();
+    let mut tables = Vec::new();
     for object in helm::manifest_documents(&mut previous) {
         let object = object?;
         if object["apiVersion"] != "postgresql.cnpg.io/v1" || object["kind"] != "Publication" {
@@ -452,11 +452,13 @@ pub(crate) async fn require_rollback_mappings(
             let name = table["name"]
                 .as_str()
                 .context("missing publication table")?;
-            schemas.push(schema.to_owned());
-            names.push(name.to_owned());
+            tables.push(wamn_package::package_schema::PublicationTable {
+                schema: schema.parse()?,
+                name: name.parse()?,
+            });
         }
     }
-    if schemas.is_empty() {
+    if tables.is_empty() {
         return Ok(());
     }
 
@@ -468,23 +470,22 @@ pub(crate) async fn require_rollback_mappings(
     };
     let unmapped: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT format('%I.%I', n.nspname, c.relname)
-         FROM unnest($1::text[], $2::text[]) AS t(schema_name, table_name)
-         JOIN pg_catalog.pg_namespace n ON n.nspname = t.schema_name
-         JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name
+         FROM jsonb_to_recordset($1) AS t(schema text, name text)
+         JOIN pg_catalog.pg_namespace n ON n.nspname = t.schema
+         JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.name
          WHERE NOT EXISTS (SELECT FROM ({maps}) m
-                           WHERE m.map_schema = t.schema_name AND m.map_table = $3
+                           WHERE m.map_schema = t.schema AND m.map_table = $2
                              AND m.relation_oid = c.oid)
          LIMIT 1"
     )))
-    .bind(&schemas)
-    .bind(&names)
+    .bind(sqlx::types::Json(&tables))
     .bind(wamn_package::manifest::ENTITY_TABLE)
-    .fetch_optional(connection)
+    .fetch_optional(&mut *connection)
     .await?;
     if let Some(relation) = unmapped {
         return Err(UnmappedRollbackTable { relation }.into());
     }
-    Ok(())
+    crate::capture_sql::install_event_triggers(connection, &tables).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -639,6 +640,17 @@ pub(super) async fn update_capture(
     Ok(())
 }
 
+// Suspension and rollback can submit a publication before the first refresh.
+async fn prepare_capture(
+    db: &mut sqlx::PgConnection,
+    connection: &ConnectionConfig,
+) -> anyhow::Result<()> {
+    if !crate::capture_sql::event_function_exists(db).await? {
+        super::database::configure_database(db, connection).await?;
+    }
+    Ok(())
+}
+
 /// Compare the real tables before submitting the chart. CloudNativePG skips an
 /// unchanged Publication generation, even when a migration replaces a table.
 pub(super) async fn reconcile_publication(
@@ -655,6 +667,8 @@ pub(super) async fn reconcile_publication(
     platform.prepare_database(connection).await?;
     let mut database = wamn_postgres::connect(&connection.to_json()?).await?;
     let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    prepare_capture(&mut database, connection).await?;
+    crate::capture_sql::install_event_triggers(&mut database, tables).await?;
     let Some(target) = platform
         .cluster
         .publication_target(&connection.database)
@@ -744,6 +758,7 @@ pub(super) async fn retain_capture(
     release.recover(None).await?;
     release.require_installed().await?;
     release.require_current_runs_finished(None).await?;
+    reconcile_publication(platform, triple, instance, &connection, &applied).await?;
     release.submit(&values).await?;
     platform.cluster.wait_reader_stopped(triple).await
 }

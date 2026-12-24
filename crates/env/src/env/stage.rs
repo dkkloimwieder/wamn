@@ -5,26 +5,24 @@ pub use plan::{apply_order, sequence_defaults};
 
 use anyhow::{Context as _, ensure};
 
-use super::Platform;
 use wamn_component_policy::PackageManifest;
 use wamn_digest::Digest;
 use wamn_package::PackageName;
+use wamn_release::deploy_packages::DeployPackages;
 use wamn_release::release_package::{OpenedPackage, open_package_digest};
 
 /// Open installed packages by their recorded artifact digests.
 pub(super) async fn open(
-    platform: &Platform,
+    packages: &DeployPackages,
+    artifact_base: Option<&str>,
     installed: impl IntoIterator<Item = (PackageName, Option<Digest>)>,
 ) -> anyhow::Result<Vec<(PackageName, OpenedPackage, PackageManifest)>> {
     let mut installed = installed.into_iter().peekable();
     if installed.peek().is_none() {
         return Ok(Vec::new());
     }
-    let base = platform
-        .package_artifact_base
-        .as_deref()
-        .context("package artifact base is absent")?;
-    let registry = platform.packages.repository(base).await?;
+    let base = artifact_base.context("package artifact base is absent")?;
+    let registry = packages.repository(base).await?;
     let mut packages = Vec::with_capacity(installed.size_hint().0);
     for (id, digest) in installed {
         let digest =

@@ -143,3 +143,13 @@ interface async-handler {
 world node {
   export handler;
 }
+
+/// The input of every event handler in application code.
+interface event {
+  record event-input {
+    message-id: string,
+    app: option<string>,
+    subject: string,
+    body: string,
+  }
+}
