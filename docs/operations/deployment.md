@@ -1530,7 +1530,12 @@ A CI completion order does not set deployment precedence.
 
 Published tables must be permanent and have a primary key, even with [REPLICA IDENTITY FULL](../application-schema-changes.md#capture-previous-values).
 The deployment worker accepts only DEFAULT and FULL. It names invalid tables, keeps published tables and skips invalid additions after a failure.
-When upgrading, [recreate existing Data change consumers](queued-automation.md#upgrade-data-change-workflows).
+After the platform upgrade, wait for environment refresh to finish before the first application deploy.
+Refresh applies the project migration that supplies the [event trigger](../architecture/data-access.md#event-capture) function.
+Deploy waits up to five seconds for a table lock to change the trigger. If the lock times out, let the blocking transaction finish and retry the deploy.
+For [direct SQL](queued-automation.md#write-through-sql), bind the user before writing to a captured table.
+
+When upgrading, [recreate existing Data change workflow consumers](queued-automation.md#upgrade-data-change-workflows).
 
 The configure Job sets the stream replica count to the number of NATS members (three by default in the platform chart).
 It uses a 120-second duplicate detection window.

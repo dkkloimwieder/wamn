@@ -11,10 +11,12 @@ use common::host::{FIXTURE as APP, FIXTURE_PACKAGE, fixture, host_pods, ready};
 use common::nats::{NATS_DEADLINE, members};
 use common::request;
 use common::{App, Env, PLATFORM, fixture_operation_tokens};
+use futures_util::StreamExt as _;
 use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
 use kube::api::{DeleteParams, Preconditions};
 use serde_json::{Value, json};
+use wamn_event::{Op, SourceEvent};
 
 /// A schedule each minute admits its first run within two minutes.
 const SCHEDULE_DEADLINE: Duration = Duration::from_secs(150);
@@ -105,6 +107,47 @@ async fn runs(database: &mut common::Observed, id: &str) -> anyhow::Result<Vec<(
     .bind(id)
     .fetch_all(&mut database.connection)
     .await?)
+}
+
+async fn tracked_counter(
+    app: &App,
+    database: &mut common::Observed,
+    messages: &mut async_nats::jetstream::consumer::pull::Stream,
+    op: Op,
+) -> anyhow::Result<()> {
+    let message = tokio::time::timeout(RUN_DEADLINE, messages.next())
+        .await?
+        .context("counter event stream ended")??;
+    let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)
+        .map_err(|_| anyhow::anyhow!("invalid counter event"))?;
+    ensure!(event.op == op, "unexpected counter operation");
+    let (actor, source) = if op == Op::Insert {
+        (app.caller(), Some(APP))
+    } else {
+        (&app.env.org.owner, None)
+    };
+    ensure!(
+        event.actor.as_ref() == Some(actor)
+            && event.app.as_ref().map(wamn_registry::AppName::as_str) == source,
+        "unexpected counter event identity"
+    );
+    let triple = &app.env.triple;
+    let id = wamn_event::msg_id(&triple.project, &triple.env, &event.identity);
+    request::until(
+        RUN_DEADLINE,
+        "events.track records the counter change",
+        async || {
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM inventory.counter_event WHERE message_id = $1",
+            )
+            .bind(&id)
+            .fetch_one(&mut database.connection)
+            .await?;
+            ensure!(rows <= 1, "duplicate counter event");
+            Ok((rows == 1).then_some(()))
+        },
+    )
+    .await
 }
 
 /// Each host pod UID and its container restart counts.
@@ -284,6 +327,12 @@ common::journey! {
             "manual run {run}: {source} {status}"
         );
 
+        let triple = &app.env.triple;
+        let filter = wamn_event::filter_subject(
+            &triple.org, &triple.project, &triple.env,
+            &format!("{FIXTURE_PACKAGE}.wamn.cdc.counter.*").parse()?,
+        );
+        let (_forward, _, mut messages) = common::nats::capture_stream(&app.env, filter).await?;
         let key = format!("data-change-{}", uuid::Uuid::new_v4().simple());
         app
             .routes
@@ -299,6 +348,17 @@ common::journey! {
                 .any(|(source, status)| source == "data_change" && status == "completed")
                 .then_some(()))
         }).await?;
+        tracked_counter(&app, &mut database, &mut messages, Op::Insert).await?;
+
+        common::inject_project_fault(&app.env, &format!(
+            "BEGIN;
+             SELECT set_config('wamn.principal_id', '{}', true),
+                    set_config('wamn.operation', 'counter-update', true);
+             UPDATE inventory.counter SET label = 'updated' WHERE label = '{key}';
+             COMMIT",
+            app.env.org.owner,
+        )).await.map_err(|_| anyhow::anyhow!("direct counter update failed"))?;
+        tracked_counter(&app, &mut database, &mut messages, Op::Update).await?;
         let after = host_restarts(&app.env).await?;
         ensure!(before == after, "host pod UIDs or restart counts changed: {before:?} to {after:?}");
 

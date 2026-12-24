@@ -34,7 +34,34 @@ A run admitted before the upgrade from a version with a condition fails during r
 The workflow input is the whole event. Use `op` for the operation.
 
 WAMN neither migrates stored events nor decodes the old format. An old message delivered for admission ends delivery like any permanent refusal.
-The host logs one error with the subject and message ID. JetStream retries storage faults.
+The host logs one error with the subject and message ID. Storage faults count toward the [delivery limit](../architecture/platform-services.md#data-change-delivery).
+
+## Write through SQL
+
+Bind the user in the same transaction as the write. In a fresh psql session, enter the user's principal UUID and put the statements before `COMMIT`.
+
+```sql
+\prompt 'User principal UUID: ' principal_id
+BEGIN;
+SELECT set_config('wamn.principal_id', :'principal_id'::uuid::text, true),
+       set_config('wamn.operation', 'direct-sql', true);
+-- Write the rows here.
+COMMIT;
+```
+
+Leave the app unset. The trigger supplies the user and depth zero for the transaction.
+SQLSTATE `55000`, `actor-required`, means the statement had no bound user. Roll back and repeat the transaction with the user set.
+
+## Find a failing handler
+
+Search the host logs of every app that runs the package. Follow the handler, subject and message ID across pods.
+Check the target, delivery count and reason in the warning for each failed attempt.
+Look for one `ended Data change delivery` error when delivery stops.
+A permanent refusal ends immediately. Otherwise 32 failed deliveries end the attempt to process that message, even during a long database outage.
+
+Removing the handler package from one app leaves other apps on the same consumer.
+When the last app stops pulling, the host leaves the consumer in place. JetStream removes it after seven inactive days.
+Reinstalling after removal of the consumer starts with new messages. Earlier events are skipped.
 
 ## Run now
 

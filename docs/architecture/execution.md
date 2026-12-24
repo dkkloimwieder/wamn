@@ -526,7 +526,7 @@ The host sets the executing principal in the `wamn.principal_id` setting of each
 [Record history](data-access.md#record-history) stamps that principal on every write.
 
 - An authenticated caller of a route binds its principal id.
-- Native event admission runs as the workflow user.
+- Native event admission and [Data change handlers](platform-services.md#data-change-handlers) run as the workflow user.
 - An automation delivery binds its admitted service principal.
 - A schedule delivery binds the environment's `workflow` user.
 - A workflow run binds its execution principal.
@@ -817,7 +817,7 @@ The host reads the current stream sequence before the enable LSN. The consumer s
 The service pulls from each enabled Data change workflow's consumer through the stock JetStream interface.
 It acknowledges each admitted message and then runs any workflow for which it received a lease.
 A permanent refusal ends delivery. The host logs one error with the subject and message ID, without row values.
-JetStream retries storage faults. The service sends progress acknowledgements during long deliveries.
+Storage faults follow the [Data change delivery policy](platform-services.md#data-change-delivery). The service sends progress acknowledgements during long deliveries.
 The host verifies the subject and `Nats-Msg-Id` against the event and checks the source package, model and operation.
 The workflow receives the whole [CDC event](platform-services.md#events) as input. Read the operation from `op`.
 Data change has no built-in condition. Test any condition in the first node after entry.
@@ -1576,7 +1576,7 @@ An absent first beat fails through the normal silence budget.
 On SIGTERM or SIGINT, the host goes unready and keeps serving HTTP for the drain delay.
 At drain start, the host refuses new workload starts, schedule ticks, NATS deliveries, and lease recovery.
 The host bounds its wait for queue commits before it stops workloads. The host rolls back queue transactions that did not receive permission to commit.
-NATS keeps unadmitted events for redelivery. The host defers operator stops for resident workloads.
+NATS retries unadmitted events within the [delivery limits](platform-services.md#data-change-delivery). The host defers operator stops for resident workloads.
 At the end of the delay, the host stops accepting connections and refuses new HTTP requests on existing connections.
 The host waits for ingress connections to close and reserves time to stop workloads and clean up the native runtime.
 The host stops workloads locally and proceeds to native cleanup without waiting for the operator to send stop requests.

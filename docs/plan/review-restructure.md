@@ -292,25 +292,25 @@ Build workflows after the cloud and production work and the inventory app. Do no
 
 ### W2. One subscribe path
 
-- Every subscriber gets its own durable pull consumer: a workflow, or a handler that a component declares in `wamn.k`. This covers Topic and Data change.
+- Each enabled Data change workflow has a durable pull consumer. Handlers use the consumers in W3.
 - The host creates consumers. `trigger` pulls them with the stock `open-pull-consumer` and dispatches.
 - The consumer names its target, so a topic message cannot be handed over as a data change.
-- Two components may listen to the same topic. Each has its own consumer.
+- Two handlers may listen to the same topic. Each has its own consumer.
 - `ingress` keeps HTTP only. Remove the `ingress` NATS entry and the unnamed workload NATS entry.
 - Retire the environment's `ingress` NATS user. Stop issuing its credentials during environment apply.
 
 ### W3. Consumers of declared handlers
 
-- The host creates a declared handler's consumer at workload start (`services/host/src/host/workflow.rs::on_workload_resolved`). It creates what is missing and deletes nothing.
-- Each such consumer carries an inactive threshold of 7 days, the stream's age limit. The NATS server removes a consumer nobody pulls for that long. An application stopped longer than that loses its backlog and starts again at new messages.
-- A new consumer starts at new messages after the first deploy that declares it. Later deploys do not move it.
-- A Data change handler gets one consumer per component and model, with at most three filter subjects, one per op. A topic handler gets one consumer per component.
-- When a handler's consumer cannot be created, the host refuses to start that workload. The rollout then does not become available, and the old release keeps running.
-- Workflow consumers are created at enable and deleted at disable.
-- Building this changes host code and needs a host image rebuild.
-- W12's first item is decided before this is built: how a handler's consumer changes when a release changes its subjects.
+[Decision 25](audit.md#25-handlers-for-data-change-and-topic-in-application-code) settles the consumer identity and delivery policy.
+The host creates missing consumers when the workflow service asks for them. It deletes none.
+Each project has one consumer per package, handler and topic, shared across apps and package versions.
+Changing a topic selects a different consumer. A new consumer starts at new messages.
+JetStream removes unused consumers after seven days. Recreating one skips its backlog.
+Workflow consumers are created at enable and deleted at disable.
 
 ### W4. Delivery
+
+Data change handlers and workflow admission follow the same [delivery limits](../architecture/platform-services.md#data-change-delivery).
 
 - Delivery is at least once. The order of Data change delivery is not guaranteed: during a rollout the old and new release pull the same consumer, which allows 64 unacknowledged messages (`crates/broker/src/events.rs::event_consumer_config`). A handler that needs order compares the event with the current row.
 - A deploy has no drain for one workload. Teardown marks the workload released, aborts its service, removes its routes and unbinds its plugins (upstream `engine/workload.rs::release`). Work in the aborted service stops mid-run: a Request workflow fails, a queued run waits for its lease to expire, and a handler delivery is sent again after the ack wait.
@@ -318,39 +318,36 @@ Build workflows after the cloud and production work and the inventory app. Do no
 ### W5. Topics
 
 - Topic messages get a second stream per project and environment, separate from the data change stream, with the same limits as environment data: 256 MiB and 7 days, dropping the oldest message when full.
-- The subject is `<topic prefix>.<project>.<application>.<name>`.
-- Every application workload gets a named `wasmcloud:nats` entry `topic`, which connects as one NATS user per environment that may publish only on the topic prefix. Each workload's `subject-allow` on that entry is narrowed to its own project and application.
-- A publish is the stock `jetstream.publish`. It returns once the stream has stored the message and removes duplicates by `Nats-Msg-Id`. A publish never goes through the project database, and it is not part of the database transaction.
+- The subject is `topic.<org>.<env>.<project>.<app>.<package>.<topic>`.
+- Apps publish through a WAMN call. The host sets app, package, depth and trace context. It sends after commit. Use Data change if losing a message between commit and send is unacceptable.
 - A new topic needs no deploy.
 - The body on the wire and in the stream is bytes, passed on unread. The publisher picks the format.
 - Three formulas must count two streams per project: the account's stream count and disk storage (`crates/identity/src/nats/claims.rs::account`), and the NATS store and its volume (`deploy/charts/platform/values.yaml`).
 - The edge device must support topics. That work is deferred.
 
-### W6. Topic handlers in application code
+### W6. Handlers in application code
 
-- `wamn.k` gets a `topic` block on a component, beside `data_change`: `role`, `subjects` and `host_transaction`, on by default.
-- A subject is written `<application>.<name>`, with `*` and `>` allowed. Deploy adds the topic prefix and the project. A component may listen to any application in its own project.
-- One consumer per component holds all its subjects. NATS refuses overlapping filter subjects in one consumer, so release planning refuses overlapping subjects inside one component.
-- The component exports `wamn:handler/topic`: `handle: async func(subject: string, body: list<u8>) -> result<_, string>`.
+[Decision 25](audit.md#25-handlers-for-data-change-and-topic-in-application-code) covers both types.
+[Data change handlers](../architecture/platform-services.md#data-change-handlers) are built on `event-handlers`.
+Topic handlers are decided and not built. They use `event_handler` with `topics` and `role`.
+Write `<package>.<topic>` with wildcards only in the topic.
 
 ### W7. Topic entry and publish in workflows
 
 - The Topic entry holds subjects, typed by the author and stored in the workflow graph, and a body setting `json` or `bytes`. A workflow does not depend on any `wamn.k`.
 - Its consumer starts at new messages after enable. Authoring refuses overlapping subjects in one entry.
 - The workflow input is `{"subject": ..., "body": ...}`. A `bytes` body arrives as base64 text. The node contract does not change.
-- A workflow publishes through the platform node component `topic-publish`, built like `blob-put`. It waits for the stream's ack. Its message id is built from `delivery-id`, `node-id` and `occurrence`. Its subject is under the workflow's own application only.
+- A workflow publishes through the platform node component `topic-publish`, built like `blob-put`. It uses the host publish call from W5. Its message id is built from `delivery-id`, `node-id` and `occurrence`. Its subject is under the workflow's own application only.
 
 ### W8. Chain depth
 
-- Every run carries its own id, the id of the first run in its chain, and a depth (`crates/event/src/lib.rs::Causation`). A message at depth 16 or more starts no run (`crates/event/src/matching.rs`).
-- The depth is carried over topics: `topic-publish` writes the run's depth plus one in a header, and `node-context` carries the depth for every node.
-- Application code that publishes with the stock call drops the chain.
+- Data change handlers and workflows run at the incoming depth plus one. Their writes carry that depth. An event at depth 16 or more starts neither.
+- For Topic, the host sets the depth when it publishes.
 
 ### W9. Data change conditions and input
 
-- A condition that reads an [unavailable column](../architecture/platform-services.md#events) counts as passed, and the run is admitted. Today an absent column reads as null and the condition turns false without notice (`crates/event/src/matching.rs::EventContext`).
-- Workflow input gains the unavailable column list and the change's source identity: `identity`, `txid`, `commit_ts` and `entity`. `identity` is unique per change. `txid` alone is not.
-- This forces a host image rebuild.
+[Decision 18](audit.md#18-history_actor-slice-7-wf-01-new-6) removed built-in conditions.
+The input is the whole [Data change event](../architecture/platform-services.md#events). Check conditions in the first node after entry.
 
 ### W10. HTTP node retries
 
@@ -371,14 +368,13 @@ Build workflows after the cloud and production work and the inventory app. Do no
 
 ### W12. Not decided in the workflow design
 
-- What happens to a handler's consumer when a release changes its subjects. Decided before W3 is built.
 - An authoring check refusing a workflow whose publish subject matches its own entry subject.
 - A run rate limit per workflow.
 - A Request workflow gets a new delivery for each caller request, so a caller's own retry has a new key.
 
 ### W13. Audit items deferred to Epic 8
 
-- J-07 (`crates/event/src/matching.rs::Conditions::matches`). Data change conditions use JMESPath. The `jsonata` palette guest evaluates JSONata expressions. Keep both, or use JSONata throughout and replace the stored conditions and the old-image check (owner ruling 2026-11-29, defer to the workflow work).
+- J-07 was settled by decision 18. See W9.
 - L-25 (`crates/app/src/app_config.rs::check_authored_workflow`). Workflow authoring uses three hardcoded palette names to exempt calls from the default write classification. In `crates/env/src/app_chart/plan.rs`, set `AppOperation.type_` to `Some(AppOperationType::Read)` for read-only palette exports. Derive this from admitted component effects or declare it in the palette files. Remove the palette branch and the three name exemptions (owner ruling 2026-11-29, defer to the workflow work).
 - Q-graph (`packages/guests/workflow-service/src/graph.rs::Graph::parse`). The guest repeats the format 0.3 types and checks. Link `wamn-workflow-graph`, or keep just the fields the guest walks and rely on the host's checks (owner ruling 2026-11-29, defer to the workflow work).
 - Q-palette (`crates/env/src/app_chart/plan.rs::published_components`). Deploys omit `blob-put`, `http-page`, `http-request`, `jsonata`, `label-render` and `transform`. Keep them until Epic 8 (owner ruling 2026-11-29, defer to the workflow work). If the guests go, remove their workspace entries, the build code in `crates/build/src/palette.rs`, and the palette publication and bundle output in `xtask/src/platform.rs::run`. If they ship, fix the open guest defects before adding them to the app chart and release. Q-page still needs to cancel a pending send when its deadline passes.
