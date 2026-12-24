@@ -145,7 +145,7 @@ async fn retries_double_their_wait_until_the_limit() {
     ] {
         let committed = Instant::now();
         let mut seen = Vec::new();
-        let result = retry(committed, |limit| {
+        let result = retry(committed, &Semaphore::new(1), |limit| {
             seen.push(committed.elapsed().as_millis());
             hung(if hangs { limit } else { Instant::now() })
         })
@@ -154,6 +154,63 @@ async fn retries_double_their_wait_until_the_limit() {
         assert_eq!(seen, starts);
         assert_eq!(committed.elapsed(), RETRY_LIMIT);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_message_of_a_large_commit_retries_from_the_commit() {
+    let (_guard, lines) = capture_calls(true);
+    // Each attempt fails at once until this connect starts, and waits for its limit after.
+    let hang_connect = |sender: &TopicSender| {
+        let connection = Arc::clone(&sender.connection);
+        tokio::spawn(async move {
+            connection.context.get_or_init(std::future::pending).await;
+        });
+    };
+    let commit = |sender: &TopicSender, count| {
+        let queue = TopicQueue::default();
+        for _ in 0..count {
+            queue.push(message(0), sender).unwrap();
+        }
+        queue.close().settle(&Ok(()));
+    };
+    let causes = || {
+        let mut causes = std::collections::BTreeMap::new();
+        for line in lines.try_iter() {
+            *causes
+                .entry(fields(&line)["cause"].to_string())
+                .or_insert(0) += 1;
+        }
+        causes
+    };
+
+    // The last attempt of each message is before the connect hangs.
+    let sender = unconnected(HELD_BYTES);
+    let count = PARALLEL_SENDS + 1;
+    commit(&sender, count);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    hang_connect(&sender);
+    sender.drain().await;
+    assert_eq!(
+        causes(),
+        [("\"read NATS credentials\"".into(), count)].into()
+    );
+
+    // Each attempt takes its full limit, so one message never gets a turn.
+    let sender = unconnected(HELD_BYTES);
+    hang_connect(&sender);
+    tokio::task::yield_now().await;
+    let turns = RETRY_LIMIT.as_secs() / ATTEMPT_LIMIT.as_secs();
+    let count = PARALLEL_SENDS * usize::try_from(turns).unwrap();
+    commit(&sender, count + 1);
+    sender.drain().await;
+    assert_eq!(
+        causes(),
+        [
+            ("\"connect to NATS timed out\"".into(), count),
+            ("\"no attempt before the retry limit\"".into(), 1),
+        ]
+        .into()
+    );
 }
 
 #[tokio::test]

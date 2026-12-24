@@ -10,7 +10,7 @@ use async_nats::header::NATS_MESSAGE_ID;
 use async_nats::jetstream::ErrorCode;
 use async_nats::jetstream::context::{PublishError as NatsError, PublishErrorKind};
 use bytes::Bytes;
-use futures_util::StreamExt as _;
+use futures_util::future::join_all;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use wamn_app::app_config::AppConfig;
@@ -26,7 +26,7 @@ use super::operation_sql::CommitFailure;
 pub const HELD_BYTES: u32 = 64 << 20;
 /// The most bytes of messages that one transaction holds.
 const TRANSACTION_BYTES: usize = 4 << 20;
-/// Parallel sends for one transaction. A slow message does not stop the others.
+/// Parallel attempts for one transaction. A message that waits for its retry does not count.
 const PARALLEL_SENDS: usize = 64;
 /// The longest wait for the connection and the acknowledgement in one attempt.
 pub(crate) const ATTEMPT_LIMIT: Duration = Duration::from_secs(5);
@@ -186,6 +186,7 @@ pub(crate) enum SendFailure {
     NoStream,
     Refused(ErrorCode),
     NoAcknowledgement,
+    NotAttempted,
     HostStopped,
 }
 
@@ -209,6 +210,7 @@ impl std::fmt::Display for SendFailure {
             Self::NoStream => formatter.write_str("no stream takes the subject"),
             Self::Refused(code) => write!(formatter, "JetStream error {}", code.0),
             Self::NoAcknowledgement => formatter.write_str("no acknowledgement"),
+            Self::NotAttempted => formatter.write_str("no attempt before the retry limit"),
             Self::HostStopped => formatter.write_str("the host stopped"),
         }
     }
@@ -219,7 +221,7 @@ impl std::error::Error for SendFailure {}
 impl SendFailure {
     pub(crate) fn outcome(&self) -> EffectOutcome {
         match self {
-            Self::NotConnected(_) => EffectOutcome::RefusedBeforeDispatch,
+            Self::NotConnected(_) | Self::NotAttempted => EffectOutcome::RefusedBeforeDispatch,
             Self::NoStream | Self::Refused(_) => EffectOutcome::Responded,
             Self::NoAcknowledgement => EffectOutcome::Timeout,
             Self::HostStopped => EffectOutcome::Cancelled,
@@ -303,10 +305,15 @@ fn send_committed(messages: Vec<HeldMessage>) {
     let committed = Instant::now();
     let messages: Vec<_> = messages.into_iter().map(Unsent::new).collect();
     // The bytes of the messages track the task. `drain` waits for them.
-    tokio::spawn(
-        futures_util::stream::iter(messages)
-            .for_each_concurrent(PARALLEL_SENDS, move |message| message.send(committed)),
-    );
+    tokio::spawn(async move {
+        let attempts = Semaphore::new(PARALLEL_SENDS);
+        join_all(
+            messages
+                .into_iter()
+                .map(|message| message.send(committed, &attempts)),
+        )
+        .await;
+    });
 }
 
 /// A committed message. A drop before its acknowledgement logs that it is lost.
@@ -323,8 +330,10 @@ impl Unsent {
         }
     }
 
-    async fn send(mut self, committed: Instant) {
-        self.cause = retry(committed, |limit| self.held.send(limit)).await.err();
+    async fn send(mut self, committed: Instant, attempts: &Semaphore) {
+        self.cause = retry(committed, attempts, |limit| self.held.send(limit))
+            .await
+            .err();
     }
 }
 
@@ -344,8 +353,11 @@ impl Drop for Unsent {
 }
 
 /// Repeat `attempt` until it succeeds or the retry limit ends. Give the last failure.
+///
+/// Each attempt uses one permit of `attempts`. The wait between attempts uses none.
 async fn retry<F>(
     committed: Instant,
+    attempts: &Semaphore,
     mut attempt: impl FnMut(Instant) -> F,
 ) -> Result<(), SendFailure>
 where
@@ -353,15 +365,18 @@ where
 {
     let end = committed + RETRY_LIMIT;
     let mut wait = FIRST_RETRY;
+    let mut failure = SendFailure::NotAttempted;
     loop {
-        let result = attempt((Instant::now() + ATTEMPT_LIMIT).min(end)).await;
-        if result.is_ok() {
-            return result;
-        }
-        tokio::time::sleep_until((Instant::now() + wait).min(end)).await;
+        let permit = tokio::time::timeout_at(end, attempts.acquire()).await;
         if Instant::now() >= end {
-            return result;
+            return Err(failure);
         }
+        match attempt((Instant::now() + ATTEMPT_LIMIT).min(end)).await {
+            Ok(()) => return Ok(()),
+            Err(error) => failure = error,
+        }
+        drop(permit);
+        tokio::time::sleep_until((Instant::now() + wait).min(end)).await;
         wait *= 2;
     }
 }
