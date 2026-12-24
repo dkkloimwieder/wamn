@@ -485,6 +485,22 @@ async fn rows(observer: &mut sqlx::PgConnection) -> anyhow::Result<i64> {
     )
 }
 
+/// Remove a fault before the host can retry. The host runs on the thread of the
+/// test, so this call blocks that thread until another thread commits `statement`.
+fn remove_fault(db: &database::Project, statement: &str) -> anyhow::Result<()> {
+    std::thread::scope(|scope| {
+        let removal = scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async { database::execute(&mut db.admin().await?, statement).await })
+        });
+        removal
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm, env:WAMN_WORKFLOW_SERVICE_COMPONENT, env:WAMN_INGRESS_COMPONENT, env:WAMN_ROLLBACK_FIXTURE_SOURCE"]
 async fn handler_delivery() -> anyhow::Result<()> {
@@ -631,11 +647,10 @@ async fn handler_delivery() -> anyhow::Result<()> {
     assert_eq!(level, tracing::Level::WARN);
     assert_eq!(attempt.node_error, "terminal");
     assert_eq!(rows(&mut observer).await?, 1);
-    database::execute(
-        &mut admin,
+    remove_fault(
+        &db,
         "ALTER TABLE inventory.counter_event DROP CONSTRAINT unavailable",
-    )
-    .await?;
+    )?;
     assert_eq!(settled(&consumer, retry).await?, 38);
     assert!(failed.elapsed() >= Duration::from_millis(500));
     assert_eq!(rows(&mut observer).await?, 2);
@@ -720,7 +735,7 @@ async fn handler_delivery() -> anyhow::Result<()> {
         let (level, attempt, _) = tokio::time::timeout(Duration::from_secs(10), logs.recv())
             .await?
             .context("missing attempt")?;
-        database::execute(&mut admin, &restore).await?;
+        remove_fault(&db, &restore)?;
         settled(&consumer, sequence).await?;
         assert_eq!(rows(&mut observer).await?, stored, "{fail}");
         assert!(logs.is_empty(), "{fail}: expected one log");
