@@ -13,7 +13,7 @@ use wamn_package::manifest::CdcDisposition;
 use wamn_release::package_source::PackageRoot;
 use wamn_test_infrastructure::database;
 
-fn release(version: &str) -> Result<PackageManifest> {
+pub(super) fn release(version: &str) -> Result<PackageManifest> {
     Ok(serde_json::from_value(serde_json::json!({
         "package":{"id":"fixture","version":version},
         "models":{"item":{"schema":"fixture_app","table":"item","owner":"fixture",
@@ -23,7 +23,7 @@ fn release(version: &str) -> Result<PackageManifest> {
     }))?)
 }
 
-fn request<'a>(
+pub(super) fn request<'a>(
     project: &database::Project,
     root: &Path,
     manifest: &PackageManifest,
