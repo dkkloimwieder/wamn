@@ -1,4 +1,5 @@
-use std::sync::{Arc, RwLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -278,5 +279,67 @@ async fn queued_checkout_retries_with_the_replacement_credential() -> anyhow::Re
     for retirement in retirements {
         retirement.await?;
     }
+    Ok(())
+}
+
+/// Keeps the fields of each log that this crate writes.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<BTreeMap<&'static str, String>>>>);
+
+struct Fields(BTreeMap<&'static str, String>);
+
+impl tracing::field::Visit for Fields {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name(), value.into());
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name(), format!("{value:?}"));
+    }
+}
+
+impl tracing::Subscriber for Logs {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target().starts_with("wamn_postgres")
+    }
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields(BTreeMap::new());
+        event.record(&mut fields);
+        self.0.lock().expect("test logs").push(fields.0);
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn a_refused_login_logs_its_sqlstate_without_the_server_text() -> anyhow::Result<()> {
+    let postgres = start_postgres().await?;
+    let mut login = url::Url::parse(postgres.admin_url())?;
+    // The message of the server names the login.
+    login
+        .set_username("absent_login")
+        .map_err(|()| anyhow::anyhow!("invalid login URL"))?;
+    let pools = WamnPostgres::with_provider(Arc::new(ContainerCredentials {
+        guest: login.clone().into(),
+        platform: RwLock::new(login.into()),
+    }));
+    let logs = Logs::default();
+    let subscriber = tracing::subscriber::set_default(logs.clone());
+    let refused = pools.checkout_platform(&"billing".parse()?).await;
+    drop(subscriber);
+    ensure!(refused.is_err(), "the server must refuse the login");
+
+    let logs = logs.0.lock().expect("test logs");
+    let [log] = logs.as_slice() else {
+        anyhow::bail!("a refused checkout must write one log: {logs:?}");
+    };
+    assert_eq!(log.get("sqlstate").map(String::as_str), Some("28P01"));
+    assert!(!log.contains_key("error_type"));
+    assert!(!log.values().any(|value| value.contains("absent_login")));
     Ok(())
 }

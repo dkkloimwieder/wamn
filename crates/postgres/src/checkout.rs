@@ -9,10 +9,10 @@ use tracing::Instrument as _;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_registry::ProjectId;
 
-use crate::WamnPostgres;
 use crate::pool::{
     Object, POOL_PING_IDLE_TIME, PoolKey, ProjectPool, ResolvedCredential, destroy_connection,
 };
+use crate::{DatabaseFault, WamnPostgres};
 
 /// A failure to obtain a connection for a project and authority class.
 #[derive(Debug)]
@@ -294,13 +294,16 @@ impl WamnPostgres {
                 return Err(failure(CheckoutErrorType::MissingCredentials, None));
             }
             Err(e) => {
+                let error = failure(CheckoutErrorType::CredentialResolution, Some(e));
+                let fault = DatabaseFault::from(&error);
                 tracing::warn!(
                     project = %project,
                     class = class.as_str(),
-                    error = %e,
+                    sqlstate = fault.sqlstate(),
+                    error_type = fault.error_type(),
                     "wamn:postgres: credential resolution failed"
                 );
-                return Err(failure(CheckoutErrorType::CredentialResolution, Some(e)));
+                return Err(error);
             }
         };
         let (login, _) = crate::identity(&cfg.database_url)
@@ -319,13 +322,16 @@ impl WamnPostgres {
         let pp = match self.build_pool(&cfg, class, POOL_PING_IDLE_TIME).await {
             Ok(pool) => Arc::new(pool),
             Err(e) => {
+                let error = failure(CheckoutErrorType::PoolBuild, Some(e));
+                let fault = DatabaseFault::from(&error);
                 tracing::warn!(
                     project = %project,
                     class = class.as_str(),
-                    error = %e,
+                    sqlstate = fault.sqlstate(),
+                    error_type = fault.error_type(),
                     "wamn:postgres: pool build failed"
                 );
-                return Err(failure(CheckoutErrorType::PoolBuild, Some(e)));
+                return Err(error);
             }
         };
         let mut w = self
@@ -354,10 +360,12 @@ impl WamnPostgres {
                 acquired = pp.acquire().await;
             }
             let obj = acquired.map_err(|e| {
+                let fault = DatabaseFault::from(&e);
                 tracing::warn!(
                     project = %project,
                     class = class.as_str(),
-                    error = %e,
+                    sqlstate = fault.sqlstate(),
+                    error_type = fault.error_type(),
                     "wamn:postgres pool checkout failed"
                 );
                 CheckoutError::new(
