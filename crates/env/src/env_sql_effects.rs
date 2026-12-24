@@ -288,15 +288,15 @@ async fn publication_members(
     Ok(tables)
 }
 
+pub(crate) const CAPTURE_REQUIREMENT: &str = "Capture requires a permanent table that is not a partition or an inherited table, with a primary key without generated columns and REPLICA IDENTITY DEFAULT or FULL";
+
 /// PostgreSQL must identify old rows for UPDATE and DELETE on every member.
 pub(crate) async fn require_replica_identity(
     project: &mut sqlx::PgConnection,
     tables: &[PublicationTable],
 ) -> anyhow::Result<()> {
     if let Some((schema, table)) = unpublishable_tables(project, tables).await?.first() {
-        bail!(
-            "Cannot publish {schema}.{table}. Capture requires a permanent table with a primary key without generated columns and REPLICA IDENTITY DEFAULT or FULL"
-        );
+        bail!("Cannot publish {schema}.{table}. {CAPTURE_REQUIREMENT}");
     }
     Ok(())
 }
@@ -338,7 +338,9 @@ async fn unpublishable_tables(
          WHERE NOT EXISTS (
              SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
              WHERE n.nspname=t.schema AND c.relname=t.name AND c.relkind='r'
-               AND c.relpersistence='p' AND EXISTS (
+               AND c.relpersistence='p'
+               AND NOT EXISTS (SELECT FROM pg_inherits h WHERE h.inhrelid=c.oid)
+               AND EXISTS (
                    SELECT FROM pg_index i WHERE i.indrelid=c.oid AND i.indisvalid
                      AND i.indisready AND i.indislive AND i.indisprimary
                      AND NOT EXISTS (

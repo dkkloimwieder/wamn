@@ -168,6 +168,42 @@ async fn publication_requires_a_primary_key_and_default_or_full_identity() -> an
 
 #[tokio::test]
 #[ignore = "requires: docker"]
+async fn publication_refuses_a_table_with_a_parent() -> anyhow::Result<()> {
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let mut db = wamn_postgres::connect(postgres.admin_url()).await?;
+    sqlx::raw_sql(
+        "CREATE TABLE normal (id integer PRIMARY KEY);
+         CREATE TABLE inherited (PRIMARY KEY (id)) INHERITS (normal);
+         CREATE TABLE partitioned (id integer PRIMARY KEY) PARTITION BY RANGE (id);
+         CREATE TABLE part PARTITION OF partitioned FOR VALUES FROM (0) TO (10)",
+    )
+    .execute(&mut db)
+    .await?;
+    let [normal, inherited, part] = ["normal", "inherited", "part"].map(|name| PublicationTable {
+        schema: "public".parse().unwrap(),
+        name: name.parse().unwrap(),
+    });
+    require_replica_identity(&mut db, &[normal]).await?;
+    for child in [&inherited, &part] {
+        assert!(
+            require_replica_identity(&mut db, std::slice::from_ref(child))
+                .await
+                .is_err()
+        );
+    }
+    // The parent is the only cause of each refusal.
+    sqlx::raw_sql(
+        "ALTER TABLE inherited NO INHERIT normal;
+         ALTER TABLE partitioned DETACH PARTITION part",
+    )
+    .execute(&mut db)
+    .await?;
+    require_replica_identity(&mut db, &[inherited, part]).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
 async fn removing_the_last_model_keeps_capture_until_its_table_is_dropped() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let url = postgres.admin_url();
