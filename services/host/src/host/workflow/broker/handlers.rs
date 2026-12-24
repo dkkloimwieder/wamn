@@ -309,6 +309,10 @@ async fn rows(observer: &mut sqlx::PgConnection) -> anyhow::Result<i64> {
 async fn handler_delivery() -> anyhow::Result<()> {
     use tracing_subscriber::layer::SubscriberExt as _;
     let (send, mut logs) = tokio::sync::mpsc::unbounded_channel();
+    // With one dispatcher, tracing-core caches the first caller's thread-local
+    // interest. Keep a second dispatcher alive so delivery tests on other
+    // threads cannot disable these events for this subscriber.
+    let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _guard =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(Attempts(send)));
     let Fixture { app, request } = fixture("first")?;
