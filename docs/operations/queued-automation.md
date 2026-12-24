@@ -52,7 +52,7 @@ Set the org, environment and project. The command reads the consumers of the pro
 
 ```bash
 (
-  set -e -o pipefail
+  set -o pipefail
   org='<org>' env='<env>' project='<project>'
   stream="EVT_${#org}_${org}_${#env}_${env}_${#project}_${project}"
   for member in wamn-nats-0 wamn-nats-1 wamn-nats-2; do
@@ -62,7 +62,8 @@ Set the org, environment and project. The command reads the consumers of the pro
         .account_details[]?.stream_detail[]? | select(.name == $stream) |
         .consumer_detail[]? | select(.cluster.leader == $member) |
         [.name, (.config.filter_subject // (.config.filter_subjects | join(","))),
-         .created, "pending=\(.num_pending)", "unacknowledged=\(.num_ack_pending)"] | @tsv'
+         .created, "pending=\(.num_pending)", "unacknowledged=\(.num_ack_pending)"] | @tsv' ||
+      printf '%s did not answer\n' "$member" >&2
   done
 )
 ```
@@ -70,7 +71,7 @@ Set the org, environment and project. The command reads the consumers of the pro
 Each line gives the consumer name, its subject filter, its creation time and two counts.
 `pending` counts messages that JetStream has yet to deliver. `unacknowledged` counts delivered messages that have yet to finish, including messages that wait for a retry.
 The command reads each consumer from its leader, because the other members can report zero pending messages.
-If a member does not answer or a known consumer is missing, run the command again.
+If a member does not answer, the command names it and reads the other members. The consumers that it led are missing until JetStream moves them to a new leader. Wait a few seconds and run the command again until every known consumer appears.
 
 The name of a handler consumer starts with `handler_`. The name of a workflow consumer starts with `workflow_`.
 For each topic of the handler, find a `handler_` line with the filter `evt.<org>.<env>.<project>.<package>.<model>.<op>`.
@@ -98,7 +99,7 @@ If the line does not appear, search the host logs for `handler consumer unavaila
      "select confirmed_flush_lsn >= '$position' from pg_replication_slots where slot_name like 'wamn_cdc_%'"
    ```
 
-4. [Read the consumers](#find-event-consumers) until each line shows `pending=0` and `unacknowledged=0`.
+4. [Read the consumers](#find-event-consumers) until the output has every known consumer and each line shows `pending=0` and `unacknowledged=0`.
 5. Handlers and workflows can write rows that start new events. Repeat steps 2 to 4 until the first read in step 4 shows only zeros.
 
 A consumer that no running application uses keeps its counts until JetStream removes it.

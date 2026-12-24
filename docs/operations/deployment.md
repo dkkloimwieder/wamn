@@ -1268,6 +1268,9 @@ The registry must authorize data loss by recording the environment as disposable
 Reset stays within the selected project database.
 
 Before a reset, pause writes and [let pending deliveries finish](queued-automation.md#let-pending-deliveries-finish).
+If a published table is a partition or an inherited table, [deploy a migration that removes its parent](#deployment-ordering) before the reset.
+Reset applies the packages again after it deletes the application data. A refusal at that point leaves the project without the refused package and the packages after it.
+
 Before stopping users, WAMN resolves all retained package artifacts and validates their migration files.
 It also checks the handlers of the installed packages. If a handler role is inactive, it refuses the reset and stops nothing.
 The lifecycle lock excludes application deployment during reset.
@@ -1532,6 +1535,9 @@ A CI completion order does not set deployment precedence.
 
 Published tables must be permanent and have a primary key, even with [REPLICA IDENTITY FULL](../application-schema-changes.md#capture-previous-values).
 A partition or an inherited table [cannot be published](../architecture/data-access.md#event-capture).
+If a table with a parent is already published, WAMN refuses every later package deploy in that project.
+To correct this, add a migration that runs `ALTER TABLE <parent> DETACH PARTITION <table>` or `ALTER TABLE <table> NO INHERIT <parent>`. The parent then no longer includes the rows of that table.
+The check runs after the migrations of each package and covers all published tables. A release applies base packages first, so the check of a base package can refuse before a later package runs its migration.
 The deployment worker accepts only DEFAULT and FULL. It names invalid tables, keeps published tables and skips invalid additions after a failure.
 Before upgrading to events with `app`, [disable all enabled Data change workflows](queued-automation.md#upgrade-data-change-workflows) in each affected environment.
 Refresh updates the project readers before the environment host. It keeps application releases.
