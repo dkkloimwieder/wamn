@@ -11,6 +11,7 @@
 mod data;
 mod events;
 
+mod notice;
 mod number;
 mod widget;
 mod widget_maker;

@@ -8,10 +8,13 @@
 //! The overlay implements `numbered_label.create` and `widget.get`.
 //! `widget.get` reads the field that the overlay adds.
 //! The component includes the generated data functions for both operations.
+//! `notice.record` calls the operation of the base with the same name.
 #![cfg_attr(
     target_arch = "wasm32",
     expect(unsafe_code, reason = "wit-bindgen generated FFI glue")
 )]
+mod notice;
+
 /// The generated operations, whole, with their data functions.
 mod generated {
     #[expect(
@@ -35,6 +38,7 @@ wit_bindgen::generate!({
     path: [
         "../../../../wit/wamn-node",
         "../../../../wit/wamn-postgres",
+        "../../../target/wamn/platform_fixture/wit/deps/platform-fixture-notice",
         "../../../target/wamn/platform_fixture_overlay/wit",
         "wit/authored.wit",
     ],

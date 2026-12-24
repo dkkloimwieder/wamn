@@ -21,6 +21,14 @@ manifest.Package {
             cdc = "excluded"
             operations = {}
         }
+        topic_message = manifest.Model("topic_message", _schema) {
+            table = "topic_message"
+            owner = "platform_fixture"
+            default_sort = {field = "id", direction = "ascending"}
+            audit_log = {columns = [], retention = "none"}
+            cdc = "excluded"
+            operations = {}
+        }
         changes_line = manifest.Model("changes_line", _schema) {
             table = "changes_line"
             owner = "platform_fixture"
@@ -163,6 +171,30 @@ manifest.Package {
             topics = ["platform_fixture.wamn.cdc.counter.insert"]
             role = "admin"
         }
+        "events.receive" = manifest.EventHandler("events.receive") {
+            topics = ["platform_fixture.notice.*"]
+            role = "admin"
+            statements = {save = {fetch = "one", binds = ["message_id", "app", "topic", "body"]}}
+        }
+        # Store one row and publish the body `copies` times in its transaction.
+        "notice.record" = manifest.Command("notice.record") {
+            idempotent_by = "claim"
+            input: {
+                request_id = "request_id"
+                key = "idempotency_key"
+            }
+            statements = {
+                save = {fetch = "one", binds = ["idempotency_key"]}
+            }
+        }
+        # Publish without a transaction.
+        "notice.send" = manifest.Command("notice.send") {
+            connection = None
+            transaction = None
+            automatic_retry = None
+            idempotent_by = "stateless"
+            input: {request_id = "request_id"}
+        }
         "changes_line.screen" = manifest.Projection("changes_line.screen") {
             changes = True
             lists = {"model" = "changes_line", "key_field" = "id", "display_field" = "label"}
@@ -261,6 +293,8 @@ manifest.Package {
             "widget_maker.list" = {id = "widget-maker-list-http", path = "/widget_maker/list"}
             "widget.record_batch" = {id = "widget-record-batch-http", path = "/widget/record_batch"}
             "number.issue" = {id = "number-issue-http", path = "/number/issue"}
+            "notice.record" = {id = "notice-record-http", path = "/notice/record"}
+            "notice.send" = {id = "notice-send-http", path = "/notice/send"}
             "changes_line.screen" = {id = "changes-line-screen-http", path = "/changes_line/screen"}
         }auth_modes = ["pat"]}
 }

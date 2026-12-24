@@ -17,6 +17,8 @@ pub const UNSENT_VALUE: &str = "__wamn_nope";
 pub const TRANSACTION_MESSAGE: &str = "wamn.transaction";
 /// An event at this depth starts no workflow run or handler.
 pub const MAX_DEPTH: u32 = 16;
+/// The header with the depth of the operation that published a topic message.
+pub const DEPTH_HEADER: &str = "wamn-depth";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

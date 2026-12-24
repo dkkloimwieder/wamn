@@ -67,7 +67,7 @@ impl TopicMessage {
         let id = uuid::Uuid::now_v7();
         let mut headers = HeaderMap::new();
         headers.insert(NATS_MESSAGE_ID, id.to_string());
-        headers.insert("wamn-depth", depth.to_string());
+        headers.insert(wamn_event::DEPTH_HEADER, depth.to_string());
         for name in ["traceparent", "tracestate"] {
             if let Some(value) = trace.get(name).and_then(|value| value.to_str().ok()) {
                 headers.insert(name, value);

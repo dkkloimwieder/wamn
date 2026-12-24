@@ -150,6 +150,42 @@ async fn tracked_counter(
     .await
 }
 
+/// Publish one message through `route` and wait for the row that `events.receive` stores.
+async fn received_topic(
+    app: &App,
+    database: &mut common::Observed,
+    route: &str,
+    mut value: Value,
+) -> anyhow::Result<()> {
+    let topic = format!("{FIXTURE_PACKAGE}.notice.journey");
+    let body = uuid::Uuid::new_v4().to_string();
+    value["topic"] = json!(topic);
+    value["body"] = json!(body);
+    let answer = app
+        .routes
+        .post(route, json!({"request_id": body, "value": value}))
+        .await?;
+    ensure!(answer.get("value").is_some(), "{route} answered {answer}");
+    let source: (String, String) = request::until(
+        RUN_DEADLINE,
+        "events.receive stores the topic message",
+        async || {
+            Ok(
+                sqlx::query_as("SELECT app, topic FROM inventory.topic_message WHERE body = $1")
+                    .bind(&body)
+                    .fetch_optional(&mut database.connection)
+                    .await?,
+            )
+        },
+    )
+    .await?;
+    ensure!(
+        source == (APP.to_owned(), topic),
+        "unexpected message source: {source:?}"
+    );
+    Ok(())
+}
+
 /// Each host pod UID and its container restart counts.
 async fn host_restarts(env: &Env) -> anyhow::Result<BTreeMap<String, BTreeMap<String, i32>>> {
     let pods = host_pods(env).await?;
@@ -359,6 +395,16 @@ common::journey! {
             app.env.org.owner,
         )).await.map_err(|_| anyhow::anyhow!("direct counter update failed"))?;
         tracked_counter(&app, &mut database, &mut messages, Op::Update).await?;
+
+        let key = uuid::Uuid::new_v4().to_string();
+        received_topic(
+            &app,
+            &mut database,
+            "/notice/record",
+            json!({"idempotency_key": key, "copies": 1}),
+        )
+        .await?;
+        received_topic(&app, &mut database, "/notice/send", json!({})).await?;
         let after = host_restarts(&app.env).await?;
         ensure!(before == after, "host pod UIDs or restart counts changed: {before:?} to {after:?}");
 

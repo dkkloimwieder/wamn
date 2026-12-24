@@ -5,7 +5,7 @@ use super::{
     wit_run::{self, Rejection},
 };
 use wamn_app::{app_config::AppConfig, ingress::Header};
-use wamn_event::{SourceEvent, VerifiedSourceEventId};
+use wamn_event::{DEPTH_HEADER, SourceEvent, VerifiedSourceEventId};
 use wamn_package::event_topic::{EventSource, EventTopic};
 use wamn_plugin::HandlerFailureType;
 use wamn_postgres::{DatabaseCause, DatabaseFault};
@@ -135,7 +135,7 @@ fn verify_topic(app: &AppConfig, subject: &str, headers: &Headers) -> Result<Eve
     let mut depths = headers
         .others
         .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("wamn-depth"));
+        .filter(|header| header.name.eq_ignore_ascii_case(DEPTH_HEADER));
     let depth = match (depths.next(), depths.next()) {
         (Some(depth), None) => depth.value.parse().ok(),
         _ => None,

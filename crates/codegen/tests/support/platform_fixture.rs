@@ -351,6 +351,27 @@ fn catalog_of(note_nullable: bool, maker_key: bool) -> CatalogIr {
             vec![Constraint::primary_key("counter_event_id_pkey", ["id"]).unwrap()],
             Vec::new(),
         ),
+        Table::new(
+            "inventory",
+            "topic_message",
+            vec![
+                Column::new(
+                    "id",
+                    SqlValueType::Int64,
+                    false,
+                    None,
+                    Some(wamn_schema::ir::ColumnGeneration::Identity {
+                        mode: wamn_schema::ir::IdentityMode::Always,
+                    }),
+                ),
+                Column::new("message_id", SqlValueType::Text, false, None, None),
+                Column::new("app", SqlValueType::Text, false, None, None),
+                Column::new("topic", SqlValueType::Text, false, None, None),
+                Column::new("body", SqlValueType::Text, false, None, None),
+            ],
+            vec![Constraint::primary_key("topic_message_id_pkey", ["id"]).unwrap()],
+            Vec::new(),
+        ),
     ];
     for name in ["changes_order", "changes_item"] {
         tables.push(Table::new(

@@ -158,3 +158,5 @@ fn consumer_missing(error: &jetstream::stream::ConsumerError) -> bool {
 
 #[cfg(test)]
 mod handlers;
+#[cfg(test)]
+mod topics;

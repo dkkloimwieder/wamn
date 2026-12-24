@@ -60,16 +60,6 @@ impl EventTopic {
                 _ => false,
             }
     }
-
-    /// Whether this topic selects one Data change.
-    pub fn matches(&self, package: &PackageName, model: &str, op: RowOperation) -> bool {
-        &self.package == package
-            && matches!(
-                &self.source,
-                EventSource::DataChange { model: name, operation }
-                    if name.as_str() == model && operation.is_none_or(|operation| operation == op)
-            )
-    }
 }
 
 fn topics_overlap(left: &str, right: &str) -> bool {
@@ -196,7 +186,7 @@ mod tests {
     #[test]
     fn data_change_topics() {
         let insert: EventTopic = "files.wamn.cdc.document.insert".parse().unwrap();
-        for (text, matches) in [
+        for (text, overlaps) in [
             ("files.wamn.cdc.document.*", true),
             ("files.wamn.cdc.document.insert", true),
             ("files.wamn.cdc.document.update", false),
@@ -206,12 +196,8 @@ mod tests {
         ] {
             let topic: EventTopic = serde_json::from_value(text.into()).unwrap();
             assert_eq!(serde_json::to_value(&topic).unwrap(), text);
-            assert_eq!(
-                topic.matches(&insert.package, "document", RowOperation::Insert),
-                matches
-            );
-            assert_eq!(topic.overlaps(&insert), matches);
-            assert_eq!(insert.overlaps(&topic), matches);
+            assert_eq!(topic.overlaps(&insert), overlaps);
+            assert_eq!(insert.overlaps(&topic), overlaps);
         }
         for text in [
             "*.wamn.cdc.document.insert",

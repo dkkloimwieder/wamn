@@ -1,6 +1,8 @@
 //! Exercise the application workload with the prepared guests and real services.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,11 +14,17 @@ use opentelemetry::trace::{TraceContextExt as _, TraceId, TracerProvider as _};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use serde_json::json;
 use wamn_app::app_config::{APP_CONFIG, AppConfig};
+use wamn_app::ingress::{
+    AuthRejection, AuthenticatedCaller, AuthenticationRequest, CredentialType, RouteAuthenticator,
+    SignatureObservation,
+};
 use wamn_env::app_chart::plan;
-use wamn_identity_protocol::{WORKFLOW_USER_NAME, workload_role::WorkloadRoleFamily};
-use wamn_package::event_topic::EventSource;
+use wamn_identity_protocol::{PrincipalId, WORKFLOW_USER_NAME, workload_role::WorkloadRoleFamily};
+use wamn_package::{OperationType, event_topic::EventSource};
+use wamn_plugin::HELD_BYTES;
+use wamn_release::publish_release;
 use wamn_test_infrastructure::{containers, database, identity};
-use wash_runtime::host::{HostApi, HostBuilder};
+use wash_runtime::host::{HostApi, HostBuilder, http::Ingress};
 use wash_runtime::plugin::{
     HostPlugin, PluginBindingSet, PluginBindings,
     wasmcloud_nats::{PLUGIN_NATS_ID, WasmcloudNats},
@@ -28,53 +36,94 @@ use wash_runtime::wit::WitInterface;
 
 use super::super::{Workflow, delivery::tests::Attempts, handler::subscriptions};
 
-fn input(name: &str) -> anyhow::Result<std::path::PathBuf> {
+pub(super) fn input(name: &str) -> anyhow::Result<PathBuf> {
     Ok(std::env::var_os(name)
         .with_context(|| format!("missing {name}"))?
         .into())
 }
 
-struct Fixture {
-    app: AppConfig,
-    request: WorkloadStartRequest,
+pub(super) struct Fixture {
+    pub(super) app: AppConfig,
+    pub(super) request: WorkloadStartRequest,
 }
 
-fn fixture(name: &str) -> anyhow::Result<Fixture> {
-    let verified = wamn_release::release_package::verify_package(
-        &wamn_component_admission::EngineComponentAdmission,
-        &input("WAMN_ROLLBACK_FIXTURE_SOURCE")?,
-    )?;
-    let mut manifest = verified.manifest;
-    let package = manifest.package.id.clone();
-    let deploy = manifest
-        .deploy
-        .as_mut()
-        .context("missing deploy declarations")?;
+/// The workload of the application `name` with the packages in `sources`.
+/// `read` names an operation that the app document declares as a read.
+pub(super) fn fixture(
+    name: &str,
+    sources: &[PathBuf],
+    read: Option<&str>,
+) -> anyhow::Result<Fixture> {
     let mut components = Vec::new();
-    for admitted in verified.components {
-        let id = &admitted.descriptor().component;
-        components.push(Component {
-            name: plan::component_name(&package, id),
-            bytes: admitted.bytes().to_vec().into(),
-            ..Default::default()
-        });
-        let descriptor = admitted.into_descriptor();
-        // The in-process host loads component bytes directly, without OCI.
-        deploy.components.insert(
-            descriptor.component.clone(),
-            wamn_package::manifest::deploy::PublishedComponent {
-                image_digest: descriptor.component_digest,
-                descriptor,
-            },
-        );
+    let mut packages = BTreeMap::new();
+    for source in sources {
+        let verified = wamn_release::release_package::verify_package(
+            &wamn_component_admission::EngineComponentAdmission,
+            source,
+        )?;
+        let mut manifest = verified.manifest;
+        let package = manifest.package.id.clone();
+        let deploy = manifest
+            .deploy
+            .as_mut()
+            .context("missing deploy declarations")?;
+        for admitted in verified.components {
+            let id = &admitted.descriptor().component;
+            components.push(Component {
+                name: plan::component_name(&package, id),
+                bytes: admitted.bytes().to_vec().into(),
+                ..Default::default()
+            });
+            let descriptor = admitted.into_descriptor();
+            // The in-process host loads component bytes directly, without OCI.
+            deploy.components.insert(
+                descriptor.component.clone(),
+                wamn_package::manifest::deploy::PublishedComponent {
+                    image_digest: descriptor.component_digest,
+                    descriptor,
+                },
+            );
+        }
+        packages.insert(package, manifest);
     }
-    let packages = [(package.clone(), manifest)].into();
+    let mut contracts = publish_release::route_contracts(&packages);
+    for ((_, operation), contract) in &mut contracts {
+        if read == Some(wamn_package::sealed_operation_reference(operation.as_str())) {
+            contract.type_ = OperationType::Projection;
+            contract.idempotency = None;
+        }
+    }
+    let routes = publish_release::deployment_routes(
+        &packages,
+        &contracts,
+        &name.parse()?,
+        &wamn_digest::bytes_sha256(b"release"),
+        wamn_app::MAX_HOST_CALL_MS,
+    )?;
+    let schemas = packages
+        .iter()
+        .map(|(id, package)| {
+            let schema = publish_release::deploy_runtime_schema(package, &packages)?;
+            Ok((id, schema))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let mut operations = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for ((package, operation), contract) in contracts {
+        let published = plan::PublishedOperation {
+            type_: contract.type_,
+            idempotency: contract.idempotency,
+        };
+        operations
+            .entry(package)
+            .or_default()
+            .insert(operation, published);
+    }
     let role = plan::roles(
         &packages,
         &plan::Publication {
-            routes: vec![],
-            operations: std::collections::BTreeMap::new(),
-            schemas: [(&package, Some("inventory".into()))].into(),
+            routes,
+            operations,
+            schemas,
         },
         &"acme".parse()?,
         &"billing".parse()?,
@@ -84,17 +133,8 @@ fn fixture(name: &str) -> anyhow::Result<Fixture> {
         &[],
         "",
     )?;
-    let mut config: HashMap<String, String> = serde_json::from_value(role.config.into())?;
-    let mut app: AppConfig = serde_json::from_str(&config[APP_CONFIG])?;
-    app.components
-        .iter_mut()
-        .flat_map(|component| component.operations.values_mut())
-        .filter_map(|operation| operation.handler.as_mut())
-        .find(|handler| handler.operation.as_str() == "events.track")
-        .context("tracking handler")?
-        .topics
-        .push("platform_fixture.notice.*".parse()?);
-    config.insert(APP_CONFIG.into(), serde_json::to_string(&app)?);
+    let config: HashMap<String, String> = serde_json::from_value(role.config.into())?;
+    let app: AppConfig = serde_json::from_str(&config[APP_CONFIG])?;
     components.push(Component {
         name: wamn_registry::resource_names::INGRESS_COMPONENT.into(),
         bytes: std::fs::read(input("WAMN_INGRESS_COMPONENT")?)?.into(),
@@ -106,6 +146,8 @@ fn fixture(name: &str) -> anyhow::Result<Fixture> {
     });
     let mut nats = WitInterface::from("wasmcloud:nats/jetstream@0.1.3");
     nats.name = Some("workflow".into());
+    let mut http = WitInterface::from("wasi:http/handler@0.3.0");
+    http.config.insert("host", name);
     let request = WorkloadStartRequest {
         workload_id: name.into(),
         workload: Workload {
@@ -125,32 +167,92 @@ fn fixture(name: &str) -> anyhow::Result<Fixture> {
             volumes: vec![],
             host_interfaces: vec![
                 nats,
+                http,
                 WitInterface::from("wamn:workflow/run,node@0.1.0"),
                 WitInterface::from("wamn:operation/operation@0.1.0"),
                 WitInterface::from("wamn:ingress/routing@0.1.0"),
                 WitInterface::from("wamn:log/logging@0.1.0"),
                 WitInterface::from("wamn:postgres/types,statements@0.4.0"),
+                WitInterface::from("wamn:topic/publisher@0.1.0"),
             ],
         },
     };
     Ok(Fixture { app, request })
 }
 
-async fn host(
+/// Give each request the admin role of one user.
+#[derive(Debug)]
+struct Admin(PrincipalId);
+
+#[async_trait::async_trait]
+impl RouteAuthenticator for Admin {
+    async fn inactive(&self, _: &wamn_registry::ProjectEnvKey) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn authenticate(
+        &self,
+        request: AuthenticationRequest<'_>,
+        _: &mut SignatureObservation,
+    ) -> Result<Option<AuthenticatedCaller>, AuthRejection> {
+        Ok(Some(AuthenticatedCaller::new(
+            request.attachment_id.clone(),
+            self.0,
+            CredentialType::Pat,
+            true,
+            HashSet::new(),
+            Some("admin".into()),
+        )))
+    }
+}
+
+pub(super) struct Host {
+    native: Arc<wash_runtime::host::Host>,
+    /// The address of the HTTP routes. The `Host` header selects the application.
+    pub(super) routes: SocketAddr,
+}
+
+impl Host {
+    pub(super) async fn start(&self, request: WorkloadStartRequest) -> anyhow::Result<()> {
+        let started = self.native.workload_start(request).await?;
+        assert_eq!(
+            started.workload_status.workload_state,
+            WorkloadState::Running,
+            "{}",
+            started.workload_status.message
+        );
+        Ok(())
+    }
+}
+
+/// Start a host that holds at most `held` bytes of topic messages.
+pub(super) async fn host(
     db: &database::Project,
     server: &str,
     broker: &jetstream::Context,
-    streams: &str,
-) -> anyhow::Result<Arc<wash_runtime::host::Host>> {
+    app: &AppConfig,
+    user: PrincipalId,
+    held: u32,
+) -> anyhow::Result<Host> {
     let pools = Arc::new(database::local_store(db)?);
-    let postgres = Arc::new(wamn_plugin::OperationHost::new(
-        Arc::clone(&pools),
-        Arc::new(wamn_authentication::authorization::Authorization::new(
+    let native = Arc::new(wamn_broker::nats::NativeConnection {
+        server: server.into(),
+        context: tokio::sync::OnceCell::from(Arc::new(broker.clone())),
+    });
+    let postgres = Arc::new(
+        wamn_plugin::OperationHost::new(
             Arc::clone(&pools),
-        )),
-        128 << 20,
-        Arc::new(wamn_blobstore::client::ObjectStorage::new(None)),
-    ));
+            Arc::new(wamn_authentication::authorization::Authorization::new(
+                Arc::clone(&pools),
+            )),
+            128 << 20,
+            Arc::new(wamn_blobstore::client::ObjectStorage::new(None)),
+        )
+        .with_topic_sender(Arc::new(wamn_plugin::TopicSender::new(
+            Arc::clone(&native),
+            held,
+        ))),
+    );
     let operations = Arc::new(wamn_engine::operation::WamnOperation::new(
         Arc::clone(&postgres) as Arc<dyn HostPlugin>,
         Arc::clone(&postgres.scopes),
@@ -159,43 +261,101 @@ async fn host(
         Arc::clone(&postgres),
         pools,
         Arc::clone(&operations),
-        Arc::new(wamn_broker::nats::NativeConnection {
-            server: server.into(),
-            context: tokio::sync::OnceCell::from(Arc::new(broker.clone())),
-        }),
+        native,
         Arc::default(),
     );
+    let streams = wamn_registry::name::workflow_streams(&app.org, &app.project, &app.env);
+    let subjects = wamn_registry::name::workflow_subjects(&app.org, &app.project, &app.env);
     let bindings = PluginBindingSet::new(PLUGIN_NATS_ID).with_binding(
         "workflow",
         [
             ("servers", server),
-            ("stream-allow", streams),
-            ("subject-allow", "evt.>,topic.>"),
+            ("stream-allow", streams.as_str()),
+            ("subject-allow", subjects.as_str()),
         ]
         .into_iter()
         .collect(),
     );
-    let host = HostBuilder::new()
+    let (_, stopping) = tokio::sync::watch::channel(false);
+    let ingress = Ingress::builder(
+        wamn_engine::expected_router::expected_host_router(None, stopping),
+        "127.0.0.1:0".parse()?,
+    )
+    .build()
+    .await?;
+    let routes = ingress.addr();
+    let native = HostBuilder::new()
         .with_engine(wamn_engine::engine::build_engine(&[])?)
         .with_plugin(Arc::new(WasmcloudNats::new()))?
         .with_plugin_bindings(PluginBindings::new().with_plugin(bindings))
         .with_plugin(Arc::new(wamn_plugin::log::Logger::new(Arc::clone(
             &postgres.scopes,
         ))))?
-        .with_plugin(Arc::new(wamn_engine::ingress::IngressRouting::new(
-            Arc::clone(&postgres.scopes),
-            wamn_plugin::inbound::write,
-        )))?
+        .with_plugin(Arc::new(
+            wamn_engine::ingress::IngressRouting::new(
+                Arc::clone(&postgres.scopes),
+                wamn_plugin::inbound::write,
+            )
+            .with_authenticator(Arc::new(Admin(user))),
+        ))?
         .with_plugin(operations)?
         .with_plugin(Arc::new(workflow))?
         .with_plugin(postgres)?
+        .with_http_handler(Arc::new(ingress))
         .build()?
         .start()
         .await?;
-    Ok(host)
+    Ok(Host { native, routes })
 }
 
-async fn wait_for_pulls(
+/// Install a project with the tables and the role of the fixture handlers.
+pub(super) async fn project() -> anyhow::Result<(database::Project, sqlx::PgConnection)> {
+    let db = database::project().await?;
+    let mut admin = db.admin().await?;
+    let migrations = input("WAMN_ROLLBACK_FIXTURE_SOURCE")?.join("migrations");
+    let tables = ["0007_counter_event.sql", "0009_topic_message.sql"]
+        .map(|file| std::fs::read_to_string(migrations.join(file)));
+    let [counter_event, topic_message] = tables;
+    database::execute(
+        &mut admin,
+        &format!(
+            "CREATE SCHEMA inventory; {} {}
+        GRANT USAGE ON SCHEMA inventory TO {2};
+        GRANT INSERT, SELECT ON inventory.counter_event, inventory.topic_message TO {2};
+        GRANT USAGE ON ALL SEQUENCES IN SCHEMA inventory TO {2};",
+            counter_event?,
+            topic_message?,
+            WorkloadRoleFamily::App.acl_role()
+        ),
+    )
+    .await?;
+    let mut tx =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+    sqlx::query("INSERT INTO platform.role (name) VALUES ('admin')")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((db, admin))
+}
+
+/// Start NATS without TLS and accounts.
+pub(super) async fn nats() -> anyhow::Result<(containers::Nats, jetstream::Context)> {
+    let rendered = containers::render_platform_with(
+        json!({"nats":{"config":{
+            "cluster":{"enabled":false},"resolver":{"enabled":false},"nats":{"tls":{"enabled":false}}
+        }}}),
+        &[],
+    )?;
+    let server = containers::start_nats(&rendered, "").await?;
+    let client = server
+        .connect_options()
+        .require_tls(false)
+        .connect(server.url())
+        .await?;
+    Ok((server, jetstream::new(client)))
+}
+
+pub(super) async fn wait_for_pulls(
     broker: &jetstream::Context,
     stream: &str,
     name: &str,
@@ -250,6 +410,8 @@ async fn publish(
     Ok(ack.sequence)
 }
 
+const NOTICE: &str = "notice text";
+
 async fn publish_topic(
     broker: &jetstream::Context,
     message: &[(&str, &str)],
@@ -262,7 +424,7 @@ async fn publish_topic(
         .publish_with_headers(
             "topic.acme.dev.billing.first.platform_fixture.notice.done",
             headers,
-            r#"{"new":{"label":"ok"}}"#.into(),
+            NOTICE.into(),
         )
         .await?
         .await?;
@@ -296,7 +458,7 @@ async fn transaction_messages(
         .collect()
 }
 
-async fn settled(consumer: &PullConsumer, sequence: u64) -> anyhow::Result<u64> {
+pub(super) async fn settled(consumer: &PullConsumer, sequence: u64) -> anyhow::Result<u64> {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut poll = tokio::time::interval(Duration::from_millis(10));
         loop {
@@ -341,49 +503,16 @@ async fn handler_delivery() -> anyhow::Result<()> {
             .with(Attempts(send))
             .with(tracing_opentelemetry::layer().with_tracer(tracer)),
     );
-    let Fixture { app, request } = fixture("first")?;
-    let db = database::project().await?;
-    let mut admin = db.admin().await?;
-    let migration = std::fs::read_to_string(
-        input("WAMN_ROLLBACK_FIXTURE_SOURCE")?.join("migrations/0007_counter_event.sql"),
-    )?;
-    database::execute(
-        &mut admin,
-        &format!(
-            "CREATE SCHEMA inventory; {migration}
-        GRANT USAGE ON SCHEMA inventory TO {0};
-        GRANT INSERT, SELECT ON inventory.counter_event TO {0};
-        GRANT USAGE ON ALL SEQUENCES IN SCHEMA inventory TO {0};",
-            WorkloadRoleFamily::App.acl_role()
-        ),
-    )
-    .await?;
+    let source = input("WAMN_ROLLBACK_FIXTURE_SOURCE")?;
+    let Fixture { app, request } = fixture("first", std::slice::from_ref(&source), None)?;
+    let (db, mut admin) = project().await?;
     let mut observer = database::observer(&db.postgres, &db.database).await?;
     let user = identity::platform_principal_id(&mut admin, WORKFLOW_USER_NAME).await?;
-    let mut tx =
-        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
-    sqlx::query("INSERT INTO platform.role (name) VALUES ('admin')")
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
     sqlx::query("SELECT pg_create_logical_replication_slot('metadata','test_decoding',true)")
         .execute(&mut admin)
         .await?;
 
-    let rendered = containers::render_platform_with(
-        json!({"nats":{"config":{
-            "cluster":{"enabled":false},"resolver":{"enabled":false},"nats":{"tls":{"enabled":false}}
-        }}}),
-        &[],
-    )?;
-    let server = containers::start_nats(&rendered, "").await?;
-    let broker = jetstream::new(
-        server
-            .connect_options()
-            .require_tls(false)
-            .connect(server.url())
-            .await?,
-    );
+    let (server, broker) = nats().await?;
     let name = wamn_registry::name::stream_name(&app.org, &app.project, &app.env);
     let stream = broker
         .create_stream(jetstream::stream::Config {
@@ -393,24 +522,17 @@ async fn handler_delivery() -> anyhow::Result<()> {
             ..Default::default()
         })
         .await?;
-    // The limits of a Topic stream equal the limits of the source stream.
     let topics = wamn_registry::name::topic_stream_name(&app.org, &app.project, &app.env);
     broker
         .create_stream(jetstream::stream::Config {
-            name: topics.clone(),
-            subjects: vec![wamn_registry::name::topic_stream_subjects(
-                &app.org,
-                &app.project,
-                &app.env,
-            )],
             duplicate_window: Duration::from_millis(100),
-            ..wamn_broker::events::source_stream_config(
+            ..wamn_broker::events::topic_stream_config(
                 &wamn_registry::Triple::new(app.org.clone(), app.env.clone(), app.project.clone()),
                 std::num::NonZeroU32::MIN,
             )
         })
         .await?;
-    let host = host(&db, server.url(), &broker, &format!("{name},{topics}")).await?;
+    let host = host(&db, server.url(), &broker, &app, user, HELD_BYTES).await?;
     let track = subscriptions(&app)
         .find(|sub| sub.handler.operation.as_str() == "events.track")
         .context("tracking subscription")?;
@@ -442,29 +564,9 @@ async fn handler_delivery() -> anyhow::Result<()> {
             .map_err(anyhow::Error::from_boxed)?;
     }
     // Both workloads must pull the same durable even though their app names differ.
-    let mut second = request.clone();
-    second.workload_id = "second".into();
-    second.workload.name = "second".into();
-    let mut second_app = app.clone();
-    second_app.app = "second".parse()?;
-    let ingress = second
-        .workload
-        .components
-        .iter_mut()
-        .find(|component| component.name == wamn_registry::resource_names::INGRESS_COMPONENT)
-        .context("missing ingress")?;
-    ingress
-        .local_resources
-        .config
-        .insert(APP_CONFIG.into(), serde_json::to_string(&second_app)?);
+    let second = fixture("second", &[source], None)?.request;
     for request in [request, second] {
-        let started = host.workload_start(request).await?;
-        assert_eq!(
-            started.workload_status.workload_state,
-            WorkloadState::Running,
-            "{}",
-            started.workload_status.message
-        );
+        host.start(request).await?;
     }
     assert_eq!(settled(&consumer, last).await?, 32);
     assert_eq!(rows(&mut observer).await?, 0);
@@ -637,7 +739,6 @@ async fn handler_delivery() -> anyhow::Result<()> {
     let consumer: PullConsumer = broker
         .get_consumer_from_stream(&notice.name, &topics)
         .await?;
-    let stored = rows(&mut observer).await?;
     transaction_messages(&mut admin).await?;
     let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
     let headers = [
@@ -647,12 +748,20 @@ async fn handler_delivery() -> anyhow::Result<()> {
     ];
     let first = publish_topic(&broker, &headers).await?;
     assert_eq!(settled(&consumer, first).await?, 1);
-    let message_id: String = sqlx::query_scalar(
-        "SELECT message_id FROM inventory.counter_event ORDER BY id DESC LIMIT 1",
+    let messages: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT message_id, app, topic FROM inventory.topic_message WHERE body = $1",
     )
-    .fetch_one(&mut observer)
+    .bind(NOTICE)
+    .fetch_all(&mut observer)
     .await?;
-    assert_eq!(message_id, "notice-1");
+    assert_eq!(
+        messages,
+        [(
+            "notice-1".into(),
+            "first".into(),
+            "platform_fixture.notice.done".into()
+        )]
+    );
     let messages = transaction_messages(&mut admin).await?;
     let [metadata] = messages.as_slice() else {
         anyhow::bail!("expected one transaction message")
@@ -686,6 +795,9 @@ async fn handler_delivery() -> anyhow::Result<()> {
         assert_eq!(logs.try_recv()?.0, tracing::Level::ERROR);
         assert!(logs.is_empty());
     }
-    assert_eq!(rows(&mut observer).await?, stored + 1);
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM inventory.topic_message")
+        .fetch_one(&mut observer)
+        .await?;
+    assert_eq!(stored, 1);
     Ok(())
 }
