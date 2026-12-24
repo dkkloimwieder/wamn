@@ -38,6 +38,8 @@ use wamn_workflow_graph::WorkflowGraph;
 
 #[cfg(test)]
 mod capture_tests;
+#[cfg(test)]
+mod event_transaction;
 
 use crate::{
     configuration::SequenceDefault,
@@ -380,7 +382,7 @@ pub(crate) async fn wait_publication(
     })
     .await
     .with_context(|| format!("wait for publication {publication}"))??;
-    Ok(())
+    crate::capture_sql::remove_unpublished_triggers(&mut project, publication).await
 }
 
 /// Create each integration application principal and its declared dependency role.

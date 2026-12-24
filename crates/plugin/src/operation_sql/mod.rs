@@ -19,6 +19,7 @@ use futures_util::{future::BoxFuture, stream::BoxStream};
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
 
+pub use identity::transaction_message_sql;
 pub use native::{
     AdministrationCaller, administration_transaction, executor_write, prepare_administration,
     run_administration_transaction,
@@ -128,7 +129,7 @@ async fn begin_on_connection(
         statement_timeout_ms,
     )?;
     if !read {
-        bound.append_statement(identity::transaction_message_sql(identity, depth));
+        bound.append_statement(transaction_message_sql(identity, depth));
     }
     let claim = claim.map(|(request, started)| (write_log::claim_sql(request), started));
     let (wal_position, claimed) = bound

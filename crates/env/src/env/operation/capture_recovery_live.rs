@@ -101,6 +101,8 @@ async fn replaced_table_remains_readable_after_failed_apply() -> Result<()> {
         )))
     };
     let initial = PublicationSelection::from_manifests(owner.as_str(), &name, [&installed]).await?;
+    let mut migration = wamn_postgres::connect(owner.as_str()).await?;
+    crate::capture_sql::install_event_triggers(&mut migration, &initial.tables).await?;
     publish(&initial).execute(&mut admin).await?;
     let oid = || sqlx::query_scalar::<_, Oid>("SELECT 'fixture_app.item'::regclass::oid");
     let original = oid().fetch_one(&mut observer).await?;
@@ -162,7 +164,7 @@ async fn replaced_table_remains_readable_after_failed_apply() -> Result<()> {
     sqlx::raw_sql(
         "INSERT INTO fixture_app.item VALUES (42); INSERT INTO fixture_app.other VALUES (42)",
     )
-    .execute(&mut admin)
+    .execute(&mut migration)
     .await?;
     let read = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(frame) = session.next_frame().await? {

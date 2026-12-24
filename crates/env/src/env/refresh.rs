@@ -9,7 +9,7 @@ use wamn_platform_install::{
     platform_event::{self, EventType, Outcome},
 };
 use wamn_postgres::{
-    database::{capture_configuration, connection_for},
+    database::{ConnectionConfig, capture_configuration, connection_for},
     provisioning_transaction::provisioning_transaction,
 };
 use wamn_registry::{
@@ -239,6 +239,13 @@ async fn stop_compute(
             false,
         )
         .await?;
+        if applied
+            .tables
+            .as_ref()
+            .is_some_and(|tables| !tables.is_empty())
+        {
+            prepare_capture(&connection).await?;
+        }
         let apps = env_sql_effects::app_names(lock, &triple).await?;
         let mut values = chart_values::project_values(
             platform,
@@ -251,6 +258,8 @@ async fn stop_compute(
         )?;
         values["cdcReader"]["pause"] = true.into();
         let release = ProjectRelease::new(platform, &triple, &connection, capacity)?;
+        super::release::reconcile_publication(platform, &triple, &instance, &connection, &applied)
+            .await?;
         release.pause_reader(&values).await?;
     }
     Ok(())
@@ -447,6 +456,15 @@ impl ProjectApply<'_> {
     }
 }
 
+// An existing project can need this migration before even a rollback submits tables.
+async fn prepare_capture(connection: &ConnectionConfig) -> anyhow::Result<()> {
+    let mut db = wamn_postgres::connect(&connection.to_json()?).await?;
+    if !crate::capture_sql::event_function_exists(&mut db).await? {
+        database::configure_database(&mut db, connection).await?;
+    }
+    Ok(())
+}
+
 async fn apply_project<'a>(
     release: &ProjectRelease<'_>,
     lock: &LifecycleLock,
@@ -481,6 +499,7 @@ async fn apply_project<'a>(
             registered,
         )
         .await?;
+        prepare_capture(connection).await?;
     } else {
         project.schemas.clear();
         project.tables = Some(Vec::new());
