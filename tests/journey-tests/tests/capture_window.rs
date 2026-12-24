@@ -172,7 +172,7 @@ async fn write_entries(env: &Env, db: &mut PgConnection) -> anyhow::Result<HashS
         env,
         "BEGIN;
          SELECT set_config('wamn.principal_id', wamn_authority.platform_principal('wamn:provisioning')::text, true),
-                set_config('wamn.operation', 'capture-window', true);
+                set_config('wamn.operation', 'admin:capture-window', true);
          INSERT INTO inventory.entry (id) VALUES (uuidv7()), (uuidv7());
          COMMIT",
     )

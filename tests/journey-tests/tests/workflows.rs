@@ -353,7 +353,7 @@ common::journey! {
         common::inject_project_fault(&app.env, &format!(
             "BEGIN;
              SELECT set_config('wamn.principal_id', '{}', true),
-                    set_config('wamn.operation', 'counter-update', true);
+                    set_config('wamn.operation', 'admin:counter-update', true);
              UPDATE inventory.counter SET label = 'updated' WHERE label = '{key}';
              COMMIT",
             app.env.org.owner,
