@@ -28,6 +28,7 @@ mod generated {
 wit_bindgen::generate!({
     world: "platform-fixture:component/fixture@0.1.0",
     path: [
+        "../../../../wit/wamn-event",
         "../../../../wit/wamn-node",
         "../../../../wit/wamn-postgres",
         "../../../target/wamn/platform_fixture/wit",

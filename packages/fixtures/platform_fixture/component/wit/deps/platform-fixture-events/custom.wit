@@ -1,15 +1,15 @@
 interface track {
-    use wamn:node/event@0.2.0.{event-input};
+    use wamn:event/event@0.1.0.{event-input};
     use wamn:node/types@0.2.0.{node-error};
     run: async func(input: event-input) -> result<_, node-error>;
 }
 interface observe {
-    use wamn:node/event@0.2.0.{event-input};
+    use wamn:event/event@0.1.0.{event-input};
     use wamn:node/types@0.2.0.{node-error};
     run: async func(input: event-input) -> result<_, node-error>;
 }
 interface receive {
-    use wamn:node/event@0.2.0.{event-input};
+    use wamn:event/event@0.1.0.{event-input};
     use wamn:node/types@0.2.0.{node-error};
     run: async func(input: event-input) -> result<_, node-error>;
 }

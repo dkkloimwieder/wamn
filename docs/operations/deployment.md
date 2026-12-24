@@ -1190,6 +1190,7 @@ Status reports application release state.
 The application HTTP Service carries its route and browser pins in the `wamn.dev/web-release` annotation.
 A source deploy builds and publishes once. A digest deploy starts with the published package.
 Both forms submit one operation. The operation Job resolves the package dependencies and environment bindings. It updates the project chart under its lifecycle lock.
+Before deployment, the worker opens the packages and refuses a handler that was built with another [`wamn:event` version](../architecture/platform-services.md#data-change-handlers). Rollback does not make this check.
 Before deployment or explicit rollback, the worker recovers pending Helm releases.
 It uninstalls an interrupted first install. If an upgrade or rollback is pending, it lets Helm select the previous revision.
 It refuses if an enabled workflow calls a sibling or export absent from the candidate.
@@ -1543,7 +1544,7 @@ The deployment worker accepts only DEFAULT and FULL. It names invalid tables, ke
 Before a platform upgrade that changes the event or handler contract, [disable all enabled Data change workflows](queued-automation.md#upgrade-data-change-workflows) in each affected environment.
 Refresh updates the project readers before the environment host. It keeps application releases.
 Wait for refresh to finish before you deploy any app. A host from before the refresh refuses the new app release.
-Build and publish each package with a handler again before you redeploy its apps.
+Build and publish each package with a handler again before you redeploy its apps. Deploy refuses a package with a handler built for another `wamn:event` version, before it stops or changes anything. The error names the package and the handler.
 Redeploy each app with the matching workflow service before enabling its workflows again. An app that you do not redeploy does not start on the new host.
 After the first deploy with a handler, make sure that [its consumer exists](queued-automation.md#find-event-consumers) before you resume writes.
 Refresh applies the project migration that supplies the [event trigger](../architecture/data-access.md#event-capture) function.

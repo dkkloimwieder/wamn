@@ -12,6 +12,7 @@ An absent pair refuses, without other version ranges, normalization, or namespac
 An application component can import `wamn:postgres/statements@0.4.0` with the Postgres grant.
 Each query uses the operation transaction.
 Every package component can import `wamn:topic/publisher@0.1.0` to [publish a topic message](#publish-a-topic-message). The edge bundle refuses this import.
+A component with an event handler imports [`wamn:event@0.1.0`](../../wit/wamn-event/package.wit), which holds the type of the handler input.
 The platform's own native workloads use their separate publication authority.
 
 Ambient interfaces support execution without a declared external effect.
@@ -572,11 +573,14 @@ The handler has no public route, workflow call, custom input, result value or de
 
 ```wit
 interface observe {
-    use wamn:node/event@0.2.0.{event-input};
+    use wamn:event/event@0.1.0.{event-input};
     use wamn:node/types@0.2.0.{node-error};
     run: async func(input: event-input) -> result<_, node-error>;
 }
 ```
+
+The type `event-input` has its own package, [`wamn:event`](../../wit/wamn-event/package.wit). Each change of the type changes the package version.
+Deploy refuses a package if the component of a handler does not import the current `wamn:event` version. Build and publish that package again.
 
 `message-id` is the broker message ID. Optional `app` identifies the writing application.
 `subject` is the full broker subject. `body` is the whole event as JSON text, without a CloudEvents wrapper.

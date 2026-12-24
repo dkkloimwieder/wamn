@@ -502,12 +502,16 @@ mod tests {
     // like any other non-dependency import.
     const NODE_TYPES_IMPORT: &str = "wamn:node/types@0.2.0";
 
-    const DEPENDENCY_WITS: [(&str, &str); 8] = [
+    const DEPENDENCY_WITS: [(&str, &str); 9] = [
+        (
+            "wamn-event.wit",
+            include_str!("../../../wit/wamn-event/package.wit"),
+        ),
         (
             "events.wit",
             r"package sample:events@1.0.0;
             interface track {
-                use wamn:node/event@0.2.0.{event-input};
+                use wamn:event/event@0.1.0.{event-input};
                 use wamn:node/types@0.2.0.{node-error};
                 run: async func(input: event-input) -> result<_, node-error>;
             }",
@@ -845,7 +849,12 @@ mod tests {
             let handlers = BTreeSet::from([name.parse().unwrap()]);
             let result = validate_with_handlers(&engine, &bytes, request.clone(), &handlers);
             if event {
-                result.unwrap();
+                // Deploy reads the event package version from this import.
+                let descriptor = result.unwrap();
+                assert!(descriptor.imports.iter().any(|import| {
+                    wamn_component_policy::platform_import_row(import)
+                        .is_some_and(|row| row.package == "wamn:event")
+                }));
                 assert!(validate_component_admission(&engine, &bytes, request).is_err());
             } else {
                 assert!(result.is_err());

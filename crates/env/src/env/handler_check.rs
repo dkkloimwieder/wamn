@@ -1,8 +1,12 @@
 //! Validate event subscriptions against the packages effective after this deploy.
 
 use super::{BTreeMap, PackageManifest, PackageName};
-use anyhow::{Result, ensure};
-use wamn_package::{event_topic::EventSource, package_schema::captured_models};
+use anyhow::{Context as _, Result, ensure};
+use wamn_component_policy::{PLATFORM_IMPORT_REGISTRY, platform_import_row};
+use wamn_package::{
+    event_topic::EventSource, manifest::canonical_operation_identity,
+    package_schema::captured_models,
+};
 
 // The worker returns only the tail of its log. Repeat missing sources after migrations.
 pub(super) struct Warnings(Vec<String>);
@@ -13,6 +17,45 @@ impl Drop for Warnings {
             eprintln!("warning: {warning}");
         }
     }
+}
+
+/// Refuse a handler that was not built with the current event package.
+///
+/// The host passes the current event record, so such a handler fails on each message.
+pub(super) fn require_event_package(
+    incoming: &BTreeMap<PackageName, PackageManifest>,
+) -> Result<()> {
+    let event = PLATFORM_IMPORT_REGISTRY
+        .iter()
+        .find(|row| row.package == "wamn:event")
+        .context("wamn:event missing from platform imports")?;
+    for (package, manifest) in incoming {
+        for (name, operation) in &manifest.custom_operations {
+            if operation.topics.is_none() {
+                continue;
+            }
+            let export = canonical_operation_identity(&manifest.package, name)?;
+            let component = manifest
+                .deploy
+                .iter()
+                .flat_map(|deploy| deploy.components.values())
+                .map(|component| &component.descriptor)
+                .find(|descriptor| descriptor.operations.contains_key(export.as_str()));
+            ensure!(
+                component.is_some_and(|descriptor| {
+                    descriptor
+                        .imports
+                        .iter()
+                        .any(|import| platform_import_row(import) == Some(event))
+                }),
+                "handler {package}.{name} is not built with {}@{}. \
+                 Build and publish package {package} again",
+                event.package,
+                event.version,
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn check(
@@ -66,6 +109,56 @@ pub(super) async fn check(
         }
     }
     Ok(warnings)
+}
+
+#[cfg(test)]
+#[test]
+fn deploy_refuses_a_handler_without_the_current_event_package() -> Result<()> {
+    use serde_json::json;
+
+    const EXPORT: &str = "sink:events/track@1.0.0";
+    let packages = |operations: serde_json::Value, import: &str| -> Result<_> {
+        let digest = wamn_digest::bytes_sha256(b"sink");
+        let manifest: PackageManifest = serde_json::from_value(json!({
+            "package": {"id": "sink", "version": "1.0.0"},
+            "models": {}, "connections": {}, "components": {"sink": {}},
+            "custom_operations": operations,
+            "deploy": {"routes": {}, "components": {"sink": {
+                "image_digest": digest,
+                "descriptor": {
+                    "component": "sink", "interface-version": "0.1.0",
+                    "component-digest": digest,
+                    "operations": {EXPORT: {
+                        "input-ports": [], "output-ports": [], "parameters": []
+                    }},
+                    "imports": ["wamn:node/types@0.2.0", import],
+                    "imports-fingerprint": digest, "effects": [], "connections": []
+                }
+            }}}
+        }))?;
+        Ok(BTreeMap::from([(manifest.package.id.clone(), manifest)]))
+    };
+    let handler = json!({"events.track": {
+        "type": "event_handler", "visibility": "private", "input": {"fields": []},
+        "topics": ["source.wamn.cdc.item.*"], "role": "admin"
+    }});
+    let current = PLATFORM_IMPORT_REGISTRY
+        .iter()
+        .find(|row| row.package == "wamn:event")
+        .unwrap();
+    require_event_package(&packages(
+        handler.clone(),
+        &format!("wamn:event/event@{}", current.version),
+    )?)?;
+    for old in ["wamn:node/event@0.2.0", "wamn:event/event@0.0.1"] {
+        let refusal = require_event_package(&packages(handler.clone(), old)?)
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("handler sink.events.track"), "{refusal}");
+        assert!(refusal.contains("package sink again"), "{refusal}");
+        require_event_package(&packages(json!({}), old)?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use crate::exports::platform_fixture::events::{observe, receive, track};
-use crate::wamn::node::event::EventInput;
+use crate::wamn::event::event::EventInput;
 use crate::wamn::node::types::{ErrorDetail, NodeError};
 use wamn_guest::postgres_statements::{StatementError, operation_transaction};
 

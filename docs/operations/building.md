@@ -133,7 +133,7 @@ The dev loop watches package roots, `packages/guests/`, shared WIT, and direct a
 An edit to these inputs rebuilds the affected components.
 
 WIT bindings read canonical package directories through ordered `path` lists. Put dependencies before the consumer world.
-Shared WIT packages define the node, PostgreSQL, topic, connection, JetStream, HTTP authentication, and blobstore interfaces.
+Shared WIT packages define the node, event, PostgreSQL, topic, connection, JetStream, HTTP authentication, and blobstore interfaces.
 The HTTP guest calls typed application operations through `wamn:operation`. Native ingress handlers serve platform routes.
 Workflow owns native event matching.
 Shared WASI definitions live under `wit/wasi-cli` and `wit/wasi-clocks`.
@@ -276,10 +276,11 @@ idempotent_by = "stateless"
 Use the same steps for a [topic handler](../architecture/platform-services.md#topic-handlers).
 
 1. Add a [handler declaration](../architecture/platform-services.md#data-change-handlers) to `custom_operations` in `wamn.k`. List Data change topics, topic names or both. Choose an active role with the permissions the handler needs.
-2. Export `run` with the platform `event-input` and `node-error` types. Follow the [fixture WIT](../../packages/fixtures/platform_fixture/component/wit/deps/platform-fixture-events/custom.wit) and [Rust implementation](../../packages/fixtures/platform_fixture/component/src/events.rs).
-3. For SQL, declare `statements` and put the files under `command/`. For example, `events.track` uses [save.sql](../../packages/fixtures/platform_fixture/command/events/track/save.sql). Use `operation_transaction()` for the generated calls.
-4. Run [wamn build](#wamn-build). The build rejects overlapping topics, an incorrect input type and local models that are missing or excluded from capture. It does not check that a component publishes a topic name.
-5. Deploy the package. Before migrations, deploy checks the role and the captured models of other installed or incoming packages. A missing source package produces a warning and deployment continues. A new handler receives only messages that arrive after its [consumer exists](queued-automation.md#find-event-consumers).
+2. Add `../../../../wit/wamn-event` to the `path` list of `wit_bindgen::generate!`, before the consumer world. A component without a handler does not need it.
+3. Export `run` with `event-input` from `wamn:event` and `node-error` from `wamn:node`. Follow the [fixture WIT](../../packages/fixtures/platform_fixture/component/wit/deps/platform-fixture-events/custom.wit) and [Rust implementation](../../packages/fixtures/platform_fixture/component/src/events.rs).
+4. For SQL, declare `statements` and put the files under `command/`. For example, `events.track` uses [save.sql](../../packages/fixtures/platform_fixture/command/events/track/save.sql). Use `operation_transaction()` for the generated calls.
+5. Run [wamn build](#wamn-build). The build rejects overlapping topics, an incorrect input type and local models that are missing or excluded from capture. It does not check that a component publishes a topic name.
+6. Deploy the package. Before it changes anything, deploy refuses a handler that was built with another `wamn:event` version. Before migrations, it checks the role and the captured models of other installed or incoming packages. A missing source package produces a warning and deployment continues. A new handler receives only messages that arrive after its [consumer exists](queued-automation.md#find-event-consumers).
 
 ### Written join order
 

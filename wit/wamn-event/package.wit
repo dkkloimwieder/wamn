@@ -1,0 +1,17 @@
+package wamn:event@0.1.0;
+
+/// The message that an event handler receives.
+///
+/// A handler accepts only the record that it was built with. Each change of
+/// the record changes the package version. Deploy then refuses a package whose
+/// handlers were built with an earlier version.
+interface event {
+  record event-input {
+    message-id: string,
+    app: option<string>,
+    subject: string,
+    body: string,
+    /// The full name of the received topic, without wildcards.
+    topic: string,
+  }
+}
