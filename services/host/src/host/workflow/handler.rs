@@ -1,7 +1,7 @@
 //! Resolve a durable against the service's own application before invoking its export.
 
 use super::{Refusal, Workflow, Workload, delivery, wit_run};
-use tokio::time::Instant;
+use tokio::time::{Duration, Instant};
 use tracing::Instrument as _;
 use wamn_app::app_config::{AppComponent, AppConfig, AppHandler};
 use wamn_engine::operation::EventInput;
@@ -149,8 +149,10 @@ impl Workflow {
                 .await
                 .map_err(delivery::Failure::Handler)
         };
+        // Timers with one deadline can fire in any order. End later, so that an
+        // attempt that ends at its deadline reports its own failure.
         tokio::time::timeout_at(
-            deadline,
+            deadline + Duration::from_millis(1),
             invoke
                 .instrument(tracing::info_span!("wamn.handler", handler = %subscription.operation)),
         )

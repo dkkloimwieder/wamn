@@ -1480,7 +1480,8 @@ impl OperationHost {
                         HandlerFailure::database(type_, "commit", &error)
                     });
             }
-            let rollback = transaction.session.rollback().await;
+            // Stop the rollback here, so that the caller gets the handler error.
+            let rollback = transaction.session.rollback_before(deadline).await;
             return Err(HandlerFailure {
                 rollback: rollback.err().map(|error| (&error).into()),
                 ..result.err().unwrap_or(Failure::Stopping).into()

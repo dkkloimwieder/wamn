@@ -523,6 +523,20 @@ async fn handler_delivery() -> anyhow::Result<()> {
             "handler returned an error",
             vec![("node_error", "terminal"), ("rollback_sqlstate", "57P01")],
         ),
+        // The sleep lets PostgreSQL act on the signal inside the statement, so
+        // the connection is lost before the rollback.
+        (
+            format!(
+                "{refuse} CHECK (pg_terminate_backend(pg_backend_pid()) AND pg_sleep(5) IS NULL)
+                    NOT VALID"
+            ),
+            accept.into(),
+            "handler returned an error",
+            vec![
+                ("node_error", "terminal"),
+                ("rollback_error_type", "connection lost"),
+            ],
+        ),
     ];
     let label = "private label";
     for ((lsn, stored), (fail, restore, reason, expected)) in (6..).zip(4..).zip(cases) {
