@@ -103,13 +103,17 @@ impl OperationHost {
             .iter()
             .enumerate()
             .flat_map(|(index, component)| {
-                component.operations.iter().map(move |(name, operation)| {
-                    let grant = operation
-                        .public
-                        .then(|| name.as_str().parse())
-                        .transpose()?;
-                    Ok((name.clone(), (index, grant)))
-                })
+                component
+                    .operations
+                    .iter()
+                    .filter(|(_, operation)| operation.handler.is_none())
+                    .map(move |(name, operation)| {
+                        let grant = operation
+                            .public
+                            .then(|| name.as_str().parse())
+                            .transpose()?;
+                        Ok((name.clone(), (index, grant)))
+                    })
             })
             .collect::<anyhow::Result<_>>()?;
         self.operation_workloads
@@ -1093,14 +1097,6 @@ struct SiblingAuthority<'a> {
 }
 
 impl OperationWorkload {
-    fn component(&self, sibling: &str) -> anyhow::Result<&AppComponent> {
-        self.app
-            .components
-            .iter()
-            .find(|component| component.name == sibling)
-            .context("application sibling is unknown")
-    }
-
     fn enter_sibling(
         &self,
         postgres: &OperationHost,
@@ -1193,12 +1189,9 @@ impl OperationHost {
         Fut: Future<Output = anyhow::Result<NodeOutcome>> + Send,
     {
         let facts = self.sibling_workload(node.route)?;
-        let component = facts.component(node.sibling)?;
-        let operation = component
-            .operations
-            .get(node.operation)
-            .filter(|operation| operation.component == node.sibling)
-            .context("workflow export is unknown on this sibling")?;
+        let (component, operation) =
+            wamn_app::app_config::workflow_call(&facts.app, node.sibling, node.operation)
+                .context("workflow export is unknown on this sibling")?;
         let grant = operation
             .public
             .then(|| node.operation.as_str().parse())

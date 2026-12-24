@@ -9,7 +9,7 @@ use wamn_event::{TRANSACTION_MESSAGE, TransactionMessage};
 use wamn_postgres::ConnectionGuard;
 
 pub(super) fn transaction_message_sql(
-    user: Option<wamn_identity_protocol::PrincipalId>,
+    identity: &wamn_postgres::SessionIdentity,
     depth: u32,
 ) -> sqlx::AssertSqlSafe<String> {
     let mut headers = hyper::HeaderMap::new();
@@ -23,7 +23,8 @@ pub(super) fn transaction_message_sql(
             .map(String::from)
     };
     let message = TransactionMessage {
-        user,
+        user: identity.user_id,
+        app: identity.app.clone(),
         depth,
         traceparent: header("traceparent"),
         tracestate: header("tracestate"),

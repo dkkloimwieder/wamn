@@ -31,6 +31,26 @@ interface run {
     body: list<u8>,
     message-ids: list<string>,
     stream-sequence: u64,
+    delivery-count: u64,
+  }
+
+  /// What the service does with a message the host refused. The host logs each end.
+  variant rejection {
+    retry-after-ms(u64),
+    end,
+  }
+
+  record handler-consumer {
+    %stream: string,
+    consumer: string,
+  }
+
+  record handler-message {
+    consumer: string,
+    subject: string,
+    body: list<u8>,
+    message-ids: list<string>,
+    delivery-count: u64,
   }
 
   enum failure-type {
@@ -66,7 +86,9 @@ interface run {
   admit-schedules: async func(unix-seconds: s64) -> result<list<leased-run>, refusal>;
   data-change-consumers: async func() -> result<list<data-change-consumer>, refusal>;
   /// A non-winner has no lease. The service may acknowledge the message.
-  admit-data-change: async func(message: data-change) -> result<option<leased-run>, refusal>;
+  admit-data-change: async func(message: data-change) -> result<option<leased-run>, rejection>;
+  handler-consumers: async func() -> result<list<handler-consumer>, refusal>;
+  handle-event: async func(message: handler-message) -> result<_, rejection>;
   take-expired: async func() -> result<option<leased-run>, refusal>;
   renew: async func(handle: authority) -> result<_, refusal>;
   /// Persist the continuation at the Response before returning it.

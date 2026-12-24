@@ -208,6 +208,7 @@ mod tests {
         declaration.permission = Some("audit.observe".parse().unwrap());
         declaration
             .errors
+            .get_or_insert_default()
             .push("permission_denied".parse().unwrap());
         declaration.result = Some(
             serde_json::from_value(serde_json::json!({

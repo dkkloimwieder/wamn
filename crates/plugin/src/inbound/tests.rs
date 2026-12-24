@@ -13,6 +13,7 @@ fn request(state: RequestState) -> InboundRequest {
         "auth_policy":{"modes":["signature"],"header":"X-Mac","credential":"org:company:webhook"}
     }]);
     let policy = AppOperation {
+        handler: None,
         component: "shop".into(),
         public: true,
         host_transaction: false,

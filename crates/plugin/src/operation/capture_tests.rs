@@ -52,6 +52,7 @@ fn throttled(
 
 fn policy(type_: AppOperationType, host_transaction: bool) -> AppOperation {
     AppOperation {
+        handler: None,
         component: "fixture".into(),
         public: false,
         host_transaction,

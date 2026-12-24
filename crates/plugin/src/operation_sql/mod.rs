@@ -128,7 +128,7 @@ async fn begin_on_connection(
         statement_timeout_ms,
     )?;
     if !read {
-        bound.append_statement(identity::transaction_message_sql(identity.user_id, depth));
+        bound.append_statement(identity::transaction_message_sql(identity, depth));
     }
     let claim = claim.map(|(request, started)| (write_log::claim_sql(request), started));
     let (wal_position, claimed) = bound

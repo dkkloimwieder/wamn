@@ -2,7 +2,7 @@
 
 use super::{
     Authority, BoundService, LEASE_MS, LEASE_TTL, Refusal, SharedCtx, WasmResult, Workflow,
-    Workload, service, storage_error, wit_run,
+    Workload, delivery, service, storage_error, wit_run,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
@@ -223,26 +223,7 @@ async fn data_change(
     runner: &str,
     message: &wit_run::DataChange,
 ) -> Result<Option<Admitted>, Refusal> {
-    // Package and model names have no length limit. Allow a full NATS control line.
-    const MAX_SUBJECT: usize = 4096;
-    // cdc, six separators, project, environment, three u64s and one u32 in decimal.
-    const MAX_MESSAGE_ID: usize =
-        3 + 6 + 2 * wamn_registry::identifiers::MAX_PROJECT_ID_LEN + 3 * 20 + 10;
-
-    let refuse = |refusal, reason: &str| {
-        let subject = message
-            .subject
-            .chars()
-            .take(MAX_SUBJECT)
-            .collect::<String>();
-        let message_id = message
-            .message_ids
-            .first()
-            .map(|id| id.chars().take(MAX_MESSAGE_ID).collect::<String>());
-        tracing::error!(?subject, ?message_id, reason, "refused data-change event");
-        refusal
-    };
-    let invalid = |reason: &str| refuse(Refusal::InvalidInput(reason.into()), reason);
+    let invalid = |reason: &str| Refusal::InvalidInput(reason.into());
     if message.stream_sequence == 0 {
         return Err(invalid("invalid stream sequence"));
     }
@@ -308,15 +289,13 @@ async fn data_change(
             AdmissionFailure::Storage(source)
                 if source.type_ == wamn_plugin::run_store::LeaseErrorType::Contract =>
             {
-                invalid(&source.to_string())
+                invalid("invalid stored workflow contract")
             }
             _ => Refusal::from(error),
         })?;
     match result {
         Some(Admission::Leased(run)) => Ok(Some(*run)),
-        Some(Admission::Conflict) => {
-            Err(refuse(Refusal::IdempotencyConflict, "idempotency conflict"))
-        }
+        Some(Admission::Conflict) => Err(Refusal::IdempotencyConflict),
         Some(Admission::Existing(_)) | None => Ok(None),
     }
 }
@@ -538,14 +517,25 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
     async fn admit_data_change(
         accessor: &Accessor<T, Self>,
         message: wit_run::DataChange,
-    ) -> WasmResult<Result<Option<wit_run::LeasedRun>, Refusal>> {
+    ) -> WasmResult<Result<Option<wit_run::LeasedRun>, wit_run::Rejection>> {
+        let reject = |temporary| {
+            delivery::reject(
+                message.delivery_count,
+                temporary,
+                &message.workflow_id,
+                &message.subject,
+                &message.message_ids,
+            )
+        };
+        if message.delivery_count > delivery::MAX_DELIVERIES {
+            return Ok(Err(reject(false)));
+        }
         let (plugin, workload) = match service(accessor)? {
             Ok(service) => service,
-            Err(error) => return Ok(Err(error)),
+            Err(error) => return Ok(Err(reject(matches!(error, Refusal::Unavailable)))),
         };
         if plugin.drain.is_draining() {
-            // The consumer leaves a temporary refusal unacknowledged for redelivery.
-            return Ok(Err(Refusal::Unavailable));
+            return Ok(Err(reject(true)));
         }
         Ok(data_change(
             &plugin.database,
@@ -555,7 +545,28 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             &message,
         )
         .await
-        .map(|run| run.map(|run| run.issue(&workload))))
+        .map(|run| run.map(|run| run.issue(&workload)))
+        .map_err(|error| reject(matches!(error, Refusal::Unavailable))))
+    }
+
+    fn handler_consumers(
+        accessor: &Accessor<T, Self>,
+    ) -> impl Future<Output = WasmResult<Result<Vec<wit_run::HandlerConsumer>, Refusal>>> + Send
+    {
+        std::future::ready(service(accessor).map(|binding| binding.map(|_| Vec::new())))
+    }
+
+    fn handle_event(
+        _accessor: &Accessor<T, Self>,
+        message: wit_run::HandlerMessage,
+    ) -> impl Future<Output = WasmResult<Result<(), wit_run::Rejection>>> + Send {
+        std::future::ready(Ok(Err(delivery::reject(
+            message.delivery_count,
+            false,
+            &message.consumer,
+            &message.subject,
+            &message.message_ids,
+        ))))
     }
 
     async fn take_expired(
@@ -727,6 +738,7 @@ mod tests {
             body: serde_json::to_vec(event)?,
             message_ids: vec!["cdc:billing:dev:1:1:42:0".into()],
             stream_sequence: 1,
+            delivery_count: 1,
         })
     }
 

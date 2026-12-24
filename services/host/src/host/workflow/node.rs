@@ -72,9 +72,9 @@ impl Workflow {
         let config: BTreeMap<CanonicalName, serde_json::Value> =
             serde_json::from_str(&request.config_json)
                 .map_err(|error| invalid("invalid-node-config", error.to_string()))?;
-        if !workload.app.components.iter().any(|component| {
-            component.name == request.sibling && component.operations.contains_key(&operation)
-        }) {
+        if wamn_app::app_config::workflow_call(&workload.app, &request.sibling, &operation)
+            .is_none()
+        {
             return Err(terminal(
                 "unresolvable-name",
                 "the sibling does not export this operation",

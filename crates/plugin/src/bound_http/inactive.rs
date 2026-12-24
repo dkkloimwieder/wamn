@@ -139,6 +139,7 @@ fn probe_app(
             operations: [(
                 operation,
                 AppOperation {
+                    handler: None,
                     component: "probe".into(),
                     public: true,
                     host_transaction: false,

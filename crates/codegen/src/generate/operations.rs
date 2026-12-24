@@ -193,6 +193,7 @@ pub(super) fn compile_custom<'a>(
     let mut refusals: BTreeMap<_, _> = operation
         .errors
         .iter()
+        .flatten()
         .map(|literal| {
             (
                 literal.clone(),

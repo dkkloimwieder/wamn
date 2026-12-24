@@ -5,6 +5,7 @@ pub mod canonical_name;
 pub mod changes;
 pub mod client_package_name;
 mod component_declaration;
+pub mod event_topic;
 pub mod local_operation;
 pub mod manifest;
 mod operation_type;

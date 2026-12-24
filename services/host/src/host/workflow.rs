@@ -2,6 +2,7 @@
 
 mod admission;
 mod broker;
+mod delivery;
 mod entry;
 pub(super) mod lifecycle;
 mod node;
