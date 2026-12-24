@@ -17,9 +17,11 @@ impl Broker {
         workload: &Workload,
         workflow_id: &CanonicalName,
     ) -> anyhow::Result<Consumer> {
+        let app = &workload.app;
         self.named(
             workload,
-            wamn_registry::resource_names::workflow_event_consumer(&workload.app.app, workflow_id),
+            wamn_registry::name::stream_name(&app.org, &app.project, &app.env),
+            wamn_registry::resource_names::workflow_event_consumer(&app.app, workflow_id),
         )
         .await
     }
@@ -27,6 +29,7 @@ impl Broker {
     pub(super) async fn named(
         &self,
         workload: &Workload,
+        stream: String,
         name: String,
     ) -> anyhow::Result<Consumer> {
         let app = &workload.app;
@@ -35,7 +38,7 @@ impl Broker {
         })?;
         Ok(Consumer {
             context: Arc::clone(context),
-            stream: wamn_registry::name::stream_name(&app.org, &app.project, &app.env),
+            stream,
             name,
         })
     }

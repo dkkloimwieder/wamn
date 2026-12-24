@@ -45,11 +45,17 @@ interface run {
     consumer: string,
   }
 
+  /// A repeated name gives one record for each value.
+  record header {
+    name: string,
+    value: string,
+  }
+
   record handler-message {
     consumer: string,
     subject: string,
     body: list<u8>,
-    message-ids: list<string>,
+    headers: list<header>,
     delivery-count: u64,
   }
 

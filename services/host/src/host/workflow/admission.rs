@@ -536,13 +536,14 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
         accessor: &Accessor<T, Self>,
         message: wit_run::HandlerMessage,
     ) -> WasmResult<Result<(), wit_run::Rejection>> {
+        let headers = delivery::Headers::from(message.headers);
         let reject = |target: &str, failure| {
             delivery::reject(
                 message.delivery_count,
                 &failure,
                 target,
                 &message.subject,
-                &message.message_ids,
+                &headers.message_ids,
             )
         };
         let (plugin, workload) = match delivery::start(message.delivery_count, service(accessor)?) {
@@ -562,7 +563,7 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
                 &workload,
                 &subscription,
                 &message.subject,
-                &message.message_ids,
+                &headers,
                 message.body,
             )
             .await
@@ -694,7 +695,7 @@ fn lease(service: BoundService, handle: &str) -> Result<LeasedAuthority, Refusal
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
     use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider};
@@ -719,7 +720,7 @@ mod tests {
         )))
     }
 
-    fn event_app() -> anyhow::Result<wamn_app::app_config::AppConfig> {
+    pub(in super::super) fn event_app() -> anyhow::Result<wamn_app::app_config::AppConfig> {
         Ok(wamn_app::app_config::AppConfig {
             org: "acme".parse()?,
             project: "billing".parse()?,

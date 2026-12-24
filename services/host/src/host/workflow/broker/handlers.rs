@@ -7,10 +7,14 @@ use std::time::Duration;
 use anyhow::Context as _;
 use async_nats::jetstream::{self, consumer::PullConsumer};
 use futures_util::StreamExt as _;
+use opentelemetry::propagation::TextMapPropagator as _;
+use opentelemetry::trace::{TraceContextExt as _, TraceId, TracerProvider as _};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use serde_json::json;
 use wamn_app::app_config::{APP_CONFIG, AppConfig};
 use wamn_env::app_chart::plan;
 use wamn_identity_protocol::{WORKFLOW_USER_NAME, workload_role::WorkloadRoleFamily};
+use wamn_package::event_topic::EventSource;
 use wamn_test_infrastructure::{containers, database, identity};
 use wash_runtime::host::{HostApi, HostBuilder};
 use wash_runtime::plugin::{
@@ -80,8 +84,17 @@ fn fixture(name: &str) -> anyhow::Result<Fixture> {
         &[],
         "",
     )?;
-    let config: HashMap<String, String> = serde_json::from_value(role.config.into())?;
-    let app: AppConfig = serde_json::from_str(&config[APP_CONFIG])?;
+    let mut config: HashMap<String, String> = serde_json::from_value(role.config.into())?;
+    let mut app: AppConfig = serde_json::from_str(&config[APP_CONFIG])?;
+    app.components
+        .iter_mut()
+        .flat_map(|component| component.operations.values_mut())
+        .filter_map(|operation| operation.handler.as_mut())
+        .find(|handler| handler.operation.as_str() == "events.track")
+        .context("tracking handler")?
+        .topics
+        .push("platform_fixture.notice.*".parse()?);
+    config.insert(APP_CONFIG.into(), serde_json::to_string(&app)?);
     components.push(Component {
         name: wamn_registry::resource_names::INGRESS_COMPONENT.into(),
         bytes: std::fs::read(input("WAMN_INGRESS_COMPONENT")?)?.into(),
@@ -127,7 +140,7 @@ async fn host(
     db: &database::Project,
     server: &str,
     broker: &jetstream::Context,
-    stream: &str,
+    streams: &str,
 ) -> anyhow::Result<Arc<wash_runtime::host::Host>> {
     let pools = Arc::new(database::local_store(db)?);
     let postgres = Arc::new(wamn_plugin::OperationHost::new(
@@ -156,8 +169,8 @@ async fn host(
         "workflow",
         [
             ("servers", server),
-            ("stream-allow", stream),
-            ("subject-allow", "evt.>"),
+            ("stream-allow", streams),
+            ("subject-allow", "evt.>,topic.>"),
         ]
         .into_iter()
         .collect(),
@@ -237,6 +250,52 @@ async fn publish(
     Ok(ack.sequence)
 }
 
+async fn publish_topic(
+    broker: &jetstream::Context,
+    message: &[(&str, &str)],
+) -> anyhow::Result<u64> {
+    let mut headers = async_nats::HeaderMap::new();
+    for (name, value) in message {
+        headers.insert(*name, *value);
+    }
+    let ack = broker
+        .publish_with_headers(
+            "topic.acme.dev.billing.first.platform_fixture.notice.done",
+            headers,
+            r#"{"new":{"label":"ok"}}"#.into(),
+        )
+        .await?
+        .await?;
+    Ok(ack.sequence)
+}
+
+fn trace_id(traceparent: &str) -> TraceId {
+    let headers = HashMap::from([("traceparent".to_owned(), traceparent.to_owned())]);
+    TraceContextPropagator::new()
+        .extract(&headers)
+        .span()
+        .span_context()
+        .trace_id()
+}
+
+/// Read the host's transaction messages since the last read.
+async fn transaction_messages(
+    admin: &mut sqlx::PgConnection,
+) -> anyhow::Result<Vec<wamn_event::TransactionMessage>> {
+    let messages: Vec<String> = sqlx::query_scalar(
+        "SELECT split_part(data,'content:',2)
+        FROM pg_logical_slot_get_changes('metadata',NULL,NULL)
+        WHERE starts_with(data,'message: transactional: 1 prefix: ' || $1 || ',')",
+    )
+    .bind(wamn_event::TRANSACTION_MESSAGE)
+    .fetch_all(admin)
+    .await?;
+    messages
+        .iter()
+        .map(|body| Ok(serde_json::from_str(body)?))
+        .collect()
+}
+
 async fn settled(consumer: &PullConsumer, sequence: u64) -> anyhow::Result<u64> {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut poll = tokio::time::interval(Duration::from_millis(10));
@@ -273,8 +332,15 @@ async fn handler_delivery() -> anyhow::Result<()> {
     // interest. Keep a second dispatcher alive so delivery tests on other
     // threads cannot disable these events for this subscriber.
     let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(Attempts(send)));
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+    let tracer = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .build()
+        .tracer("handler-test");
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(Attempts(send))
+            .with(tracing_opentelemetry::layer().with_tracer(tracer)),
+    );
     let Fixture { app, request } = fixture("first")?;
     let db = database::project().await?;
     let mut admin = db.admin().await?;
@@ -327,7 +393,24 @@ async fn handler_delivery() -> anyhow::Result<()> {
             ..Default::default()
         })
         .await?;
-    let host = host(&db, server.url(), &broker, &name).await?;
+    // The limits of a Topic stream equal the limits of the source stream.
+    let topics = wamn_registry::name::topic_stream_name(&app.org, &app.project, &app.env);
+    broker
+        .create_stream(jetstream::stream::Config {
+            name: topics.clone(),
+            subjects: vec![wamn_registry::name::topic_stream_subjects(
+                &app.org,
+                &app.project,
+                &app.env,
+            )],
+            duplicate_window: Duration::from_millis(100),
+            ..wamn_broker::events::source_stream_config(
+                &wamn_registry::Triple::new(app.org.clone(), app.env.clone(), app.project.clone()),
+                std::num::NonZeroU32::MIN,
+            )
+        })
+        .await?;
+    let host = host(&db, server.url(), &broker, &format!("{name},{topics}")).await?;
     let track = subscriptions(&app)
         .find(|sub| sub.handler.operation.as_str() == "events.track")
         .context("tracking subscription")?;
@@ -404,18 +487,10 @@ async fn handler_delivery() -> anyhow::Result<()> {
     assert_eq!(settled(&other, first).await?, 1);
     assert_eq!(settled(&consumer, first).await?, 33);
     assert_eq!(rows(&mut observer).await?, 1);
-    let messages: Vec<String> = sqlx::query_scalar(
-        "SELECT split_part(data,'content:',2)
-        FROM pg_logical_slot_get_changes('metadata',NULL,NULL)
-        WHERE starts_with(data,'message: transactional: 1 prefix: ' || $1 || ',')",
-    )
-    .bind(wamn_event::TRANSACTION_MESSAGE)
-    .fetch_all(&mut admin)
-    .await?;
-    let [body] = messages.as_slice() else {
+    let messages = transaction_messages(&mut admin).await?;
+    let [metadata] = messages.as_slice() else {
         anyhow::bail!("expected one transaction message")
     };
-    let metadata: wamn_event::TransactionMessage = serde_json::from_str(body)?;
     assert_eq!(metadata.user, Some(user));
     assert_eq!(metadata.depth, 16);
     let again = tokio::time::timeout(Duration::from_secs(3), async {
@@ -554,5 +629,63 @@ async fn handler_delivery() -> anyhow::Result<()> {
             assert!(!attempt.contains(value), "{fail}: {attempt:?}");
         }
     }
+
+    let notice = subscriptions(&app)
+        .find(|sub| matches!(sub.topic.source, EventSource::Topic(_)))
+        .context("notice subscription")?;
+    wait_for_pulls(&broker, &topics, &notice.name).await?;
+    let consumer: PullConsumer = broker
+        .get_consumer_from_stream(&notice.name, &topics)
+        .await?;
+    let stored = rows(&mut observer).await?;
+    transaction_messages(&mut admin).await?;
+    let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let headers = [
+        ("Nats-Msg-Id", "notice-1"),
+        ("wamn-depth", "15"),
+        ("traceparent", traceparent),
+    ];
+    let first = publish_topic(&broker, &headers).await?;
+    assert_eq!(settled(&consumer, first).await?, 1);
+    let message_id: String = sqlx::query_scalar(
+        "SELECT message_id FROM inventory.counter_event ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(message_id, "notice-1");
+    let messages = transaction_messages(&mut admin).await?;
+    let [metadata] = messages.as_slice() else {
+        anyhow::bail!("expected one transaction message")
+    };
+    assert_eq!(metadata.depth, 16);
+    assert_eq!(
+        metadata.traceparent.as_deref().map(trace_id),
+        Some(trace_id(traceparent))
+    );
+
+    let again = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            poll.tick().await;
+            let sequence = publish_topic(&broker, &headers).await?;
+            if sequence > first {
+                return anyhow::Ok(sequence);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(settled(&consumer, again).await?, 2);
+    assert!(logs.is_empty());
+
+    for (headers, attempt) in [
+        (&[("Nats-Msg-Id", "notice-2"), ("wamn-depth", "16")][..], 3),
+        (&[("Nats-Msg-Id", "notice-3")], 4),
+    ] {
+        let sequence = publish_topic(&broker, headers).await?;
+        assert_eq!(settled(&consumer, sequence).await?, attempt);
+        assert_eq!(logs.try_recv()?.0, tracing::Level::ERROR);
+        assert!(logs.is_empty());
+    }
+    assert_eq!(rows(&mut observer).await?, stored + 1);
     Ok(())
 }

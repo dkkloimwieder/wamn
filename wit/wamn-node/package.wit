@@ -151,5 +151,7 @@ interface event {
     app: option<string>,
     subject: string,
     body: string,
+    /// The full name of the received topic, without wildcards.
+    topic: string,
   }
 }

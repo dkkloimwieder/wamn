@@ -7,30 +7,60 @@ use tracing::{Instrument as _, instrument::WithSubscriber as _};
 use wamn_app::ingress::Header;
 use wash_runtime::engine::ctx::ActiveCtx;
 
+struct Headers<'a>(&'a [Header]);
+
+impl opentelemetry::propagation::Extractor for Headers<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case(key))
+            .map(|header| header.value.as_str())
+    }
+    fn keys(&self) -> Vec<&str> {
+        self.0.iter().map(|header| header.name.as_str()).collect()
+    }
+}
+
+fn remote_context(headers: &[Header]) -> opentelemetry::Context {
+    opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.extract(&Headers(headers))
+    })
+}
+
+/// Create the span of one message under the trace context that its headers carry.
+///
+/// Missing, invalid or repeated trace headers leave the span under its local parent.
+pub fn message_span(headers: &[Header], create: impl FnOnce() -> tracing::Span) -> tracing::Span {
+    use opentelemetry::trace::TraceContextExt as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    let repeated = |name: &str| {
+        let named = |header: &&Header| header.name.eq_ignore_ascii_case(name);
+        headers.iter().filter(named).count() > 1
+    };
+    if repeated("traceparent") || repeated("tracestate") {
+        return create();
+    }
+    let parent = remote_context(headers);
+    if !parent.span().span_context().is_valid() {
+        return create();
+    }
+    // The subscriber creates no span below a local span that the sampler refused.
+    // The message has its own trace, so the span starts from the remote context.
+    let _active = parent.clone().attach();
+    let span = create();
+    let _ = span.set_parent(parent);
+    span
+}
+
 /// Capture incoming HTTP trace fields at the authentication import boundary.
 pub fn request_trace(headers: &[Header]) -> InvocationTrace {
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-    struct Headers<'a>(&'a [Header]);
-    impl opentelemetry::propagation::Extractor for Headers<'_> {
-        fn get(&self, key: &str) -> Option<&str> {
-            self.0
-                .iter()
-                .find(|header| header.name.eq_ignore_ascii_case(key))
-                .map(|header| header.value.as_str())
-        }
-        fn keys(&self) -> Vec<&str> {
-            self.0.iter().map(|header| header.name.as_str()).collect()
-        }
-    }
     // The runtime's HTTP span already carries the remote parent. Only use
     // the headers directly if the callback did not inherit a tracing span.
     let has_local_parent = !tracing::Span::current().is_disabled();
     let span = tracing::info_span!("wamn.operation.http");
     if !has_local_parent && !span.is_disabled() {
-        let parent = opentelemetry::global::get_text_map_propagator(|propagator| {
-            propagator.extract(&Headers(headers))
-        });
-        let _ = span.set_parent(parent);
+        let _ = span.set_parent(remote_context(headers));
     }
     span.in_scope(InvocationTrace::capture)
 }

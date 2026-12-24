@@ -15,7 +15,7 @@ use wamn_principal::PrincipalId;
 pub const UNSENT_VALUE: &str = "__wamn_nope";
 /// Prefix of the host's transactional message.
 pub const TRANSACTION_MESSAGE: &str = "wamn.transaction";
-/// An event at this depth starts no workflow run.
+/// An event at this depth starts no workflow run or handler.
 pub const MAX_DEPTH: u32 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
