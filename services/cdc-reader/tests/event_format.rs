@@ -6,7 +6,7 @@ use bytes::Bytes;
 use pg_walstream::CancellationToken;
 use tokio::sync::mpsc;
 use wamn_cdc_reader::replication::ReplicationSource;
-use wamn_event::reader::{EventPublisher, Published, ReaderConfig, drain};
+use wamn_event::reader::{EventPublisher, Published, ReaderConfig, TraceHeader, drain};
 use wamn_event::{
     Envelope, Op, SourceEvent, TRANSACTION_MESSAGE, TransactionMessage, UNSENT_VALUE,
 };
@@ -19,7 +19,7 @@ use wamn_test_infrastructure::{
 struct Events(mpsc::UnboundedSender<Envelope>);
 
 impl EventPublisher for Events {
-    fn payload_limit(&self, _: &str) -> usize {
+    fn payload_limit(&self, _: &str, _: &[TraceHeader]) -> usize {
         1024 * 1024
     }
 
@@ -31,6 +31,7 @@ impl EventPublisher for Events {
         &self,
         _: &str,
         _: &str,
+        _: &[TraceHeader],
         payload: &Bytes,
     ) -> impl Future<Output = Result<Published>> + Send {
         std::future::ready(self.record(payload))

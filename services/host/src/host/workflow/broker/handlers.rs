@@ -379,6 +379,8 @@ pub(super) async fn wait_for_pulls(
     .context("waiting for both apps to pull from the same consumer")?
 }
 
+const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
 async fn publish(
     broker: &jetstream::Context,
     commit_lsn: u64,
@@ -398,6 +400,7 @@ async fn publish(
         format!("cdc:billing:dev:1:1:{commit_lsn}:0")
     };
     headers.insert("Nats-Msg-Id", id);
+    headers.insert("traceparent", TRACEPARENT);
     let ack = broker
         .publish_with_headers(
             format!("evt.acme.dev.billing.platform_fixture.counter.{op}"),
@@ -611,6 +614,10 @@ async fn handler_delivery() -> anyhow::Result<()> {
     };
     assert_eq!(metadata.user, Some(user));
     assert_eq!(metadata.depth, 16);
+    assert_eq!(
+        metadata.traceparent.as_deref().map(trace_id),
+        Some(trace_id(TRACEPARENT))
+    );
     let again = tokio::time::timeout(Duration::from_secs(3), async {
         let mut poll = tokio::time::interval(Duration::from_millis(100));
         loop {
@@ -755,11 +762,10 @@ async fn handler_delivery() -> anyhow::Result<()> {
         .get_consumer_from_stream(&notice.name, &topics)
         .await?;
     transaction_messages(&mut admin).await?;
-    let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
     let headers = [
         ("Nats-Msg-Id", "notice-1"),
         ("wamn-depth", "15"),
-        ("traceparent", traceparent),
+        ("traceparent", TRACEPARENT),
     ];
     let first = publish_topic(&broker, &headers).await?;
     assert_eq!(settled(&consumer, first).await?, 1);
@@ -784,7 +790,7 @@ async fn handler_delivery() -> anyhow::Result<()> {
     assert_eq!(metadata.depth, 16);
     assert_eq!(
         metadata.traceparent.as_deref().map(trace_id),
-        Some(trace_id(traceparent))
+        Some(trace_id(TRACEPARENT))
     );
 
     let again = tokio::time::timeout(Duration::from_secs(3), async {

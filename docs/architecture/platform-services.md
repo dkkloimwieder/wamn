@@ -355,6 +355,10 @@ The reader protects only primary key columns. It considers values from both imag
 It replaces a value only if the marker saves space. It logs the subject, message ID, table, replaced columns and original size.
 If the event still exceeds the limit, the reader stops the session without confirming the commit and retries from the last confirmed position.
 
+The message headers `traceparent` and `tracestate` carry the trace of the write. The reader takes them from the [transaction message](data-access.md#the-write-log).
+It leaves out a missing or invalid value. Without a valid `traceparent` it sends no trace header.
+The headers count toward the broker limit. The reader never replaces a row value to make room for them. If they do not fit, it leaves out `tracestate` first, then `traceparent`.
+
 The stream provides at-least-once delivery within its retention limits. It does not guarantee order.
 Handlers must tolerate duplicates of any age. Use the full event position to identify a repeated change.
 The `identity` object contains the PostgreSQL system ID, timeline, commit position and zero-based row number.
@@ -592,6 +596,7 @@ The host checks the subject and `Nats-Msg-Id` against the declaration and event.
 The handler runs as the workflow user with its declared role in the app that pulled the message.
 The host limits the call to 30 seconds. The handler runs at the incoming depth plus one.
 Its writes carry that depth. Depth 15 runs at 16. An event at depth 16 ends delivery immediately.
+The handler continues the trace that the message headers carry. If the trace headers are missing, repeated or invalid, it still runs, without that trace. A workflow run does not use these headers.
 
 With SQL, one host transaction claims the unversioned operation and message ID in `platform.write_log`, runs the SQL and commits.
 The service acknowledges after commit. A completed claim lets it acknowledge a repeat without running the handler again.
@@ -622,7 +627,7 @@ Deploy cannot tell whether a component publishes the topic. If the source packag
 
 The host needs exactly one `Nats-Msg-Id` header and one valid `wamn-depth` header.
 Delivery ends immediately if one of these headers is missing, repeated or invalid, or if the depth is 16 or more. It also ends for a wrong subject or a body that is not UTF-8.
-The handler runs at `wamn-depth` plus one and continues the trace of the publish call. If the trace headers are missing, repeated or invalid, the handler still runs, without the trace of the publisher.
+The handler runs at `wamn-depth` plus one and continues the trace of the publish call.
 
 If two apps run the same package, either app can run the handler for a message of the other app.
 The app that pulls the message supplies the code and the connections. Its name goes on the rows and topic messages that the handler writes.

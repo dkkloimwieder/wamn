@@ -441,6 +441,7 @@ Before guest SQL, the host emits one transactional `wamn.transaction` message in
 It carries `depth` and, when available, `user`, `app`, `traceparent` and `tracestate`.
 The same batch sets `wamn.transaction_sent` to `1` for this transaction.
 The reader uses the first such message before the rows. Without valid metadata it omits `actor` and sets `depth` to zero.
+It sends a valid trace in the [headers of each event](platform-services.md#events).
 Any database role can emit this record. Never use it to authorize a call.
 
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.

@@ -24,8 +24,8 @@ use wamn_broker::{events::source_stream_config, publisher::JetStreamPublisher};
 use wamn_cdc_reader::replication::ReplicationSource;
 use wamn_envelope::encryption::Envelope;
 use wamn_event::{
-    SourceEvent,
-    reader::{EventPublisher, Published, ReaderConfig},
+    SourceEvent, TRANSACTION_MESSAGE, TransactionMessage,
+    reader::{EventPublisher, Published, ReaderConfig, TraceHeader},
 };
 use wamn_identity::identity::nats as key_store;
 use wamn_identity::nats::{self, Bootstrap, Permissions, SubjectPermission};
