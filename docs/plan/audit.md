@@ -34,7 +34,7 @@ This section is the one order of work for WAMN. It was added on 2026-12-12 at th
 | Outcome of each connection call | A span in a durable trace store (T16, Connection events). | One shared log archive (decisions 8 and 24.4). No SQL table per call. | This audit. |
 | Connection state changes | `platform.connection_event` rows (T16). Built (F, `deploy/sql/project-grants.sql`). | Durable state keeps its transactional owner. | Both agree. |
 | Host shutdown | "Design the fix separately" (T16, X5). | Decision 1. | This audit. |
-| Topic and Data change handlers in application code | W6. | Decision 25. | Data change built on `event-handlers` (`wamn-j9zch`). Topic decided and not built. |
+| Topic and Data change handlers in application code | W6. | Decision 25. | Data change merged 2026-12-24 (`wamn-j9zch`). Topic decided and not built. |
 | Change capture | Earlier text. | Section 27, with the rulings of 2026-12-12. | This audit. |
 | Threat model, T6 to T8 targets, workflow design W1 to W13 | Owns them. | Does not restate them. | Repository plan, as reference. |
 
@@ -151,7 +151,7 @@ Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of 
 
 Epic 8 covers the remaining work in W1 to W13, the workflow calls to the shared logger (decision 8, deliverable 5), durable integration state (decision 24.3), `wamn-6n6uf` and `wamn-gdex`.
 Decisions 17 and 18, including DES-21, merged on 2026-12-23.
-Decision 25 Part 1 builds Data change handlers and limits redelivery on `event-handlers` (`wamn-j9zch`). Part 2 is decided and not built.
+Decision 25 Part 1 merged on 2026-12-24: Data change handlers and the redelivery limit (`wamn-j9zch`). Part 2 is decided and not built.
 
 ### H. Cleanup and records
 
@@ -193,7 +193,7 @@ Method: trace callers, SQL/chart definitions, change history and relevant test a
 | The host stops in the stock order, with no wait for operator stops (2026-12-04). | The order is built. The wait is still there. See decision 1. |
 | Two hosts per environment, the application on every host through `WorkloadDaemonSet`, pending a cluster test (2026-12-04). | `WorkloadDaemonSet`, per-copy release checks and a `host_pods` setting are built; default 1. The cluster test is still pending. See decision 1. |
 | Admin routes move to `mgmt.<org>.<domain>` (2026-12-04). | Done at `b9b103cd5`. `log.read` is served on that origin. See decision 21. |
-| Data change redelivery (decision 25). | Built on `event-handlers` (`wamn-j9zch`). |
+| Data change redelivery (decision 25). | Merged 2026-12-24 (`wamn-j9zch`). |
 | Never assume one pod. More than one pod is possible, never required. | Host and web proxy counts are settings. Control is fixed at 1. See decision 23. |
 | App SQL is trusted inside its own project database (2026-12-10). | Built. No check after each statement and no transaction id test (F, `operation_sql/identity.rs::finish_guest_transaction`). |
 | Caller identity becomes transaction settings; `platform.tx_identity` goes (2026-12-10). | Built. Five transaction settings; the table is dropped (F, `deploy/sql/record-history.sql`). |
@@ -949,7 +949,7 @@ The table holds idempotency claims, not log lines. The rename is done in the sam
 Written names start with the package. Use `<package>.wamn.cdc.<model>.<op>` for Data change and `<package>.<topic>` for Topic.
 Wildcards are allowed only in the operation and the topic part.
 
-**Part 1.** Data change handlers are built on branch `event-handlers` (`wamn-j9zch`).
+**Part 1.** Data change handlers merged on 2026-12-24 (`wamn-j9zch`).
 
 - The subject is `evt.<org>.<env>.<project>.<package>.<model>.<op>`. The package owns the model, even when apps share it.
 - Data change events carry the app and user. Direct SQL has a user and no app.
@@ -1273,7 +1273,7 @@ Section 27 records the capture rulings as well as the no-ordering ruling. Implem
 | 22 | Small items | None. |
 | 23 | Added in the walk | A read of control and the web proxy for two pods. |
 | 24 | Integration structure/state and connection diagnostics | Shared logging replaces SQL logging. Preserve transactional state. The 24.6 platform-table list stands (owner, 2026-12-12). |
-| 25 | Decided 2026-12-23 | Data change handlers built on `event-handlers` (`wamn-j9zch`). Topic decided and not built. |
+| 25 | Decided 2026-12-23 | Data change handlers merged 2026-12-24 (`wamn-j9zch`). Topic decided and not built. |
 | 26 | Operational configuration independent of product builds | Initial scope: DB tuning/input, one consistent resolution, effective config hash and reliable retry. Revision/provenance machinery deferred. Remains outside the current PG19/CDC block. |
 | 27 | CDC ordering dropped; capture by listed tables in the publication, a fixed capture setting, capture for the project's life and PostgreSQL 19 first are settled | Group A of "Plan of work": the run, the owner's ruling on its faults, the capture window test, then the rest of DEP-02; stop and report. No PG18 publication work, new revision framework or workflow change. |
 

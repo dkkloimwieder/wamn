@@ -328,7 +328,7 @@ Data change handlers and workflow admission follow the same [delivery limits](..
 ### W6. Handlers in application code
 
 [Decision 25](audit.md#25-handlers-for-data-change-and-topic-in-application-code) covers both types.
-[Data change handlers](../architecture/platform-services.md#data-change-handlers) are built on `event-handlers`.
+[Data change handlers](../architecture/platform-services.md#data-change-handlers) merged on 2026-12-24.
 Topic handlers are decided and not built. They use `event_handler` with `topics` and `role`.
 Write `<package>.<topic>` with wildcards only in the topic.
 
