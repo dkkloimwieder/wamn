@@ -1,0 +1,22 @@
+package wamn:topic@0.1.0;
+
+/// Messages for the topic handlers of the project.
+interface publisher {
+  /// Why the host refused one message.
+  variant publish-error {
+    /// The text names the broken rule.
+    invalid-topic(string),
+    /// The message, or all messages of the transaction, are over a size limit.
+    too-large,
+    /// A read operation cannot publish.
+    read-operation,
+    /// The host cannot take the message, or it got no acknowledgement in time.
+    unavailable,
+  }
+
+  /// Publish one message under its full name, <package>.<topic>.
+  ///
+  /// In an operation with a transaction, the host sends the message after the commit.
+  /// In another operation, the host sends it now and waits for the acknowledgement.
+  publish: async func(topic: string, body: string) -> result<_, publish-error>;
+}

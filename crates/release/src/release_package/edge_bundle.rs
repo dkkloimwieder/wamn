@@ -252,3 +252,11 @@ fn permissions(manifest: &PackageManifest, path: &Path) -> Result<EdgeGrants> {
     }
     Ok(grants)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_edge_does_not_provide_topics() {
+        assert!(!super::provided("wamn:topic/publisher@0.1.0"));
+    }
+}

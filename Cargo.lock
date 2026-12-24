@@ -7367,6 +7367,7 @@ dependencies = [
  "wamn-authentication",
  "wamn-authority",
  "wamn-blobstore",
+ "wamn-broker",
  "wamn-connection",
  "wamn-connection-type",
  "wamn-digest",

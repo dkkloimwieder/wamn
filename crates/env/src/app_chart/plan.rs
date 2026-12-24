@@ -435,7 +435,10 @@ pub fn host_interfaces<'a>(
             let Some((package, rest)) = import.split_once('/') else {
                 continue;
             };
-            let ambient_or_sql = matches!(package, "wamn:postgres" | "wamn:log" | "wasi:logging");
+            let ambient_or_sql = matches!(
+                package,
+                "wamn:postgres" | "wamn:topic" | "wamn:log" | "wasi:logging"
+            );
             if !ambient_or_sql && !ComponentConnectionType::is_import_package(package) {
                 continue;
             }

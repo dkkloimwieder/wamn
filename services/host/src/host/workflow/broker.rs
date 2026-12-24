@@ -1,27 +1,17 @@
-//! Lazily connect to the environment account with its mounted native workflow credentials.
+//! Consumers of the environment account through the host's native connection.
 
 use anyhow::Context as _;
 use async_nats::jetstream;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use wamn_broker::nats::NativeConnection;
 use wamn_package::canonical_name::CanonicalName;
 
 use super::Workload;
 
-pub(super) struct Broker {
-    server: String,
-    client: OnceCell<Arc<jetstream::Context>>,
-}
+pub(super) struct Broker(pub(super) Arc<NativeConnection>);
 
 impl Broker {
-    pub(super) fn new(server: String) -> Self {
-        Self {
-            server,
-            client: OnceCell::new(),
-        }
-    }
-
     pub(super) async fn consumer(
         &self,
         workload: &Workload,
@@ -40,35 +30,14 @@ impl Broker {
         name: String,
     ) -> anyhow::Result<Consumer> {
         let app = &workload.app;
-        let context = self.client.get_or_try_init(|| self.connect(app)).await?;
+        let context = self.0.context().await.with_context(|| {
+            format!("connect to the workflow broker for {}/{}", app.org, app.env)
+        })?;
         Ok(Consumer {
             context: Arc::clone(context),
             stream: wamn_registry::name::stream_name(&app.org, &app.project, &app.env),
             name,
         })
-    }
-
-    async fn connect(
-        &self,
-        app: &wamn_app::app_config::AppConfig,
-    ) -> anyhow::Result<Arc<jetstream::Context>> {
-        let options = wamn_broker::nats::credentials_options(
-            async_nats::ConnectOptions::new().ignore_discovered_servers(),
-            std::path::Path::new("/etc/wamn/nats/workflow-native/user.creds"),
-        )
-        .await?;
-        let options = wamn_broker::nats::tls_options(
-            options,
-            Some(std::path::Path::new(wamn_broker::nats::CA_FILE)),
-        );
-        let client = wamn_broker::nats::connect(
-            options,
-            &self.server,
-            wamn_broker::nats::InitialConnect::Once,
-        )
-        .await
-        .with_context(|| format!("connect to the workflow broker for {}/{}", app.org, app.env))?;
-        Ok(Arc::new(jetstream::new(client)))
     }
 }
 

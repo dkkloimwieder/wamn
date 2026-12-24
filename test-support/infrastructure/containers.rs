@@ -342,6 +342,22 @@ impl Nats {
         self.url.as_str()
     }
 
+    /// Stop the server's processes. Its connections stay open.
+    ///
+    /// # Errors
+    /// Returns an error if Docker cannot pause the container.
+    pub async fn pause(&self) -> Result<()> {
+        self.container.pause().await.context("pause NATS")
+    }
+
+    /// Continue a paused server.
+    ///
+    /// # Errors
+    /// Returns an error if Docker cannot continue the container.
+    pub async fn unpause(&self) -> Result<()> {
+        self.container.unpause().await.context("unpause NATS")
+    }
+
     /// Client options that require TLS and trust only the server's certificate.
     pub fn connect_options(&self) -> async_nats::ConnectOptions {
         // A test binary links more than one rustls provider, so it names one.

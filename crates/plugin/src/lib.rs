@@ -35,6 +35,8 @@ mod resources;
 pub mod run_store;
 pub mod scope_registry;
 mod status;
+mod topic;
+mod topic_sender;
 mod types;
 pub mod workflow;
 pub mod write_log;
@@ -45,6 +47,7 @@ pub use operation::{EventHandler, HandlerFailure, HandlerFailureType, WorkflowNo
 pub use operation_transaction::{OperationTransaction, PgCommitFailure};
 pub use resources::PgStatementTransaction;
 pub use status::{FailType, RunStatus};
+pub use topic_sender::{HELD_BYTES, TopicSender};
 pub use write_log::WriteLogStore;
 
 mod bindings {
@@ -55,11 +58,16 @@ mod bindings {
             "../../wit/wamn-postgres",
             "../../wit/wamn-node",
             "../../wit/wamn-operation",
+            "../../wit/wamn-topic",
             "../../wit/wasmcloud-blobstore",
             "wit",
         ],
         world: "wamn:host/postgres-plugin@0.1.0",
-        imports: { default: async | trappable | tracing },
+        imports: {
+            // The generated trace event would hold the message body.
+            "wamn:topic/publisher.publish": async | trappable,
+            default: async | trappable | tracing,
+        },
         named_imports: {
             "wamn:postgres/statements": super::NamedStatements,
         },
@@ -156,6 +164,12 @@ impl OperationHost {
                 extract_active_ctx,
             )?;
         }
+        if interfaces.contains("wamn", "topic", &["publisher"]) {
+            bindings::wamn::topic::publisher::add_to_linker::<_, SharedCtx>(
+                linker,
+                extract_active_ctx,
+            )?;
+        }
         if !interfaces.contains("wamn", "postgres", &["statements"]) {
             return Ok(());
         }
@@ -192,6 +206,7 @@ impl HostPlugin for OperationHost {
                 WitInterface::from("wamn:postgres/types@0.4.0"),
                 WitInterface::from("wamn:postgres/statements@0.4.0"),
                 WitInterface::from("wamn:operation/operation@0.1.0"),
+                WitInterface::from("wamn:topic/publisher@0.1.0"),
             ]),
             exports: HashSet::new(),
         }

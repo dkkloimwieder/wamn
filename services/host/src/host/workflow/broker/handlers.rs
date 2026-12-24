@@ -146,14 +146,12 @@ async fn host(
         Arc::clone(&postgres),
         pools,
         Arc::clone(&operations),
-        server.into(),
+        Arc::new(wamn_broker::nats::NativeConnection {
+            server: server.into(),
+            context: tokio::sync::OnceCell::from(Arc::new(broker.clone())),
+        }),
         Arc::default(),
     );
-    workflow
-        .broker
-        .client
-        .set(Arc::new(broker.clone()))
-        .map_err(|_| anyhow::anyhow!("broker already connected"))?;
     let bindings = PluginBindingSet::new(PLUGIN_NATS_ID).with_binding(
         "workflow",
         [

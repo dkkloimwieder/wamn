@@ -3,6 +3,7 @@
 use std::{any::Any, sync::Arc};
 
 use crate::scope_registry::{Authority, validate_context, validate_identity};
+use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::{ReleaseContext, Scope};
@@ -22,6 +23,8 @@ pub struct AuthorizedInvocation {
 pub struct InvocationRequest<'a> {
     pub scope: String,
     pub identity: SessionIdentity,
+    /// The deployed application, absent for a platform call.
+    pub app: Option<Arc<AppConfig>>,
     pub context: Option<Arc<ReleaseContext>>,
     pub caller: Option<AuthenticatedCaller>,
     pub registered_operation: Option<&'a wamn_package::registered_operation::RegisteredOperation>,
@@ -40,6 +43,7 @@ impl AuthorizedInvocation {
         let InvocationRequest {
             scope,
             identity,
+            app,
             context,
             caller,
             registered_operation,
@@ -59,6 +63,7 @@ impl AuthorizedInvocation {
         let principal = identity.user_id;
         let mut authorities: Vec<Box<dyn Any + Send + Sync>> = vec![Box::new(Authority {
             identity,
+            app,
             workflow_run,
             depth,
             read,

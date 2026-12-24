@@ -1,0 +1,370 @@
+//! Published messages from the publish call until the host sends or drops them.
+
+use std::error::Error as _;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_nats::HeaderMap;
+use async_nats::connection::State;
+use async_nats::header::NATS_MESSAGE_ID;
+use async_nats::jetstream::ErrorCode;
+use async_nats::jetstream::context::{PublishError as NatsError, PublishErrorKind};
+use bytes::Bytes;
+use futures_util::StreamExt as _;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
+use wamn_app::app_config::AppConfig;
+use wamn_authority::EffectOutcome;
+use wamn_broker::nats::NativeConnection;
+use wamn_package::event_topic::EventTopic;
+use wamn_registry::AppName;
+
+use super::bindings::wamn::topic::publisher::PublishError;
+use super::operation_sql::CommitFailure;
+
+/// The most bytes of messages that one host holds.
+pub const HELD_BYTES: u32 = 64 << 20;
+/// The most bytes of messages that one transaction holds.
+const TRANSACTION_BYTES: usize = 4 << 20;
+/// Parallel sends for one transaction. A slow message does not stop the others.
+const PARALLEL_SENDS: usize = 64;
+/// The longest wait for the connection and the acknowledgement in one attempt.
+pub(crate) const ATTEMPT_LIMIT: Duration = Duration::from_secs(5);
+/// The wait after the first failed attempt. It doubles after each attempt.
+const FIRST_RETRY: Duration = Duration::from_millis(500);
+/// The host drops a message at this time after the commit.
+const RETRY_LIMIT: Duration = Duration::from_secs(30);
+
+/// One message with its subject and headers.
+pub(crate) struct TopicMessage {
+    pub(crate) id: uuid::Uuid,
+    app: AppName,
+    topic: EventTopic,
+    subject: String,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+// The body and the header values stay out of debug output.
+impl std::fmt::Debug for TopicMessage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TopicMessage")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TopicMessage {
+    /// Build a message with a new ID. `trace` holds the W3C fields of the publish span.
+    pub(crate) fn new(
+        app: &AppConfig,
+        topic: EventTopic,
+        depth: u32,
+        trace: &http::HeaderMap,
+        body: String,
+    ) -> Self {
+        let id = uuid::Uuid::now_v7();
+        let mut headers = HeaderMap::new();
+        headers.insert(NATS_MESSAGE_ID, id.to_string());
+        headers.insert("wamn-depth", depth.to_string());
+        for name in ["traceparent", "tracestate"] {
+            if let Some(value) = trace.get(name).and_then(|value| value.to_str().ok()) {
+                headers.insert(name, value);
+            }
+        }
+        Self {
+            id,
+            subject: wamn_event::topic_subject(&app.org, &app.project, &app.env, &app.app, &topic),
+            app: app.app.clone(),
+            topic,
+            headers,
+            body: body.into(),
+        }
+    }
+
+    /// The bytes that count for the `max_payload` of the server.
+    pub(crate) fn payload_size(&self) -> usize {
+        let headers = self.headers.iter().flat_map(|(name, values)| {
+            values
+                .iter()
+                .map(move |value| (AsRef::<str>::as_ref(name), value.as_str()))
+        });
+        wamn_broker::publisher::header_block_size(headers) + self.body.len()
+    }
+
+    /// The bytes that count for the limits of the transaction and the host.
+    pub(crate) fn size(&self) -> usize {
+        self.subject.len() + self.payload_size()
+    }
+}
+
+/// Sends the messages of all applications on one host.
+#[derive(Debug)]
+pub struct TopicSender {
+    connection: Arc<NativeConnection>,
+    capacity: u32,
+    free: Arc<Semaphore>,
+}
+
+impl TopicSender {
+    /// Hold at most `capacity` bytes of messages, subjects and headers included.
+    pub fn new(connection: Arc<NativeConnection>, capacity: u32) -> Self {
+        Self {
+            connection,
+            capacity,
+            free: Arc::new(Semaphore::new(capacity as usize)),
+        }
+    }
+
+    pub(crate) fn max_payload(&self) -> usize {
+        self.connection.max_payload()
+    }
+
+    /// Take the bytes of `message` until its drop. None means that the host holds too many.
+    pub(crate) fn hold(&self, message: TopicMessage) -> Option<HeldMessage> {
+        let size = u32::try_from(message.size()).ok()?;
+        let bytes = Arc::clone(&self.free).try_acquire_many_owned(size).ok()?;
+        Some(HeldMessage {
+            message,
+            connection: Arc::clone(&self.connection),
+            _bytes: bytes,
+        })
+    }
+
+    /// Wait until the host sent or dropped each message.
+    pub async fn drain(&self) {
+        // The semaphore never closes. The permits return at once.
+        let _ = self.free.acquire_many(self.capacity).await;
+    }
+}
+
+/// A message that uses bytes of the host limit until its drop.
+#[derive(Debug)]
+pub(crate) struct HeldMessage {
+    message: TopicMessage,
+    connection: Arc<NativeConnection>,
+    _bytes: OwnedSemaphorePermit,
+}
+
+impl HeldMessage {
+    /// Make one attempt and wait for the JetStream acknowledgement until `limit`.
+    pub(crate) async fn send(&self, limit: Instant) -> Result<(), SendFailure> {
+        let context = tokio::time::timeout_at(limit, self.connection.context())
+            .await
+            .map_err(|_| SendFailure::NotConnected("connect to NATS timed out".into()))?
+            // The outer context names the failed step. The full error can name the server.
+            .map_err(|error| SendFailure::NotConnected(error.to_string()))?;
+        // The client keeps a publish while it is disconnected and sends it later.
+        if context.client().connection_state() != State::Connected {
+            return Err(SendFailure::NotConnected("NATS is disconnected".into()));
+        }
+        let TopicMessage {
+            subject,
+            headers,
+            body,
+            ..
+        } = &self.message;
+        tokio::time::timeout_at(limit, async {
+            // An acknowledgement of a duplicate is also success.
+            context
+                .publish_with_headers(subject.clone(), headers.clone(), body.clone())
+                .await?
+                .await
+        })
+        .await
+        .map_err(|_| SendFailure::NoAcknowledgement)?
+        .map(drop)
+        .map_err(|error| SendFailure::from(&error))
+    }
+}
+
+/// Why one attempt failed.
+#[derive(Debug)]
+pub(crate) enum SendFailure {
+    NotConnected(String),
+    NoStream,
+    Refused(ErrorCode),
+    NoAcknowledgement,
+    HostStopped,
+}
+
+impl From<&NatsError> for SendFailure {
+    fn from(error: &NatsError) -> Self {
+        let refusal = error
+            .source()
+            .and_then(|source| source.downcast_ref::<async_nats::jetstream::Error>());
+        match (refusal, error.kind()) {
+            (Some(refusal), _) => Self::Refused(refusal.error_code()),
+            (None, PublishErrorKind::StreamNotFound) => Self::NoStream,
+            _ => Self::NoAcknowledgement,
+        }
+    }
+}
+
+impl std::fmt::Display for SendFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConnected(step) => formatter.write_str(step),
+            Self::NoStream => formatter.write_str("no stream takes the subject"),
+            Self::Refused(code) => write!(formatter, "JetStream error {}", code.0),
+            Self::NoAcknowledgement => formatter.write_str("no acknowledgement"),
+            Self::HostStopped => formatter.write_str("the host stopped"),
+        }
+    }
+}
+
+impl std::error::Error for SendFailure {}
+
+impl SendFailure {
+    pub(crate) fn outcome(&self) -> EffectOutcome {
+        match self {
+            Self::NotConnected(_) => EffectOutcome::RefusedBeforeDispatch,
+            Self::NoStream | Self::Refused(_) => EffectOutcome::Responded,
+            Self::NoAcknowledgement => EffectOutcome::Timeout,
+            Self::HostStopped => EffectOutcome::Cancelled,
+        }
+    }
+}
+
+/// The messages of one open transaction. None after the commit starts.
+#[derive(Debug)]
+pub(crate) struct TopicQueue(Mutex<Option<Queued>>);
+
+#[derive(Debug, Default)]
+struct Queued {
+    messages: Vec<HeldMessage>,
+    bytes: usize,
+}
+
+impl Default for TopicQueue {
+    fn default() -> Self {
+        Self(Mutex::new(Some(Queued::default())))
+    }
+}
+
+impl TopicQueue {
+    pub(crate) fn push(
+        &self,
+        message: TopicMessage,
+        sender: &TopicSender,
+    ) -> Result<(), PublishError> {
+        let mut queued = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let queued = queued.as_mut().ok_or(PublishError::Unavailable)?;
+        let bytes = queued.bytes + message.size();
+        if bytes > TRANSACTION_BYTES {
+            return Err(PublishError::TooLarge);
+        }
+        let held = sender.hold(message).ok_or(PublishError::Unavailable)?;
+        queued.messages.push(held);
+        queued.bytes = bytes;
+        Ok(())
+    }
+
+    /// Refuse more messages and take the queued ones for the commit.
+    pub(crate) fn close(&self) -> CommitMessages {
+        let queued = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        CommitMessages(queued.unwrap_or_default().messages)
+    }
+}
+
+/// The messages of a commit without a known outcome. A drop logs that they are lost.
+#[derive(Debug)]
+pub(crate) struct CommitMessages(Vec<HeldMessage>);
+
+impl CommitMessages {
+    /// Send the messages after a commit and drop them after a rollback.
+    pub(crate) fn settle(mut self, result: &Result<(), CommitFailure>) {
+        match result {
+            Ok(()) => send_committed(std::mem::take(&mut self.0)),
+            Err(CommitFailure::RolledBack(_)) => self.0.clear(),
+            Err(CommitFailure::Uncertain(_)) => {}
+        }
+    }
+}
+
+impl Drop for CommitMessages {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let ids: Vec<_> = self.0.iter().map(|held| held.message.id).collect();
+            tracing::error!(
+                message_ids = ?ids,
+                "topic messages not sent because the commit outcome is unknown"
+            );
+        }
+    }
+}
+
+/// Send in a task that does not depend on the request.
+fn send_committed(messages: Vec<HeldMessage>) {
+    if messages.is_empty() {
+        return;
+    }
+    let committed = Instant::now();
+    let messages: Vec<_> = messages.into_iter().map(Unsent::new).collect();
+    // The bytes of the messages track the task. `drain` waits for them.
+    tokio::spawn(
+        futures_util::stream::iter(messages)
+            .for_each_concurrent(PARALLEL_SENDS, move |message| message.send(committed)),
+    );
+}
+
+/// A committed message. A drop before its acknowledgement logs that it is lost.
+struct Unsent {
+    held: HeldMessage,
+    cause: Option<SendFailure>,
+}
+
+impl Unsent {
+    fn new(held: HeldMessage) -> Self {
+        Self {
+            held,
+            cause: Some(SendFailure::HostStopped),
+        }
+    }
+
+    async fn send(mut self, committed: Instant) {
+        self.cause = retry(committed, |limit| self.held.send(limit)).await.err();
+    }
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        if let Some(cause) = &self.cause {
+            let message = &self.held.message;
+            tracing::error!(
+                app = %message.app,
+                topic = %message.topic,
+                message_id = %message.id,
+                %cause,
+                "topic message lost"
+            );
+        }
+    }
+}
+
+/// Repeat `attempt` until it succeeds or the retry limit ends. Give the last failure.
+async fn retry<F>(
+    committed: Instant,
+    mut attempt: impl FnMut(Instant) -> F,
+) -> Result<(), SendFailure>
+where
+    F: Future<Output = Result<(), SendFailure>>,
+{
+    let end = committed + RETRY_LIMIT;
+    let mut wait = FIRST_RETRY;
+    loop {
+        let result = attempt((Instant::now() + ATTEMPT_LIMIT).min(end)).await;
+        if result.is_ok() {
+            return result;
+        }
+        tokio::time::sleep_until((Instant::now() + wait).min(end)).await;
+        if Instant::now() >= end {
+            return result;
+        }
+        wait *= 2;
+    }
+}
+
+#[cfg(test)]
+mod tests;

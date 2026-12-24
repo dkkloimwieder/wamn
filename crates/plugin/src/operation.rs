@@ -181,6 +181,7 @@ impl OpenOperation {
             .scopes
             .update_existing::<crate::scope_registry::Authority, _>(self.scope(), |record| {
                 record.identity = SessionIdentity::default();
+                record.app = None;
                 record.workflow_run = None;
                 record.depth = 0;
                 record.read = false;
@@ -775,6 +776,7 @@ fn authorize_entry(
             context: facts.context.as_ref().map(Arc::clone),
             scope: wamn_engine::operation::next_scope(workload).into_string(),
             identity,
+            app: Some(Arc::clone(&facts.app)),
             caller: caller.cloned(),
             registered_operation: grant.as_ref(),
             workflow_run: Some(delivery),
@@ -1116,6 +1118,7 @@ impl OperationWorkload {
             InvocationRequest {
                 scope: wamn_engine::operation::next_scope(ingress).into_string(),
                 identity,
+                app: Some(Arc::clone(&self.app)),
                 caller: Some(request.caller),
                 context: self.context.as_ref().map(Arc::clone),
                 registered_operation: request.grant,

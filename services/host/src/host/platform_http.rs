@@ -230,7 +230,10 @@ mod tests {
             postgres,
             pools,
             operations,
-            "nats://nats.example.com:4222".to_owned(),
+            Arc::new(wamn_broker::nats::NativeConnection {
+                server: "nats://nats.example.com:4222".to_owned(),
+                context: tokio::sync::OnceCell::new(),
+            }),
             Arc::default(),
         ));
         let (_stop, stopping) = tokio::sync::watch::channel(false);

@@ -77,12 +77,17 @@ fn capacity_refusal(error: &anyhow::Error) -> bool {
     )
 }
 
-// HPUB counts the protocol header block as part of max_payload.
 fn header_size(id: &str) -> usize {
+    header_block_size([(AsRef::<str>::as_ref(&NATS_MESSAGE_ID), id)])
+}
+
+/// The size of the protocol header block. HPUB counts it as part of `max_payload`.
+pub fn header_block_size<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> usize {
     b"NATS/1.0\r\n\r\n".len()
-        + AsRef::<str>::as_ref(&NATS_MESSAGE_ID).len()
-        + b": \r\n".len()
-        + id.len()
+        + headers
+            .into_iter()
+            .map(|(name, value)| name.len() + b": \r\n".len() + value.len())
+            .sum::<usize>()
 }
 
 #[cfg(test)]

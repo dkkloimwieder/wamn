@@ -37,6 +37,7 @@ mod bindings {
             "../../wit/wamn-postgres",
             "../../wit/wamn-node",
             "../../wit/wamn-operation",
+            "../../wit/wamn-topic",
             "../../wit/wasmcloud-blobstore",
             "wit",
         ],

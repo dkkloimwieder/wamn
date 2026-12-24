@@ -1,9 +1,12 @@
 //! Verified TLS and user credentials for broker connections.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context as _;
+use async_nats::jetstream;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use tokio::sync::OnceCell;
 
 pub const CA_FILE: &str = "/etc/wamn/nats-ca/ca.crt";
 pub const CREDENTIALS_KEY: &str = "user.creds";
@@ -126,6 +129,44 @@ pub async fn connect(
         }
     })
     .await
+}
+
+/// The host's connection to the environment account with its mounted native workflow credentials.
+#[derive(Debug)]
+pub struct NativeConnection {
+    pub server: String,
+    /// Empty until the first use. A failed connect leaves it empty.
+    pub context: OnceCell<Arc<jetstream::Context>>,
+}
+
+impl NativeConnection {
+    /// Connect at the first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the credentials or the server are not available.
+    pub async fn context(&self) -> anyhow::Result<&Arc<jetstream::Context>> {
+        self.context
+            .get_or_try_init(async || {
+                let options = credentials_options(
+                    async_nats::ConnectOptions::new().ignore_discovered_servers(),
+                    Path::new("/etc/wamn/nats/workflow-native/user.creds"),
+                )
+                .await?;
+                let options = tls_options(options, Some(Path::new(CA_FILE)));
+                let client = connect(options, &self.server, InitialConnect::Once).await?;
+                Ok(Arc::new(jetstream::new(client)))
+            })
+            .await
+    }
+
+    /// The limit of the server for the header block and the body of one message.
+    /// Before the first connect, this is the default of the NATS server.
+    pub fn max_payload(&self) -> usize {
+        self.context
+            .get()
+            .map_or(1024 * 1024, |context| context.client().max_payload())
+    }
 }
 
 /// Set server TLS trust roots when a CA is supplied.

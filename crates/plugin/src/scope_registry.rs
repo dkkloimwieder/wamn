@@ -1,6 +1,9 @@
 //! Operation identity and transaction authority stored in invocation scopes.
 
+use std::sync::Arc;
+
 use crate::OperationTransaction;
+use wamn_app::app_config::AppConfig;
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::ReleaseContext;
 use wamn_engine::invocation_scope::InvocationScopes;
@@ -29,6 +32,8 @@ pub fn validate_context(
 #[derive(Debug, Default)]
 pub struct Authority {
     pub identity: SessionIdentity,
+    /// The deployed application, absent for a platform call.
+    pub(crate) app: Option<Arc<AppConfig>>,
     pub workflow_run: Option<String>,
     pub depth: u32,
     pub transaction: Option<OperationTransaction>,
