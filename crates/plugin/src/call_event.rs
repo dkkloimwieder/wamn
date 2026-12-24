@@ -49,11 +49,7 @@ impl CallContext {
                 } else {
                     None
                 };
-                (
-                    app,
-                    id.user_id,
-                    record.workflow_run.as_ref().map(|run| run.id.clone()),
-                )
+                (app, id.user_id, record.workflow_run.clone())
             })
             .unwrap_or_default();
 

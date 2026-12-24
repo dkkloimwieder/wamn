@@ -1,6 +1,5 @@
 //! Operation identity and transaction authority stored in invocation scopes.
 
-use crate::invocation::WorkflowRun;
 use crate::{OperationTransaction, PgError};
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::ReleaseContext;
@@ -30,7 +29,8 @@ pub fn validate_context(
 #[derive(Debug, Default)]
 pub struct Authority {
     pub identity: SessionIdentity,
-    pub workflow_run: Option<WorkflowRun>,
+    pub workflow_run: Option<String>,
+    pub depth: u32,
     pub transaction: Option<OperationTransaction>,
     pub wal_position: Option<String>,
     pub(crate) read: bool,
@@ -83,16 +83,11 @@ pub(super) fn project_for(
 
 pub(super) fn current_depth(scopes: &InvocationScopes, component_id: &str) -> u32 {
     scopes
-        .read::<Authority, _>(component_id, |record| {
-            record.workflow_run.as_ref().map_or(0, |run| run.depth)
-        })
+        .read::<Authority, _>(component_id, |record| record.depth)
         .unwrap_or_default()
 }
 
-pub(super) fn current_run_for(
-    scopes: &InvocationScopes,
-    component_id: &str,
-) -> Option<WorkflowRun> {
+pub(super) fn current_run_for(scopes: &InvocationScopes, component_id: &str) -> Option<String> {
     if active_read(scopes, component_id) {
         return None;
     }

@@ -330,3 +330,19 @@ fn source_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Stri
         Err(serde::de::Error::custom("invalid event source name"))
     }
 }
+
+/// The single broker filter of a Data change subscription.
+pub fn filter_subject(
+    org: &wamn_registry::OrgId,
+    project: &wamn_registry::ProjectId,
+    env: &wamn_registry::EnvName,
+    topic: &wamn_package::event_topic::EventTopic,
+) -> String {
+    let op = topic.operation.map_or("*", |op| op.as_str());
+    wamn_registry::name::event_subject(
+        org,
+        project,
+        env,
+        &format!("{}.{}.{op}", topic.package, topic.model.as_str()),
+    )
+}

@@ -30,3 +30,17 @@ pub fn workflow_event_consumer(
     let identity = format!("{}:{app}{workflow_id}", app.as_str().len());
     format!("workflow_{}", hex::encode(sha256(identity.as_bytes())))
 }
+
+/// Apps running the same package compete for one durable per handler topic.
+pub fn handler_event_consumer(
+    package: &wamn_package::PackageName,
+    operation: &wamn_package::local_operation::LocalOperation,
+    topic: &wamn_package::event_topic::EventTopic,
+) -> String {
+    let identity = format!(
+        "{}:{package}{}:{operation}{topic}",
+        package.as_str().len(),
+        operation.as_str().len()
+    );
+    format!("handler_{}", hex::encode(sha256(identity.as_bytes())))
+}

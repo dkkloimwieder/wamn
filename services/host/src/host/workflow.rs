@@ -4,6 +4,7 @@ mod admission;
 mod broker;
 mod delivery;
 mod entry;
+mod handler;
 pub(super) mod lifecycle;
 mod node;
 mod request;

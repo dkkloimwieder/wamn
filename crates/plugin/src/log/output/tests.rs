@@ -158,10 +158,7 @@ fn printed_json_and_current_call_cannot_supply_identity() {
         .update::<crate::scope_registry::Authority, _>("component", |record| {
             record.identity.project_env_key = Some("acme--dev--shop".parse().unwrap());
             record.identity.app = Some("other".parse().unwrap());
-            record.workflow_run = Some(crate::invocation::WorkflowRun {
-                id: "unrelated".into(),
-                depth: 1,
-            });
+            record.workflow_run = Some("unrelated".into());
         });
     let _trace = opentelemetry::Context::new()
         .with_remote_span_context(SpanContext::new(

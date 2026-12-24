@@ -131,10 +131,8 @@ impl Workflow {
                             occurrence: request.occurrence,
                             configuration: Arc::new(config),
                         },
-                        workflow_run: Some(wamn_plugin::invocation::WorkflowRun {
-                            id: authority.delivery.clone(),
-                            depth: authority.depth,
-                        }),
+                        workflow_run: Some(authority.delivery.clone()),
+                        depth: authority.depth,
                     },
                     request.input_json,
                     deadline,

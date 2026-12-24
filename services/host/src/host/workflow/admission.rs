@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
-use wamn_event::{MAX_DEPTH, SourceEvent};
+use wamn_event::SourceEvent;
 use wamn_identity_protocol::PrincipalId;
 use wamn_plugin::operation_sql::executor_write;
 use wamn_plugin::run_store::{
@@ -227,35 +227,9 @@ async fn data_change(
     if message.stream_sequence == 0 {
         return Err(invalid("invalid stream sequence"));
     }
-    let event = SourceEvent::decode(&message.body).map_err(|error| {
-        invalid(&format!(
-            "JSON {:?} at line {}, column {}",
-            error.classify(),
-            error.line(),
-            error.column()
-        ))
-    })?;
+    let (event, source_id) =
+        delivery::verify(app, &message.body, &message.subject, &message.message_ids)?;
     let SourceEvent::Cdc(envelope) = &event;
-    if envelope.depth >= MAX_DEPTH {
-        return Err(invalid("event depth limit reached"));
-    }
-    let [header] = message.message_ids.as_slice() else {
-        return Err(invalid("expected one Nats-Msg-Id"));
-    };
-    let source_id =
-        wamn_event::verified_source_event_id(&app.project, &app.env, envelope, &[header])
-            .ok_or_else(|| invalid("invalid Nats-Msg-Id"))?;
-    if wamn_event::subject(
-        &app.org,
-        &app.project,
-        &app.env,
-        &envelope.package_id,
-        &envelope.entity,
-        envelope.op,
-    ) != message.subject
-    {
-        return Err(invalid("data-change subject disagrees with the envelope"));
-    }
     let write = async |connection: &mut sqlx::PgConnection| {
         let row = stored::data_change(connection, app, &message.workflow_id, envelope).await?;
         let Some(row) = row else { return Ok(None) };
@@ -518,25 +492,19 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
         accessor: &Accessor<T, Self>,
         message: wit_run::DataChange,
     ) -> WasmResult<Result<Option<wit_run::LeasedRun>, wit_run::Rejection>> {
-        let reject = |temporary| {
+        let reject = |failure| {
             delivery::reject(
                 message.delivery_count,
-                temporary,
+                &failure,
                 &message.workflow_id,
                 &message.subject,
                 &message.message_ids,
             )
         };
-        if message.delivery_count > delivery::MAX_DELIVERIES {
-            return Ok(Err(reject(false)));
-        }
-        let (plugin, workload) = match service(accessor)? {
+        let (plugin, workload) = match delivery::start(message.delivery_count, service(accessor)?) {
             Ok(service) => service,
-            Err(error) => return Ok(Err(reject(matches!(error, Refusal::Unavailable)))),
+            Err(error) => return Ok(Err(reject(error))),
         };
-        if plugin.drain.is_draining() {
-            return Ok(Err(reject(true)));
-        }
         Ok(data_change(
             &plugin.database,
             &plugin.drain,
@@ -546,27 +514,54 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
         )
         .await
         .map(|run| run.map(|run| run.issue(&workload)))
-        .map_err(|error| reject(matches!(error, Refusal::Unavailable))))
+        .map_err(reject))
     }
 
-    fn handler_consumers(
+    async fn handler_consumers(
         accessor: &Accessor<T, Self>,
-    ) -> impl Future<Output = WasmResult<Result<Vec<wit_run::HandlerConsumer>, Refusal>>> + Send
-    {
-        std::future::ready(service(accessor).map(|binding| binding.map(|_| Vec::new())))
+    ) -> WasmResult<Result<Vec<wit_run::HandlerConsumer>, Refusal>> {
+        let (plugin, workload) = match service(accessor)? {
+            Ok(service) => service,
+            Err(error) => return Ok(Err(error)),
+        };
+        Ok(Ok(plugin.handler_consumers(&workload).await))
     }
 
-    fn handle_event(
-        _accessor: &Accessor<T, Self>,
+    async fn handle_event(
+        accessor: &Accessor<T, Self>,
         message: wit_run::HandlerMessage,
-    ) -> impl Future<Output = WasmResult<Result<(), wit_run::Rejection>>> + Send {
-        std::future::ready(Ok(Err(delivery::reject(
-            message.delivery_count,
-            false,
-            &message.consumer,
-            &message.subject,
-            &message.message_ids,
-        ))))
+    ) -> WasmResult<Result<(), wit_run::Rejection>> {
+        let reject = |target: &str, failure| {
+            delivery::reject(
+                message.delivery_count,
+                &failure,
+                target,
+                &message.subject,
+                &message.message_ids,
+            )
+        };
+        let (plugin, workload) = match delivery::start(message.delivery_count, service(accessor)?) {
+            Ok(service) => service,
+            Err(error) => return Ok(Err(reject(&message.consumer, error))),
+        };
+        let Some(subscription) =
+            super::handler::subscriptions(&workload.app).find(|item| item.name == message.consumer)
+        else {
+            return Ok(Err(reject(
+                &message.consumer,
+                Refusal::InvalidInput("unknown handler consumer".into()),
+            )));
+        };
+        Ok(plugin
+            .handle_event(
+                &workload,
+                &subscription,
+                &message.subject,
+                &message.message_ids,
+                message.body,
+            )
+            .await
+            .map_err(|failure| reject(subscription.operation.as_str(), failure)))
     }
 
     async fn take_expired(

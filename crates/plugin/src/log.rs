@@ -112,7 +112,7 @@ impl Logger {
                         .as_ref()
                         .map(wamn_registry::ProjectEnvKey::triple),
                     id.app.clone(),
-                    authority.workflow_run.as_ref().map(|run| run.id.clone()),
+                    authority.workflow_run.clone(),
                 )
             })
             .unwrap_or_default();
@@ -357,10 +357,7 @@ mod tests {
             .update::<crate::scope_registry::Authority, _>("call", |record| {
                 record.identity.project_env_key = Some("acme--dev--shop".parse().unwrap());
                 record.identity.app = Some("sales".parse().unwrap());
-                record.workflow_run = Some(crate::invocation::WorkflowRun {
-                    id: "run-1".into(),
-                    depth: 1,
-                });
+                record.workflow_run = Some("run-1".into());
             });
         let (fields, fields_cut) = decode(
             [("app", "fake"), ("data", "[1,true]"), ("data", "null")]

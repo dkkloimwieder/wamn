@@ -178,6 +178,7 @@ pub async fn set_number(
             caller: Some(caller),
             registered_operation: Some(operation),
             workflow_run: None,
+            depth: 0,
             invocation: None,
             read: false,
         },
