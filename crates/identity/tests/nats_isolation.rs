@@ -43,6 +43,9 @@ mod cdc_writer;
 #[path = "nats_isolation/device.rs"]
 mod device;
 
+#[path = "nats_isolation/topic.rs"]
+mod topic;
+
 /// The org that `database::system` provisions.
 const ORG: &str = "acme";
 const SUBJECT: &str = "isolation.probe";

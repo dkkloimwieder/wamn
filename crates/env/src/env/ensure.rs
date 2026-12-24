@@ -209,7 +209,7 @@ pub fn host_project_values(
         "database":connection.database,
         "cluster":name::project_cluster(&connection.database),
         "logins":logins,
-        "stream":name::stream_name(org, project, env),
+        "stream":name::workflow_streams(org, project, env),
     }))
 }
 
@@ -264,7 +264,7 @@ pub fn host_values(
             "data":name::env_nats_secret(org,env,"data"),
             "native":name::env_nats_secret(org,env,"workflow-native"),
             "workflow":{"secret":name::env_nats_secret(org,env,"workflow"), "inbox":workflow_inbox},
-            "subjects":name::env_event_subjects(org, env),
+            "subjects":format!("{},{}", name::env_event_subjects(org, env), name::env_topic_subjects(org, env)),
         },
     });
     if let Some(object_store) = object_store {
@@ -279,7 +279,7 @@ pub fn host_values(
     values
 }
 
-/// Provision the project source stream through its environment account.
+/// Provision the project event streams through its environment account.
 pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyhow::Result<()> {
     let broker = super::broker::job_user(
         platform,

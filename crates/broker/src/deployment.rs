@@ -9,7 +9,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use wamn_registry::Triple;
 
 use crate::{
-    events::source_stream_config,
+    events::{source_stream_config, topic_stream_config},
     nats::{CA_FILE, InitialConnect},
     streams,
 };
@@ -21,7 +21,7 @@ mod nats_member_chart;
 const DEPLOYMENT_TIMEOUT: Duration = Duration::from_secs(30);
 const MEMBER_LOGIN_RETRY_DELAY: Duration = Duration::from_millis(1100);
 
-/// Validate an existing source stream or connect to every NATS member before creating it.
+/// Validate the existing event streams. Connect to every NATS member before creating a missing one.
 pub async fn provision(
     url: &str,
     credentials: &str,
@@ -29,23 +29,25 @@ pub async fn provision(
     nats_members: NonZeroU32,
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + DEPLOYMENT_TIMEOUT;
-    let config = source_stream_config(triple, nats_members);
-    let existing = timeout_at(deadline, async {
+    let missing = timeout_at(deadline, async {
         let broker = admin(url, credentials).await?;
-        let Some(source) = streams::lookup(&broker, &config.name).await? else {
-            return Ok::<_, anyhow::Error>(false);
-        };
-        apply_source_config(&broker, &source.cached_info().config, &config).await?;
-        Ok(true)
+        let mut missing = Vec::new();
+        for config in [
+            source_stream_config(triple, nats_members),
+            topic_stream_config(triple, nats_members),
+        ] {
+            match streams::lookup(&broker, &config.name).await? {
+                Some(stream) => {
+                    apply_config(&broker, &stream.cached_info().config, &config).await?;
+                }
+                None => missing.push(config),
+            }
+        }
+        Ok::<_, anyhow::Error>(missing)
     })
     .await
-    .with_context(|| {
-        format!(
-            "NATS deadline elapsed looking up source stream {}",
-            config.name
-        )
-    })??;
-    if existing {
+    .with_context(|| format!("NATS deadline elapsed looking up event streams of {triple}"))??;
+    if missing.is_empty() {
         return Ok(());
     }
 
@@ -75,19 +77,17 @@ pub async fn provision(
     // Keep each connection open until the request returns so the member keeps the
     // account in memory with JetStream enabled.
     timeout_at(deadline, async {
-        let source = broker
-            .get_or_create_stream(&config)
-            .await
-            .with_context(|| format!("provision source stream {}", config.name))?;
-        apply_source_config(&broker, &source.cached_info().config, &config).await
+        for config in &missing {
+            let stream = broker
+                .get_or_create_stream(config)
+                .await
+                .with_context(|| format!("provision event stream {}", config.name))?;
+            apply_config(&broker, &stream.cached_info().config, config).await?;
+        }
+        Ok(())
     })
     .await
-    .with_context(|| {
-        format!(
-            "NATS deadline elapsed provisioning source stream {}",
-            config.name
-        )
-    })?
+    .with_context(|| format!("NATS deadline elapsed provisioning event streams of {triple}"))?
 }
 
 async fn connect_member<T, F>(
@@ -118,7 +118,7 @@ fn should_retry_member_login(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == async_nats::ConnectErrorKind::AuthorizationViolation)
 }
 
-async fn apply_source_config(
+async fn apply_config(
     broker: &async_nats::jetstream::Context,
     current: &Config,
     expected: &Config,
@@ -128,7 +128,7 @@ async fn apply_source_config(
         let updated = broker
             .update_stream(upgraded)
             .await
-            .context("update CDC source stream")?;
+            .context("update event stream")?;
         streams::validate(expected, &updated.config)?;
     } else {
         streams::validate(expected, current)?;
@@ -175,13 +175,13 @@ fn member_addresses(
     }))
 }
 
-/// Delete the stream and report whether it existed.
-pub async fn remove(url: &str, credentials: &str, stream: &str) -> anyhow::Result<bool> {
+/// Delete the project's event streams and return the names of the deleted streams.
+pub async fn remove(url: &str, credentials: &str, triple: &Triple) -> anyhow::Result<Vec<String>> {
     timeout(DEPLOYMENT_TIMEOUT, async {
-        crate::streams::delete(&admin(url, credentials).await?, stream).await
+        streams::delete_project(&admin(url, credentials).await?, triple).await
     })
     .await
-    .with_context(|| format!("NATS deadline elapsed deleting stream {stream}"))?
+    .with_context(|| format!("NATS deadline elapsed deleting event streams of {triple}"))?
 }
 
 async fn admin(url: &str, credentials: &str) -> anyhow::Result<async_nats::jetstream::Context> {

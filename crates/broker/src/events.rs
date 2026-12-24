@@ -9,27 +9,43 @@ use wamn_registry::{Triple, name};
 /// One event batch holds at most four MiB.
 pub const EVENT_MAX_PULL_BYTES: i64 = 4 * 1024 * 1024;
 
-/// File storage limit in bytes for one project's source stream.
-pub const SOURCE_STREAM_MAX_BYTES: u32 = 256 * 1024 * 1024;
-pub(crate) const SOURCE_EVENT_LIFETIME: Duration = Duration::from_hours(7 * 24);
+/// File storage limit in bytes for each event stream of a project.
+pub const EVENT_STREAM_MAX_BYTES: u32 = 256 * 1024 * 1024;
+pub(crate) const EVENT_LIFETIME: Duration = Duration::from_hours(7 * 24);
 
-/// Declare the source stream with explicit broker defaults.
+/// Declare the source stream.
 pub fn source_stream_config(target: &Triple, nats_members: NonZeroU32) -> stream::Config {
+    let (org, project, env) = (&target.org, &target.project, &target.env);
+    stream_config(
+        name::stream_name(org, project, env),
+        name::stream_subjects(org, project, env),
+        nats_members,
+    )
+}
+
+/// Declare the Topic stream.
+pub fn topic_stream_config(target: &Triple, nats_members: NonZeroU32) -> stream::Config {
+    let (org, project, env) = (&target.org, &target.project, &target.env);
+    stream_config(
+        name::topic_stream_name(org, project, env),
+        name::topic_stream_subjects(org, project, env),
+        nats_members,
+    )
+}
+
+/// Declare one event stream with explicit broker defaults.
+fn stream_config(name: String, subjects: String, nats_members: NonZeroU32) -> stream::Config {
     stream::Config {
-        name: name::stream_name(&target.org, &target.project, &target.env),
-        subjects: vec![name::stream_subjects(
-            &target.org,
-            &target.project,
-            &target.env,
-        )],
+        name,
+        subjects: vec![subjects],
         storage: StorageType::File,
         num_replicas: nats_members.get() as usize,
         retention: RetentionPolicy::Limits,
         duplicate_window: wamn_event::reader::CDC_DUPLICATE_WINDOW,
         max_consumers: -1,
         max_messages: -1,
-        max_bytes: i64::from(SOURCE_STREAM_MAX_BYTES),
-        max_age: SOURCE_EVENT_LIFETIME,
+        max_bytes: i64::from(EVENT_STREAM_MAX_BYTES),
+        max_age: EVENT_LIFETIME,
         discard: stream::DiscardPolicy::Old,
         max_messages_per_subject: -1,
         max_message_size: -1,

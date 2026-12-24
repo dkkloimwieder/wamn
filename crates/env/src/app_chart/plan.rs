@@ -362,14 +362,16 @@ fn nats_interfaces(
     project: &wamn_registry::ProjectId,
     env: &wamn_registry::EnvName,
 ) -> serde_json::Value {
-    let subjects = wamn_registry::name::stream_subjects(org, project, env);
     serde_json::json!({
         "namespace": "wasmcloud",
         "package": "nats",
         "version": NATS_VERSION,
         "name": WORKFLOW_BINDING,
         "interfaces": ["jetstream"],
-        "config": {"stream-allow": wamn_registry::name::stream_name(org, project, env), "subject-allow": subjects},
+        "config": {
+            "stream-allow": wamn_registry::name::workflow_streams(org, project, env),
+            "subject-allow": wamn_registry::name::workflow_subjects(org, project, env),
+        },
     })
 }
 

@@ -256,8 +256,9 @@ async fn remove_capture(
 
     match super::broker::job_user(platform, org, env, UserPurpose::StreamAdmin).await {
         Ok(broker) => {
-            let stream = name::stream_name(org, project, env);
-            if wamn_broker::deployment::remove(&platform.nats_url, &broker, &stream).await? {
+            for stream in
+                wamn_broker::deployment::remove(&platform.nats_url, &broker, triple).await?
+            {
                 lines.push(format!("deleted stream {stream}"));
             }
         }
