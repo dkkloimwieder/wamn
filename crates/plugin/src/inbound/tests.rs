@@ -32,6 +32,7 @@ fn request(state: RequestState) -> InboundRequest {
         components: vec![AppComponent {
             name: "shop".into(),
             package: "shop".parse().unwrap(),
+            base_packages: std::collections::BTreeSet::new(),
             digest: wamn_digest::bytes_sha256(b"shop"),
             connections: vec![],
             schema: None,

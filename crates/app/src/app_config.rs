@@ -1,6 +1,6 @@
 //! Application facts supplied to host plugins through workload configuration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +41,9 @@ pub struct AppComponent {
     /// The sibling component name in the WorkloadDaemonSet.
     pub name: String,
     pub package: wamn_package::PackageName,
+    /// The packages that `package` pins as bases, with the bases of those bases.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub base_packages: BTreeSet<wamn_package::PackageName>,
     pub digest: wamn_digest::Digest,
     pub connections: Vec<AppConnection>,
     /// Absent for a component that declares no SQL.
@@ -52,6 +55,13 @@ pub struct AppComponent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub written_join_order: bool,
     pub operations: BTreeMap<wamn_package::canonical_name::CanonicalName, AppOperation>,
+}
+
+impl AppComponent {
+    /// Whether this component can publish topics of `package`.
+    pub fn can_publish_as(&self, package: &wamn_package::PackageName) -> bool {
+        &self.package == package || self.base_packages.contains(package)
+    }
 }
 
 /// Subscription and execution identity of a private handler.
@@ -203,6 +213,7 @@ mod tests {
                 .map(|(sibling, operations)| AppComponent {
                     name: (*sibling).to_owned(),
                     package: "shop".parse().unwrap(),
+                    base_packages: BTreeSet::new(),
                     digest: wamn_digest::bytes_sha256(sibling.as_bytes()),
                     connections: Vec::new(),
                     schema: None,

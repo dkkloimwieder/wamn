@@ -31,6 +31,7 @@ fn throttled(
         components: vec![AppComponent {
             name: "fixture".into(),
             package: "fixture".parse()?,
+            base_packages: std::collections::BTreeSet::new(),
             digest: wamn_digest::bytes_sha256(b"fixture"),
             connections: Vec::new(),
             schema: None,

@@ -2,7 +2,7 @@
 
 use super::{BTreeMap, PackageManifest, PackageName};
 use anyhow::{Result, ensure};
-use wamn_package::package_schema::captured_models;
+use wamn_package::{event_topic::EventSource, package_schema::captured_models};
 
 // The worker returns only the tail of its log. Repeat missing sources after migrations.
 pub(super) struct Warnings(Vec<String>);
@@ -41,10 +41,12 @@ pub(super) async fn check(
                     warnings.0.push(warning);
                     continue;
                 };
-                ensure!(
-                    captured_models(source).any(|(model, _)| model == &topic.model),
-                    "handler {package}.{name} requires a captured model for {topic}"
-                );
+                if let EventSource::DataChange { model, .. } = &topic.source {
+                    ensure!(
+                        captured_models(source).any(|(name, _)| name == model),
+                        "handler {package}.{name} requires a captured model for {topic}"
+                    );
+                }
             }
         }
     }
@@ -112,6 +114,28 @@ async fn handler_sources_and_roles() -> Result<()> {
     assert!(check(&mut client, &incoming, &installed).await.is_err());
     incoming.get_mut(&source.package.id).unwrap().models.clear();
     assert!(check(&mut client, &incoming, &installed).await.is_err());
+    let mut topic_only = incoming.clone();
+    topic_only
+        .get_mut("sink")
+        .unwrap()
+        .custom_operations
+        .get_mut("events.track")
+        .unwrap()
+        .topics = Some(vec!["source.item.*".parse()?]);
+    assert!(
+        check(&mut client, &topic_only, &BTreeMap::new())
+            .await?
+            .0
+            .is_empty()
+    );
+    topic_only.remove(&source.package.id);
+    assert_eq!(
+        check(&mut client, &topic_only, &BTreeMap::new())
+            .await?
+            .0
+            .len(),
+        1
+    );
     incoming.remove(&source.package.id);
     let role = |incoming: &mut BTreeMap<PackageName, PackageManifest>, name: &str| {
         incoming

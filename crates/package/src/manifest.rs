@@ -1474,8 +1474,9 @@ fn validate_custom_operation_type(
                     return Err(invalid(&format!("has overlapping topic {topic}")));
                 }
                 if topic.package == manifest.package.id
+                    && let crate::event_topic::EventSource::DataChange { model, .. } = &topic.source
                     && !crate::package_schema::captured_models(manifest)
-                        .any(|(name, _)| name == &topic.model)
+                        .any(|(name, _)| name == model)
                 {
                     return Err(invalid(&format!(
                         "requires an owned captured model for {topic}"
@@ -2255,7 +2256,7 @@ mod tests {
             }}, "connections": {}, "components": {"files": {}},
             "custom_operations": {"file.changed": {
                 "type": "event_handler", "visibility": "private", "input": {"fields": []},
-                "role": "reader", "topics": ["files.wamn.cdc.document.*", "other.wamn.cdc.item.update"]
+                "role": "reader", "topics": ["files.wamn.cdc.document.*", "other.wamn.cdc.item.update", "files.shared.>"]
             }}
         });
         let parse = |doc: &serde_json::Value| {
@@ -2279,6 +2280,7 @@ mod tests {
                     "files.wamn.cdc.document.insert"
                 ]),
             ),
+            ("topics", json!(["files.shared.>", "files.*.done"])),
             ("errors", json!(["invalid_input"])),
             ("errors", json!([])),
         ] {

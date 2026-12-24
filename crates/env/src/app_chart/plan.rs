@@ -110,6 +110,7 @@ pub fn roles(
         components.push(AppComponent {
             name,
             package: package_id.clone(),
+            base_packages: base_packages(package_manifests, manifest)?,
             digest: component.descriptor.component_digest,
             connections,
             schema: publication
@@ -163,6 +164,27 @@ pub fn roles(
         integration_components: connection_plan.integrations.into_values().collect(),
         connection_ports: connection_plan.ports,
     })
+}
+
+/// The bases that a package pins, with the bases of those bases.
+fn base_packages(
+    package_manifests: &BTreeMap<PackageName, PackageManifest>,
+    package: &PackageManifest,
+) -> anyhow::Result<BTreeSet<PackageName>> {
+    let mut bases = BTreeSet::new();
+    let mut pending = vec![package];
+    while let Some(manifest) = pending.pop() {
+        for base in manifest.base_dependencies.values() {
+            if bases.insert(base.package.clone()) {
+                pending.push(
+                    package_manifests
+                        .get(&base.package)
+                        .with_context(|| format!("missing base manifest {}", base.package))?,
+                );
+            }
+        }
+    }
+    Ok(bases)
 }
 
 #[derive(Default)]
@@ -693,6 +715,58 @@ mod tests {
             handler.topics[0].to_string(),
             "source_fixture.wamn.cdc.item.*"
         );
+    }
+
+    #[test]
+    fn an_overlay_names_its_bases_and_a_plain_package_writes_no_key() {
+        use serde_json::json;
+        let mut packages = packages(&[component("a", &[], &[])]);
+        let components = |packages: &_| {
+            let role = render(packages, &[]).unwrap();
+            let config: serde_json::Value = serde_json::from_str(
+                role.config[wamn_app::app_config::APP_CONFIG]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            config["components"].clone()
+        };
+        assert!(components(&packages)[0].get("base-packages").is_none());
+
+        let pin = |base: &str| {
+            json!({"base": {
+                "package": base, "version": "1.0.0",
+                "digest": wamn_digest::bytes_sha256(base.as_bytes()), "operations": [],
+            }})
+        };
+        packages.values_mut().next().unwrap().base_dependencies =
+            serde_json::from_value(pin("store_base")).unwrap();
+        for (id, bases) in [
+            ("store_base", pin("store_core")),
+            ("store_core", json!({})),
+            ("unrelated", json!({})),
+        ] {
+            let manifest: PackageManifest = serde_json::from_value(json!({
+                "package": {"id": id, "version": "1.0.0"}, "models": {}, "connections": {},
+                "components": {}, "base_dependencies": bases,
+            }))
+            .unwrap();
+            packages.insert(manifest.package.id.clone(), manifest);
+        }
+        let component: wamn_app::app_config::AppComponent =
+            serde_json::from_value(components(&packages)[0].clone()).unwrap();
+        for (package, allowed) in [
+            ("source_fixture", true),
+            ("store_base", true),
+            ("store_core", true),
+            ("unrelated", false),
+        ] {
+            assert_eq!(
+                component.can_publish_as(&package.parse().unwrap()),
+                allowed,
+                "{package}"
+            );
+        }
     }
 
     #[test]
