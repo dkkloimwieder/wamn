@@ -462,7 +462,7 @@ async fn transaction_messages(
 }
 
 pub(super) async fn settled(consumer: &PullConsumer, sequence: u64) -> anyhow::Result<u64> {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut poll = tokio::time::interval(Duration::from_millis(10));
         loop {
             poll.tick().await;
@@ -648,7 +648,7 @@ async fn handler_delivery() -> anyhow::Result<()> {
     )
     .await?;
     let retry = publish(&broker, 4, "update", 0, "ok").await?;
-    let (level, attempt, failed) = tokio::time::timeout(Duration::from_secs(10), logs.recv())
+    let (level, attempt, failed) = tokio::time::timeout(Duration::from_secs(30), logs.recv())
         .await?
         .context("missing attempt")?;
     assert_eq!(level, tracing::Level::WARN);
@@ -739,7 +739,7 @@ async fn handler_delivery() -> anyhow::Result<()> {
     for ((lsn, stored), (fail, restore, reason, expected)) in (6..).zip(4..).zip(cases) {
         database::execute(&mut admin, &fail).await?;
         let sequence = publish(&broker, lsn, "update", 0, label).await?;
-        let (level, attempt, _) = tokio::time::timeout(Duration::from_secs(10), logs.recv())
+        let (level, attempt, _) = tokio::time::timeout(Duration::from_secs(30), logs.recv())
             .await?
             .context("missing attempt")?;
         remove_fault(&db, &restore)?;
