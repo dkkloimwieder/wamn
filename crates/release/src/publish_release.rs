@@ -696,30 +696,44 @@ mod tests {
 
     /// Resolve the schema of a package in `own_schema` with one base in `base_schema`.
     fn schema_with_base(base_schema: &str, operations: &[&str]) -> anyhow::Result<Option<String>> {
-        let mut manifest = source_manifest();
-        manifest.custom_operations.clear();
-        manifest.internal_relations.clear();
-        let mut base = manifest.clone();
-        base.package.id = "base_package".parse().unwrap();
-        for model in manifest.models.values_mut() {
-            model.schema = "own_schema".parse().unwrap();
+        schema_with_bases(&[("base_package", base_schema, operations)])
+    }
+
+    /// Resolve the schema of a package in `own_schema`. Each member depends on the next base,
+    /// given as its package, its schema and the operations that the dependency lists.
+    fn schema_with_bases(bases: &[(&str, &str, &[&str])]) -> anyhow::Result<Option<String>> {
+        let mut source = source_manifest();
+        source.custom_operations.clear();
+        source.internal_relations.clear();
+        let in_schema = |schema: &str| {
+            let mut manifest = source.clone();
+            for model in manifest.models.values_mut() {
+                model.schema = schema.parse().unwrap();
+            }
+            manifest
+        };
+        let mut manifests = BTreeMap::new();
+        let mut dependencies = BTreeMap::new();
+        for (package, schema, operations) in bases.iter().rev() {
+            let mut base = in_schema(schema);
+            base.package.id = package.parse().unwrap();
+            base.base_dependencies = dependencies;
+            dependencies = BTreeMap::from([(
+                "base".parse().unwrap(),
+                wamn_package::manifest::BaseDependencyRequirement {
+                    package: base.package.id.clone(),
+                    version: base.package.version.clone(),
+                    digest: wamn_digest::bytes_sha256(b"base"),
+                    operations: operations
+                        .iter()
+                        .map(|name| name.parse().unwrap())
+                        .collect(),
+                },
+            )]);
+            manifests.insert(base.package.id.clone(), base);
         }
-        for model in base.models.values_mut() {
-            model.schema = base_schema.parse().unwrap();
-        }
-        manifest.base_dependencies = BTreeMap::from([(
-            "base".parse().unwrap(),
-            wamn_package::manifest::BaseDependencyRequirement {
-                package: base.package.id.clone(),
-                version: base.package.version.clone(),
-                digest: wamn_digest::bytes_sha256(b"base"),
-                operations: operations
-                    .iter()
-                    .map(|name| name.parse().unwrap())
-                    .collect(),
-            },
-        )]);
-        let manifests = BTreeMap::from([(base.package.id.clone(), base)]);
+        let mut manifest = in_schema("own_schema");
+        manifest.base_dependencies = dependencies;
         deploy_runtime_schema(&manifest, &manifests)
     }
 
@@ -735,6 +749,19 @@ mod tests {
             "base_package",
             "base_schema",
         ] {
+            assert!(error.contains(name), "{name} is absent from: {error}");
+        }
+    }
+
+    #[test]
+    fn base_of_a_composed_base_in_another_schema_is_refused() {
+        let error = schema_with_bases(&[
+            ("base_package", "own_schema", &["item.record"]),
+            ("deep_package", "deep_schema", &["item.record"]),
+        ])
+        .unwrap_err()
+        .to_string();
+        for name in ["deep_package", "deep_schema"] {
             assert!(error.contains(name), "{name} is absent from: {error}");
         }
     }
