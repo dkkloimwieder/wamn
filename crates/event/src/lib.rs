@@ -5,6 +5,9 @@ pub mod reader;
 use serde::{Deserialize, Serialize};
 
 pub use wamn_package::RowOperation as Op;
+#[doc(inline)]
+pub use wamn_package::event_topic::valid_subject_token;
+use wamn_package::event_topic::{EventSource, EventTopic};
 use wamn_principal::PrincipalId;
 
 /// The column value was not sent. This implies neither NULL nor a change.
@@ -12,8 +15,10 @@ use wamn_principal::PrincipalId;
 pub const UNSENT_VALUE: &str = "__wamn_nope";
 /// Prefix of the host's transactional message.
 pub const TRANSACTION_MESSAGE: &str = "wamn.transaction";
-/// An event at this depth starts no workflow run.
+/// An event at this depth starts no workflow run or handler.
 pub const MAX_DEPTH: u32 = 16;
+/// The header with the depth of the operation that published a topic message.
+pub const DEPTH_HEADER: &str = "wamn-depth";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,14 +107,6 @@ pub fn subject(
     )
 }
 
-/// Whether a name is one exact broker token.
-pub fn valid_subject_token(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
 /// Return a validated subject token. Callers validate external names at admission.
 pub fn subject_token(raw: &str) -> &str {
     assert!(valid_subject_token(raw), "invalid event subject token");
@@ -135,6 +132,65 @@ mod tests {
             ),
             "evt.acme.dev.app.cat.orders.insert"
         );
+    }
+
+    #[test]
+    fn handler_filters_cover_both_topic_types() {
+        for (topic, filter) in [
+            (
+                "cat.wamn.cdc.orders.insert",
+                "evt.acme.dev.app.cat.orders.insert",
+            ),
+            ("cat.wamn.cdc.orders.*", "evt.acme.dev.app.cat.orders.*"),
+            ("cat.order.*.>", "topic.acme.dev.app.*.cat.order.*.>"),
+        ] {
+            assert_eq!(
+                filter_subject(
+                    &"acme".parse().unwrap(),
+                    &"app".parse().unwrap(),
+                    &"dev".parse().unwrap(),
+                    &topic.parse().unwrap()
+                ),
+                filter
+            );
+        }
+    }
+
+    #[test]
+    fn topic_subjects_round_trip_and_refuse_other_text() {
+        let (org, project, env) = (
+            "acme".parse().unwrap(),
+            "app".parse().unwrap(),
+            "dev".parse().unwrap(),
+        );
+        let expected = TopicSubject {
+            app: "shop-1".parse().unwrap(),
+            topic: "cat.order.done".parse().unwrap(),
+        };
+        let subject = topic_subject(&org, &project, &env, &expected.app, &expected.topic);
+        assert_eq!(subject, "topic.acme.dev.app.shop-1.cat.order.done");
+        assert_eq!(
+            parse_topic_subject(&org, &project, &env, &subject),
+            Some(expected)
+        );
+        for other in [
+            "evt.acme.dev.app.shop-1.cat.order.done",
+            "topic.other.dev.app.shop-1.cat.order.done",
+            "topic.acme.prod.app.shop-1.cat.order.done",
+            "topic.acme.dev.other.shop-1.cat.order.done",
+            "topic.acme.dev.app.*.cat.order.done",
+            "topic.acme.dev.app.shop-1.cat.order.*",
+            "topic.acme.dev.app.shop-1.cat.>",
+            "topic.acme.dev.app.shop-1.cat.wamn.cdc.orders.insert",
+            "topic.acme.dev.app.shop-1.cat",
+            "topic.acme.dev.app.shop-1",
+        ] {
+            assert_eq!(
+                parse_topic_subject(&org, &project, &env, other),
+                None,
+                "{other}"
+            );
+        }
     }
 
     #[test]
@@ -331,18 +387,63 @@ fn source_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Stri
     }
 }
 
-/// The single broker filter of a Data change subscription.
+/// The single broker filter of a handler subscription. A Topic filter selects all apps of the project.
 pub fn filter_subject(
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
     env: &wamn_registry::EnvName,
-    topic: &wamn_package::event_topic::EventTopic,
+    topic: &EventTopic,
 ) -> String {
-    let op = topic.operation.map_or("*", |op| op.as_str());
-    wamn_registry::name::event_subject(
-        org,
-        project,
-        env,
-        &format!("{}.{}.{op}", topic.package, topic.model.as_str()),
+    match &topic.source {
+        EventSource::DataChange { model, operation } => {
+            let op = operation.map_or("*", |op| op.as_str());
+            wamn_registry::name::event_subject(
+                org,
+                project,
+                env,
+                &format!("{}.{model}.{op}", topic.package),
+            )
+        }
+        EventSource::Topic(_) => format!(
+            "{}*.{topic}",
+            wamn_registry::name::topic_prefix(org, project, env)
+        ),
+    }
+}
+
+/// The app and the exact topic of one published message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicSubject {
+    pub app: wamn_registry::AppName,
+    pub topic: EventTopic,
+}
+
+/// The subject of one published message. The topic comes from [`EventTopic::exact_topic`].
+pub fn topic_subject(
+    org: &wamn_registry::OrgId,
+    project: &wamn_registry::ProjectId,
+    env: &wamn_registry::EnvName,
+    app: &wamn_registry::AppName,
+    topic: &EventTopic,
+) -> String {
+    format!(
+        "{}{app}.{topic}",
+        wamn_registry::name::topic_prefix(org, project, env)
     )
+}
+
+/// Read a subject of [`topic_subject`]. Each other text gives None.
+pub fn parse_topic_subject(
+    org: &wamn_registry::OrgId,
+    project: &wamn_registry::ProjectId,
+    env: &wamn_registry::EnvName,
+    subject: &str,
+) -> Option<TopicSubject> {
+    let (app, topic) = subject
+        .strip_prefix(&wamn_registry::name::topic_prefix(org, project, env))?
+        .split_once('.')?;
+    Some(TopicSubject {
+        app: app.parse().ok()?,
+        topic: EventTopic::exact_topic(topic).ok()?,
+    })
 }

@@ -55,7 +55,7 @@ pub struct Platform {
     pub identity_issuer: String,
     /// The shared in-cluster NATS endpoint.
     pub nats_url: String,
-    /// The source stream replica count from the platform chart.
+    /// The replica count of the source and topic streams from the platform chart.
     pub nats_members: NonZeroU32,
     /// Network settings from the platform chart.
     pub workload_network: WorkloadNetwork,

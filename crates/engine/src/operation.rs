@@ -427,12 +427,14 @@ impl Drop for ActiveScope<'_> {
     }
 }
 
-/// The verified Data change passed to a handler export.
+/// The verified event passed to a handler export.
 pub struct EventInput {
     pub message_id: String,
     pub app: Option<String>,
     pub subject: String,
     pub body: String,
+    /// The full name of the received topic, without wildcards.
+    pub topic: String,
 }
 
 impl std::fmt::Debug for EventInput {
@@ -507,6 +509,7 @@ impl GuestCall for HandlerInvocation {
                 ),
                 ("subject".into(), Val::String(input.subject)),
                 ("body".into(), Val::String(input.body)),
+                ("topic".into(), Val::String(input.topic)),
             ])];
             let mut results = [Val::Bool(false)];
             execution

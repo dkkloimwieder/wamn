@@ -239,8 +239,10 @@ pub(super) async fn app(
             component_base,
             chart,
         } => {
-            let (deadline, readiness) = recover_release(platform, &document, &release).await?;
             let packages = Packages::open(platform, digest).await?;
+            // Recovery can change the workload. Refuse the packages first.
+            handler_check::require_event_package(&packages.manifests)?;
+            let (deadline, readiness) = recover_release(platform, &document, &release).await?;
             let registry = platform.packages.repository(component_base).await?;
             for (package, component) in
                 crate::app_chart::plan::published_components(&packages.manifests)

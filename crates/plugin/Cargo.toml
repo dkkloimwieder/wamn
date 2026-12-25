@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys"] }
+async-nats = { workspace = true, features = ["aws-lc-rs", "jetstream", "nkeys"] }
 chrono = { workspace = true, features = ["std"] }
 postgres-protocol.workspace = true
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "chrono", "uuid", "json", "bigdecimal"] }
@@ -35,8 +35,9 @@ opentelemetry = { workspace = true, features = ["metrics", "trace"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["time", "fs", "net", "io-util", "rt", "macros", "sync"] }
 tracing = { workspace = true }
-uuid = { workspace = true, features = ["serde", "v4"] }
+uuid = { workspace = true, features = ["serde", "v4", "v7"] }
 wamn-authority = { workspace = true }
+wamn-broker.workspace = true
 wamn-connection = { workspace = true }
 wamn-connection-type.workspace = true
 wamn-digest = { workspace = true }

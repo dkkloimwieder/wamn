@@ -54,7 +54,7 @@ Each library has one concern.
 | `crates/authority` | `wamn-authority`: shared invocation identity and effect tracing |
 | `crates/postgres` | `wamn-postgres`: connection configuration and transport, migration runner, and transaction identity binding |
 | `crates/role` | `wamn-role`: PostgreSQL role and login names |
-| `crates/plugin` | `wamn-plugin`: host operation transactions, workflow runs, and file catalogue access |
+| `crates/plugin` | `wamn-plugin`: host operation transactions, topic messages, workflow runs, and file catalogue access |
 | `crates/http` | `wamn-http`: authorized outbound HTTP and OAuth |
 | `crates/http-client` | `wamn-http-client`: shared HTTP transport, TLS trust, and request deadlines |
 | `crates/envelope` | `wamn-envelope` owns envelope encryption and the wrapping key interface |
@@ -69,7 +69,7 @@ Each library has one concern.
 | `crates/identity-client` | `wamn-identity-client`: HTTPS client for identity administration |
 | `crates/identity-protocol` | `wamn-identity-protocol`: identity wire types, credential formats, public key documents, and workload role mappings |
 | `crates/principal` | `wamn-principal`: principal identifiers and reserved platform principals |
-| `packages/crates/guest` | `wamn-guest`: guest cursors, pages, scalar conversion, operation SQL, and document numbering |
+| `packages/crates/guest` | `wamn-guest`: guest cursors, pages, scalar conversion, operation SQL, topic messages, and document numbering |
 | `packages/guests/ingress` | HTTP adaptation and JSON invocation of typed application operations |
 | `packages/guests/blob-put` | Palette node that writes one object |
 | `crates/jsonata` | `wamn-jsonata`: expression evaluation for the JSONata guest |

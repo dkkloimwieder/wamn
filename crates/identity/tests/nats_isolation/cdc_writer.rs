@@ -88,14 +88,33 @@ impl Capture {
             self.options.clone().connect(url).await?,
         ))
     }
+}
 
-    async fn insert(&mut self, count: i32) -> Result<()> {
-        sqlx::query("INSERT INTO retry_source SELECT generate_series(1, $1)")
-            .bind(count)
-            .execute(&mut self.admin)
-            .await?;
-        Ok(())
-    }
+const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+const TRACESTATE: &str = "vendor=1";
+
+/// Insert the rows `first` to `last` in one transaction that carries a trace.
+async fn insert(admin: &mut PgConnection, first: i32, last: i32, tracestate: &str) -> Result<()> {
+    let message = TransactionMessage {
+        user: None,
+        app: None,
+        depth: 0,
+        traceparent: Some(TRACEPARENT.into()),
+        tracestate: Some(tracestate.into()),
+    };
+    let mut transaction = sqlx::Connection::begin(admin).await?;
+    sqlx::query("SELECT pg_logical_emit_message(true, $1, $2::text)")
+        .bind(TRANSACTION_MESSAGE)
+        .bind(serde_json::to_string(&message)?)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("INSERT INTO retry_source SELECT generate_series($1, $2)")
+        .bind(first)
+        .bind(last)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 async fn ready(ready: &AtomicBool) {
@@ -158,14 +177,20 @@ struct LostReplies<'a> {
     interrupted: tokio::sync::Notify,
 }
 impl EventPublisher for LostReplies<'_> {
-    fn payload_limit(&self, id: &str) -> usize {
-        self.broker.payload_limit(id)
+    fn payload_limit(&self, id: &str, trace: &[TraceHeader]) -> usize {
+        self.broker.payload_limit(id, trace)
     }
     fn is_payload_error(&self, error: &anyhow::Error) -> bool {
         self.broker.is_payload_error(error)
     }
-    async fn publish(&self, subject: &str, id: &str, payload: &Bytes) -> Result<Published> {
-        let ack = self.broker.publish(subject, id, payload).await?;
+    async fn publish(
+        &self,
+        subject: &str,
+        id: &str,
+        trace: &[TraceHeader],
+        payload: &Bytes,
+    ) -> Result<Published> {
+        let ack = self.broker.publish(subject, id, trace, payload).await?;
         let stored = self.stored.fetch_add(1, Ordering::Relaxed) + 1;
         if stored == ROWS as usize {
             self.interrupted.notify_one();
@@ -180,7 +205,7 @@ impl EventPublisher for LostReplies<'_> {
 async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
     let mut capture = Box::pin(Capture::new(true)).await?;
     let publisher = capture.publisher(&capture.url).await?;
-    capture.insert(ROWS).await?;
+    insert(&mut capture.admin, 1, ROWS, TRACESTATE).await?;
     let before = confirmed(&mut capture.observer).await?;
     let mut input = capture
         .source
@@ -222,7 +247,7 @@ async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
         }
         let mut original = std::collections::HashSet::new();
         let mut replayed = std::collections::HashSet::new();
-        let state = &capture.stream.info().await?.state;
+        let state = capture.stream.info().await?.state.clone();
         for sequence in state.first_sequence..=state.last_sequence {
             let message = capture.stream.get_raw_message(sequence).await?;
             let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
@@ -235,6 +260,10 @@ async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
                 id.as_str(),
                 wamn_event::msg_id(&target.project, &target.env, &event.identity)
             );
+            for (name, value) in [("traceparent", TRACEPARENT), ("tracestate", TRACESTATE)] {
+                let header = message.headers.get(name).context("missing trace header")?;
+                assert_eq!(header.as_str(), value);
+            }
             if sequence <= last_before_restart {
                 original.insert(event.identity);
             } else {
@@ -250,6 +279,19 @@ async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
             identity.row_ordinal = ordinal;
             assert!(original.contains(&identity));
         }
+        // JetStream refuses more than 64 KiB of headers. The event arrives without this one.
+        let long = vec![format!("vendor={}", "x".repeat(200)); 400].join(",");
+        insert(&mut capture.admin, ROWS + 1, ROWS + 1, &long).await?;
+        let last = loop {
+            let last = capture.stream.info().await?.state.last_sequence;
+            if last > state.last_sequence {
+                break last;
+            }
+            sleep(Duration::from_millis(20)).await;
+        };
+        let message = capture.stream.get_raw_message(last).await?;
+        assert!(message.headers.get("traceparent").is_some());
+        assert!(message.headers.get("tracestate").is_none());
         stop.cancel();
         Ok::<(), anyhow::Error>(())
     };

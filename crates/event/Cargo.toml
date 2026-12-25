@@ -9,6 +9,9 @@ license.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+http.workspace = true
+opentelemetry = { workspace = true, features = ["trace"] }
+opentelemetry_sdk = { workspace = true, features = ["trace"] }
 tracing.workspace = true
 tokio = { workspace = true, features = ["macros", "time"] }
 wamn-package.workspace = true

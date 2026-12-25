@@ -7,12 +7,13 @@ use async_nats::jetstream::{
     context::{GetStreamError, GetStreamErrorKind},
     stream::{Config, Stream},
 };
+use wamn_registry::{Triple, name};
 
 pub(crate) async fn lookup(context: &Context, name: &str) -> anyhow::Result<Option<Stream>> {
     match context.get_stream(name).await {
         Ok(stream) => Ok(Some(stream)),
         Err(error) if lookup_requires_members(&error) => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("look up source stream {name}")),
+        Err(error) => Err(error).with_context(|| format!("look up event stream {name}")),
     }
 }
 
@@ -26,24 +27,39 @@ fn lookup_requires_members(error: &GetStreamError) -> bool {
     )
 }
 
-pub(crate) fn validate(source_config: &Config, actual: &Config) -> anyhow::Result<()> {
+pub(crate) fn validate(expected: &Config, actual: &Config) -> anyhow::Result<()> {
     ensure!(
-        source_config.num_replicas == actual.num_replicas,
-        "source stream {} has {} replicas, expected {}",
-        source_config.name,
+        expected.num_replicas == actual.num_replicas,
+        "event stream {} has {} replicas, expected {}",
+        expected.name,
         actual.num_replicas,
-        source_config.num_replicas
+        expected.num_replicas
     );
     ensure!(
-        stream_config_matches(source_config, actual),
-        "source stream {} differs from its complete declaration",
-        source_config.name
+        stream_config_matches(expected, actual),
+        "event stream {} differs from its complete declaration",
+        expected.name
     );
     Ok(())
 }
 
+/// Delete both event streams of a project deployment and return the names of the deleted streams.
+pub async fn delete_project(context: &Context, target: &Triple) -> anyhow::Result<Vec<String>> {
+    let (org, project, env) = (&target.org, &target.project, &target.env);
+    let mut deleted = Vec::new();
+    for stream in [
+        name::stream_name(org, project, env),
+        name::topic_stream_name(org, project, env),
+    ] {
+        if delete(context, &stream).await? {
+            deleted.push(stream);
+        }
+    }
+    Ok(deleted)
+}
+
 /// Delete one stream. An absent stream already satisfies deletion.
-pub async fn delete(context: &Context, name: &str) -> anyhow::Result<bool> {
+async fn delete(context: &Context, name: &str) -> anyhow::Result<bool> {
     match context.delete_stream(name).await {
         Ok(_) => Ok(true),
         Err(error) if matches!(error.kind(), GetStreamErrorKind::JetStream(error) if error.error_code() == ErrorCode::STREAM_NOT_FOUND) => {

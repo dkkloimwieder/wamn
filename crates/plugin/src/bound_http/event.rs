@@ -123,10 +123,7 @@ impl<'a> CallEvent<'a> {
                     && (method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PATCH"))
             };
         if unknown {
-            self.scopes
-                .update_existing::<crate::scope_registry::Authority, _>(self.scope, |record| {
-                    record.http_outcome_unknown = true;
-                });
+            crate::scope_registry::set_outcome_unknown(self.scopes, self.scope);
         }
         let uncertain = if self.edge_level.is_some() {
             unknown

@@ -1,5 +1,6 @@
 pub mod data_access;
 pub mod postgres_statements;
+pub mod topic;
 
 mod logging {
     wit_bindgen::generate!({

@@ -39,7 +39,7 @@ const MIGRATIONS_TITLE: &str = "migrations";
 
 /// The platform packages every package-owned component is admitted with,
 /// beside the packages of its own declared connections.
-const OWNED_PLATFORM_PACKAGES: [&str; 2] = ["wamn:node", "wamn:postgres"];
+const OWNED_PLATFORM_PACKAGES: [&str; 3] = ["wamn:node", "wamn:postgres", "wamn:topic"];
 
 /// One package tree packed into its layers and image manifest.
 #[derive(Debug)]

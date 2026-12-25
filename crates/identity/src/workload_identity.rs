@@ -127,7 +127,11 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
     };
     let (name_prefix, publish) = match &request.purpose {
         UserPurpose::Workflow => ("workflow".into(), workload()),
-        UserPurpose::WorkflowNative => ("workflow-native".into(), workload()),
+        UserPurpose::WorkflowNative => {
+            let mut publish: Vec<_> = workload();
+            publish.push(name::env_topic_subjects(&request.org, &request.env));
+            ("workflow-native".into(), publish)
+        }
         UserPurpose::Cdc { project } => (
             format!("cdc-{project}"),
             vec![name::event_subject(
@@ -279,6 +283,44 @@ mod tests {
         let (_, permissions) = env_permissions(&request, "_INBOX_cdc-test");
         assert_eq!(permissions.pub_.allow, [subjects]);
         assert_eq!(permissions.sub.allow, ["_INBOX_cdc-test.>"]);
+    }
+
+    #[test]
+    fn only_the_native_workflow_user_can_publish_to_topics() {
+        // The match has every purpose, so a new purpose must join the sequence.
+        let purposes =
+            std::iter::successors(Some(UserPurpose::Workflow), |previous| match previous {
+                UserPurpose::Workflow => Some(UserPurpose::WorkflowNative),
+                UserPurpose::WorkflowNative => Some(UserPurpose::Cdc {
+                    project: "billing".parse().unwrap(),
+                }),
+                UserPurpose::Cdc { project } => Some(UserPurpose::Recovery {
+                    project: project.clone(),
+                }),
+                UserPurpose::Recovery { .. } => Some(UserPurpose::StreamAdmin),
+                UserPurpose::StreamAdmin => Some(UserPurpose::HostData),
+                UserPurpose::HostData => None,
+            });
+        for purpose in purposes {
+            let env = mapping();
+            let request = SignUser {
+                org: env.org,
+                env: env.env,
+                purpose,
+                public_key: String::new(),
+            };
+            let (_, permissions) = env_permissions(&request, "_INBOX_test");
+            assert_eq!(
+                permissions
+                    .pub_
+                    .allow
+                    .iter()
+                    .any(|subject| subject.starts_with("topic.")),
+                matches!(request.purpose, UserPurpose::WorkflowNative),
+                "{:?}",
+                request.purpose
+            );
+        }
     }
 
     #[test]

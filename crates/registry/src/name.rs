@@ -313,6 +313,11 @@ pub fn env_event_subjects(org: &crate::OrgId, env: &crate::EnvName) -> String {
     format!("evt.{org}.{env}.>")
 }
 
+/// The topic subjects shared by the projects of an environment.
+pub fn env_topic_subjects(org: &crate::OrgId, env: &crate::EnvName) -> String {
+    format!("topic.{org}.{env}.>")
+}
+
 /// The prefix shared by a project deployment's event subjects.
 pub fn event_prefix(
     org: &crate::OrgId,
@@ -329,6 +334,15 @@ pub fn event_subject(
     tail: &str,
 ) -> String {
     format!("{}{tail}", event_prefix(org, project, env))
+}
+
+/// The prefix shared by a project deployment's topic subjects.
+pub fn topic_prefix(
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+) -> String {
+    format!("topic.{org}.{env}.{project}.")
 }
 
 /// The request subject for one edge device in a project deployment.
@@ -402,15 +416,71 @@ pub fn stream_subjects(
 ) -> String {
     event_subject(org, project, env, ">")
 }
-/// The event stream of one project deployment. Length framing separates every coordinate.
+
+/// A project deployment's complete topic subscription.
+pub fn topic_stream_subjects(
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+) -> String {
+    format!("{}>", topic_prefix(org, project, env))
+}
+
+/// The event stream of one project deployment.
 pub fn stream_name(org: &crate::OrgId, project: &crate::ProjectId, env: &crate::EnvName) -> String {
+    framed_stream_name("EVT", org, project, env)
+}
+
+/// The Topic stream of one project deployment.
+pub fn topic_stream_name(
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+) -> String {
+    framed_stream_name("TOPIC", org, project, env)
+}
+
+/// Length framing separates every coordinate of a stream name.
+fn framed_stream_name(
+    prefix: &str,
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+) -> String {
     format!(
-        "EVT_{}_{org}_{}_{env}_{}_{project}",
+        "{prefix}_{}_{org}_{}_{env}_{}_{project}",
         org.as_str().len(),
         env.as_str().len(),
         project.as_str().len()
     )
 }
+
+/// The comma-separated streams that a project deployment's workflow binding can read.
+pub fn workflow_streams(
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+) -> String {
+    format!(
+        "{},{}",
+        stream_name(org, project, env),
+        topic_stream_name(org, project, env)
+    )
+}
+
+/// The comma-separated subjects that a project deployment's workflow binding can read.
+pub fn workflow_subjects(
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+) -> String {
+    format!(
+        "{},{}",
+        stream_subjects(org, project, env),
+        topic_stream_subjects(org, project, env)
+    )
+}
+
 /// The coordinate label in a host status response.
 pub fn host_status(org: &crate::OrgId, project: &crate::ProjectId, env: &crate::EnvName) -> String {
     format!("{org}/{env}/{project}")

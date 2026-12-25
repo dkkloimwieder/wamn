@@ -98,7 +98,7 @@ impl Workflow {
         postgres: Arc<OperationHost>,
         pools: Arc<wamn_postgres::WamnPostgres>,
         operations: Arc<WamnOperation>,
-        nats_server: String,
+        connection: Arc<wamn_broker::nats::NativeConnection>,
         drain: Arc<super::commands::WorkloadDrain>,
     ) -> Self {
         Self {
@@ -106,7 +106,7 @@ impl Workflow {
             database: pools,
             operations,
             workloads: RwLock::default(),
-            broker: Arc::new(broker::Broker::new(nats_server)),
+            broker: Arc::new(broker::Broker(connection)),
             drain,
         }
     }

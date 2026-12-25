@@ -435,7 +435,7 @@ async fn dropped_patch_and_failed_retry_record_unknown_even_when_logging_is_disa
         assert_eq!(
             plugin
                 .scopes
-                .read::<Authority, _>("call", |record| record.http_outcome_unknown),
+                .read::<Authority, _>("call", |record| record.outcome_unknown),
             Some(true)
         );
         assert!(lines.try_recv().is_err());

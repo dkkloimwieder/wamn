@@ -4,9 +4,11 @@ use super::{Refusal, Workflow, Workload, delivery, wit_run};
 use tokio::time::{Duration, Instant};
 use tracing::Instrument as _;
 use wamn_app::app_config::{AppComponent, AppConfig, AppHandler};
-use wamn_engine::operation::EventInput;
-use wamn_event::SourceEvent;
-use wamn_package::{canonical_name::CanonicalName, event_topic::EventTopic};
+use wamn_engine::{invocation_trace::message_span, operation::EventInput};
+use wamn_package::{
+    canonical_name::CanonicalName,
+    event_topic::{EventSource, EventTopic},
+};
 use wamn_plugin::{HandlerFailure, HandlerFailureType};
 use wamn_postgres::{DatabaseCause, DatabaseFault};
 
@@ -44,6 +46,18 @@ pub(super) fn subscriptions(app: &AppConfig) -> impl Iterator<Item = Subscriptio
         })
 }
 
+/// The stream that holds the messages of a topic, and the filter that selects them.
+fn stream_and_filter(app: &AppConfig, topic: &EventTopic) -> (String, String) {
+    let stream = match topic.source {
+        EventSource::DataChange { .. } => wamn_registry::name::stream_name,
+        EventSource::Topic(_) => wamn_registry::name::topic_stream_name,
+    };
+    (
+        stream(&app.org, &app.project, &app.env),
+        wamn_event::filter_subject(&app.org, &app.project, &app.env, topic),
+    )
+}
+
 impl Workflow {
     pub(super) async fn handler_consumers(
         &self,
@@ -55,11 +69,10 @@ impl Workflow {
             if self.drain.is_draining() {
                 break;
             }
-            let filter =
-                wamn_event::filter_subject(&app.org, &app.project, &app.env, subscription.topic);
+            let (stream, filter) = stream_and_filter(app, subscription.topic);
             let ensure = async {
                 self.broker
-                    .named(workload, subscription.name)
+                    .named(workload, stream, subscription.name)
                     .await?
                     .ensure_handler(&filter)
                     .await
@@ -79,24 +92,19 @@ impl Workflow {
         workload: &Workload,
         subscription: &Subscription<'_>,
         subject: &str,
-        message_ids: &[String],
+        headers: &delivery::Headers,
         body: Vec<u8>,
     ) -> Result<(), delivery::Failure> {
         let deadline = Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
         let app = &workload.app;
-        let (SourceEvent::Cdc(event), id) = delivery::verify(app, &body, subject, message_ids)?;
-        if !subscription
-            .topic
-            .matches(&event.package_id, &event.entity, event.op)
-        {
-            return Err(Refusal::InvalidInput("event outside handler topic".into()).into());
-        }
+        let event = delivery::verify_event(app, subscription.topic, &body, subject, headers)?;
         let input = EventInput {
-            message_id: id.as_str().into(),
+            message_id: event.message_id,
             app: event.app.map(String::from),
             subject: subject.into(),
             body: String::from_utf8(body)
                 .map_err(|_| Refusal::InvalidInput("invalid event text".into()))?,
+            topic: event.topic.to_string(),
         };
         let mut committing = false;
         let invoke = async {
@@ -153,8 +161,10 @@ impl Workflow {
         // attempt that ends at its deadline reports its own failure.
         tokio::time::timeout_at(
             deadline + Duration::from_millis(1),
-            invoke
-                .instrument(tracing::info_span!("wamn.handler", handler = %subscription.operation)),
+            invoke.instrument(message_span(
+                &headers.others,
+                || tracing::info_span!("wamn.handler", handler = %subscription.operation),
+            )),
         )
         .await
         .unwrap_or_else(|_| {

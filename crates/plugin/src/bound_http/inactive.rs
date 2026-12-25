@@ -131,6 +131,7 @@ fn probe_app(
         components: vec![AppComponent {
             name: "probe".into(),
             package: "probe".parse()?,
+            base_packages: std::collections::BTreeSet::new(),
             digest: wamn_digest::bytes_sha256(b"probe"),
             connections,
             schema: None,

@@ -50,10 +50,14 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "
 tracing = { workspace = true }
 
 [dev-dependencies]
+opentelemetry = { workspace = true, features = ["trace"] }
+opentelemetry_sdk = { workspace = true, features = ["trace"] }
+tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
 wamn-env.workspace = true
 wamn-component-admission.workspace = true
 wamn-release.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 wamn-number-pattern.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

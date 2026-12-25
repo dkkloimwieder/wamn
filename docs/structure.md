@@ -152,7 +152,7 @@ Org activation opens admission before it restores compute in active environments
 The environment worker sets host replicas to zero and pauses the readers through the charts.
 It keeps the stored host count, connection limits, application releases, databases, Secrets, publication, and replication slot.
 Activation restores hosts, application workloads, and readers from the stored settings.
-Each CDC reader has an environment user that can publish its project events and receive its own replies. Recovery users cannot publish or subscribe to any NATS subject. Narrow workload grants to the project's stream and subjects. The project chart supplies the publication and reader when deployed models need capture. Pause the reader while a capture gap is open. Use operation Jobs for recovery and close. The capture format and oversize contract are in [Events](architecture/platform-services.md#events). The replication dependency is pinned as described in [Native alignment](architecture/native-alignment.md#postgresql-replication-dependency).
+Each CDC reader has an environment user that can publish its project events and receive its own replies. Recovery users cannot publish or subscribe to any NATS subject. Only the native workflow login of the host can publish topic messages. Narrow workload grants to the project's two streams and their subjects. The project chart supplies the publication and reader when deployed models need capture. Pause the reader while a capture gap is open. Use operation Jobs for recovery and close. The capture format and oversize contract are in [Events](architecture/platform-services.md#events). The replication dependency is pinned as described in [Native alignment](architecture/native-alignment.md#postgresql-replication-dependency).
 
 ## Deployment and configuration
 
@@ -200,7 +200,7 @@ Environment apply removes unlisted application releases by their labels and keep
 In active environments, `wamn env apply`, `env.compute`, and `env.refresh` apply the PostgreSQL image from the environment's `wamn-platform` ConfigMap.
 `wamn env create` and `wamn platform rollout` use `env.refresh` for this update.
 Use `initdb` to initialize the project Cluster. When backup is enabled, the chart creates its ObjectStore and ScheduledBackup.
-By default, `project_env.deactivate` pauses the reader and keeps the Cluster, ObjectStore, stream, publication and replication slot.
+By default, `project_env.deactivate` pauses the reader and keeps the Cluster, ObjectStore, both project streams, publication and replication slot.
 The next apply restarts the same reader Deployment at the retained position.
 It removes application access and retains access for the reader, worker and CloudNativePG operator.
 The next environment apply reuses the database.
@@ -235,7 +235,8 @@ Use graph format 0.3. Reserve the request workflow path prefix at publish. Enabl
 Use five-field cron in UTC. The workflow principal runs schedules and admitted Data change workflows under the configured role. Run now is an admin action. It admits a durable run and returns its ID. The admin selects the caller or the workflow role.
 Author, enable, disable, and list workflows through the application host. Check enable, deploy, and rollback under the environment lock. Refuse a release that removes a sibling or export used by an enabled graph. Environment apply and `project_env.deactivate` also hold the affected project locks.
 Keep run SQL in the host. Each node call carries the run identity and role. A run executes its stored graph against the live release. Keep the implementation and delivery contract in [Request execution](architecture/execution.md#workflows).
-Use a durable consumer for an enabled Data change workflow. Start after the last stream sequence before the enable LSN, which is the log position at enable. Filter by entity and operation and discard earlier changes. Acknowledge admitted deliveries. End delivery on permanent refusals. Apply the same [delivery policy](architecture/platform-services.md#data-change-delivery) to workflow admission and private Data change handlers. Stop after 32 failed deliveries.
+Use a durable consumer for an enabled Data change workflow. Start after the last stream sequence before the enable LSN, which is the log position at enable. Filter by entity and operation and discard earlier changes. Acknowledge admitted deliveries. End delivery on permanent refusals. Apply the same [delivery policy](architecture/platform-services.md#data-change-delivery) to workflow admission and private handlers of both types. Stop after 32 failed deliveries.
+Application code publishes topic messages through `wamn:topic`. The host owns the subject, headers and connection, and sends after commit. Use Data change when a message must not be lost. [Topic messages](architecture/platform-services.md#publish-a-topic-message)
 Take back expired leases every 30 seconds. For workflow nodes, default to three attempts for retryable and rate-limited errors.
 Workload teardown aborts the service and removes its routes and bindings. An aborted Request fails. A leased run can resume after the lease expires.
 

@@ -13,6 +13,7 @@ use wamn_registry::AppName;
 
 use super::query::{open_stream, stale_statement};
 use super::{CommitFailure, SqlRows, SqlValue};
+use crate::topic_sender::TopicQueue;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum NumberSequenceLock {
@@ -33,6 +34,7 @@ pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
 pub(crate) struct Transaction {
     pub(super) state: SharedTxnState,
     pub(super) finish: Mutex<Option<[String; 3]>>,
+    pub(crate) topics: TopicQueue,
     statement_timeout_ms: u32,
     wal_position: Option<String>,
     read: bool,
@@ -51,6 +53,7 @@ impl Transaction {
                 finished: false,
             })),
             finish: Mutex::new(None),
+            topics: TopicQueue::default(),
             statement_timeout_ms,
             wal_position,
             read,
@@ -275,13 +278,24 @@ impl Transaction {
         .await
     }
 
-    /// Commit the transaction.
+    /// Commit the transaction and send its topic messages.
     ///
     /// # Errors
     ///
     /// Returns [`CommitFailure::Uncertain`] if the host cannot confirm the
     /// outcome of `COMMIT`.
     pub(crate) async fn commit(
+        &self,
+        execution: Option<InvocationExecution>,
+    ) -> Result<(), CommitFailure> {
+        let messages = self.topics.close();
+        let result = self.commit_sql(execution).await;
+        // No await after the commit result, so that a cancelled request cannot stop the send.
+        messages.settle(&result);
+        result
+    }
+
+    async fn commit_sql(
         &self,
         execution: Option<InvocationExecution>,
     ) -> Result<(), CommitFailure> {

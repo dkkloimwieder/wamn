@@ -324,8 +324,9 @@ pub fn local_store(db: &Project) -> anyhow::Result<WamnPostgres> {
             credentials,
             guest_pool_max_size: 1,
             platform_pool_max_size: 1,
-            wait_timeout_ms: 5000,
-            statement_timeout_ms: 5000,
+            // A loaded machine can need more than 5 seconds to open a connection.
+            wait_timeout_ms: 20_000,
+            statement_timeout_ms: 20_000,
         },
     ))))
 }

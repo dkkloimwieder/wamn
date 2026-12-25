@@ -34,7 +34,8 @@
           {"path": "message_id", "type": "text", "nullable": false},
           {"path": "app", "type": "text", "nullable": true},
           {"path": "subject", "type": "text", "nullable": false},
-          {"path": "body", "type": "text", "nullable": false}
+          {"path": "body", "type": "text", "nullable": false},
+          {"path": "topic", "type": "text", "nullable": false}
         ]
       },
       "constraint_errors": {},

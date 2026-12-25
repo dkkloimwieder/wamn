@@ -38,7 +38,7 @@ use wamn_engine::engine::{
 use wamn_engine::expected_router::{ExpectedHostRouter, expected_host_router};
 use wamn_engine::ingress::IngressRouting;
 use wamn_identity_client::nats::host_user_credentials;
-use wamn_plugin::OperationHost;
+use wamn_plugin::{HELD_BYTES, OperationHost, TopicSender};
 use wamn_postgres::WamnPostgres;
 use wamn_registry::configuration::HOST_HTTP_PORT;
 
@@ -522,10 +522,11 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         files,
         routing,
         workflow,
+        topics,
         pools,
     } = plugins(
         &mut settings,
-        &mut args,
+        &args,
         &host_memory,
         Arc::clone(&workload_drain),
     )
@@ -629,9 +630,17 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         control_gone,
         drain_ingress(&ingress_server),
         workload_drain.stop_workloads(&native_host),
-        stop_native_after_control(control.shutdown(), async {
-            Arc::clone(&native_host).stop().await
-        }),
+        async {
+            // The control and the topic sender do not depend on each other. Send the
+            // remaining messages also if the control does not stop.
+            let (native, ()) = tokio::join!(
+                stop_native_after_control(control.shutdown(), async {
+                    Arc::clone(&native_host).stop().await
+                }),
+                topics.drain(),
+            );
+            native
+        },
         Shutdown {
             stop_http,
             probes: &probe_state,
@@ -659,12 +668,13 @@ struct Plugins {
     files: Arc<files::Files>,
     routing: Arc<IngressRouting>,
     workflow: Arc<workflow::Workflow>,
+    topics: Arc<TopicSender>,
     pools: Arc<WamnPostgres>,
 }
 
 async fn plugins(
     settings: &mut Settings,
-    args: &mut HostArgs,
+    args: &HostArgs,
     host_memory: &HostMemoryBudgets,
     workload_drain: Arc<commands::WorkloadDrain>,
 ) -> anyhow::Result<Plugins> {
@@ -704,6 +714,11 @@ async fn plugins(
         .transpose()
         .context("parse the platform object store origin")?;
     let storage = Arc::new(wamn_blobstore::client::ObjectStorage::new(store_origin));
+    let native = Arc::new(wamn_broker::nats::NativeConnection {
+        server: args.data_nats_url.clone(),
+        context: tokio::sync::OnceCell::new(),
+    });
+    let topics = Arc::new(TopicSender::new(Arc::clone(&native), HELD_BYTES));
     let postgres = Arc::new(
         OperationHost::new(
             Arc::clone(&pools),
@@ -711,6 +726,7 @@ async fn plugins(
             host_memory.default_heap_memory,
             Arc::clone(&storage),
         )
+        .with_topic_sender(Arc::clone(&topics))
         .with_capture_throttle(settings.capture_throttle, pools.host_databases())?,
     );
     let integration = Arc::new(wamn_plugin::integrations::IntegrationBound::new(
@@ -771,7 +787,7 @@ async fn plugins(
         Arc::clone(&postgres),
         Arc::clone(&pools),
         Arc::clone(&operations),
-        std::mem::take(&mut args.data_nats_url),
+        native,
         workload_drain,
     ));
     let handlers: Vec<Arc<dyn plugin::HostPlugin>> = vec![
@@ -807,6 +823,7 @@ async fn plugins(
         files,
         routing: ingress_routing,
         workflow,
+        topics,
         pools,
     })
 }

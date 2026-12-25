@@ -133,6 +133,8 @@ The Cluster name uses the project coordinate and its recorded generation. It is 
 Each project login Secret adds the login role to that identity and fits in 44 characters.
 The PostgreSQL publication and replication slot include the generation.
 `wamn_event::subject` builds `evt.<org>.<env>.<project>.<package>.<model>.<op>` using the model name in `entity`.
+`wamn_event::topic_subject` builds `topic.<org>.<env>.<project>.<app>.<package>.<topic>`.
+The project streams are `EVT_` and `TOPIC_` followed by `<length>_<value>` for the org, environment and project, joined by `_`.
 The database name adds the prefix `wamn-db-` and the stored instance suffix.
 
 Project deployment resources use `e-<slug>-<hash>`.

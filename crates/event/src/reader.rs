@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream::{FuturesOrdered, StreamExt as _};
+use opentelemetry::propagation::{Extractor, TextMapPropagator as _};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use wamn_package::{PackageName, manifest::CONTROL_OWNED_RELATION_TABLES};
 use wamn_registry::Triple;
 
@@ -198,8 +200,12 @@ pub struct Published {
     pub duplicate: bool,
 }
 
+/// The name and value of one W3C trace header.
+pub type TraceHeader = (&'static str, String);
+
 pub trait EventPublisher: Sync {
-    fn payload_limit(&self, id: &str) -> usize;
+    /// The largest payload that the broker takes with this message ID and these headers.
+    fn payload_limit(&self, id: &str, trace: &[TraceHeader]) -> usize;
     fn is_payload_error(&self, error: &anyhow::Error) -> bool;
     fn is_capacity_error(&self, _: &anyhow::Error) -> bool {
         false
@@ -208,6 +214,7 @@ pub trait EventPublisher: Sync {
         &self,
         subject: &str,
         id: &str,
+        trace: &[TraceHeader],
         payload: &Bytes,
     ) -> impl Future<Output = anyhow::Result<Published>> + Send;
 }
@@ -231,6 +238,51 @@ fn parse_transaction_message(content: &[u8]) -> Option<TransactionMessage> {
     }
 }
 
+impl Extractor for TransactionMessage {
+    fn get(&self, key: &str) -> Option<&str> {
+        match key {
+            "traceparent" => self.traceparent.as_deref(),
+            "tracestate" => self.tracestate.as_deref(),
+            _ => None,
+        }
+    }
+    fn keys(&self) -> Vec<&str> {
+        vec!["traceparent", "tracestate"]
+    }
+}
+
+/// The valid trace headers of a transaction: `traceparent`, then `tracestate`.
+///
+/// The W3C propagator reads and writes the values. Without a valid `traceparent` there are none.
+fn trace_headers(message: &TransactionMessage) -> Arc<[TraceHeader]> {
+    let propagator = TraceContextPropagator::new();
+    let context = propagator.extract_with_context(&opentelemetry::Context::new(), message);
+    let mut fields = HashMap::new();
+    propagator.inject_context(&context, &mut fields);
+    // The parser also takes short numbers and a plus sign. Compare the length and both IDs.
+    let exact = message
+        .traceparent
+        .as_deref()
+        .zip(fields.get("traceparent"))
+        .is_some_and(|(sent, written)| {
+            sent.len() == written.len()
+                && sent.get(2..53) == written.get(2..53)
+                && !sent.contains('+')
+        });
+    if !exact {
+        return Arc::default();
+    }
+    ["traceparent", "tracestate"]
+        .into_iter()
+        .filter_map(|name| Some((name, fields.remove(name)?)))
+        // The propagator writes an empty tracestate and accepts control characters in its values.
+        .filter(|(_, value)| {
+            !value.is_empty()
+                && http::HeaderValue::from_str(value).is_ok_and(|value| value.to_str().is_ok())
+        })
+        .collect()
+}
+
 /// A received TRUNCATE is reported and skipped.
 const TRUNCATE_INCIDENT_EVENT: &str = "CDC_TRUNCATE_RECEIVED";
 
@@ -245,6 +297,7 @@ struct Txn {
     system_id: u64,
     timeline: u32,
     transaction_message: Option<TransactionMessage>,
+    trace: Arc<[TraceHeader]>,
     message_seen: bool,
     next_ordinal: u64,
     excluded_by_relation: BTreeMap<String, u64>,
@@ -413,6 +466,7 @@ async fn drain_frames<I: ReplicationInput>(
                     system_id,
                     timeline,
                     transaction_message: None,
+                    trace: Arc::default(),
                     message_seen: false,
                     next_ordinal: 0,
                     excluded_by_relation: BTreeMap::new(),
@@ -459,6 +513,9 @@ async fn drain_frames<I: ReplicationInput>(
                         Some(frame) => {
                             frame.message_seen = true;
                             frame.transaction_message = parse_transaction_message(&content);
+                            if let Some(message) = &frame.transaction_message {
+                                frame.trace = trace_headers(message);
+                            }
                         }
                         None => tracing::warn!(
                             target: "wamn_cdc_reader",
@@ -568,12 +625,14 @@ async fn drain_frames<I: ReplicationInput>(
                     depth: metadata.map_or(0, |m| m.depth),
                 };
                 let event = SourceEvent::Cdc(envelope);
-                let mut message = PreparedEvent::new(&event, subject, id)?;
+                let mut message =
+                    PreparedEvent::new(&event, subject, id, Arc::clone(&frame.trace))?;
 
-                let limit = publisher.payload_limit(&message.id);
+                let limit = publisher.payload_limit(&message.id, &[]);
                 if message.payload.len() > limit {
                     trim_message(event, &mut message, limit)?;
                 }
+                message.keep_trace_that_fits(publisher);
                 if pending.is_empty() {
                     publish_deadline = Some(tokio::time::Instant::now() + PUBLISH_WAIT);
                 }
@@ -694,6 +753,7 @@ const MAX_IN_FLIGHT: usize = 256;
 struct PreparedEvent {
     subject: String,
     id: String,
+    trace: Arc<[TraceHeader]>,
     payload: Bytes,
 }
 
@@ -707,14 +767,29 @@ impl fmt::Debug for PreparedEvent {
 }
 
 impl PreparedEvent {
-    fn new(event: &SourceEvent, subject: String, id: String) -> Result<Self, SessionFailure> {
+    fn new(
+        event: &SourceEvent,
+        subject: String,
+        id: String,
+        trace: Arc<[TraceHeader]>,
+    ) -> Result<Self, SessionFailure> {
         let mut payload = Vec::new();
         encode(&mut payload, event)?;
         Ok(Self {
             subject,
             id,
+            trace,
             payload: payload.into(),
         })
+    }
+
+    /// Leave out the last trace header until the message fits. Row values never make room for it.
+    fn keep_trace_that_fits(&mut self, publisher: &impl EventPublisher) {
+        while let [rest @ .., _] = &*self.trace
+            && self.payload.len() > publisher.payload_limit(&self.id, &self.trace)
+        {
+            self.trace = rest.into();
+        }
     }
 }
 
@@ -869,7 +944,12 @@ async fn publish_event(
     loop {
         let result = wait_for(
             "publish CDC event",
-            publisher.publish(&message.subject, &message.id, &message.payload),
+            publisher.publish(
+                &message.subject,
+                &message.id,
+                &message.trace,
+                &message.payload,
+            ),
         )
         .await;
         let error = match result {
@@ -1143,10 +1223,18 @@ mod tests {
 
     struct SentRow {
         id: String,
+        trace: Vec<TraceHeader>,
         event: Envelope,
     }
 
     const PAYLOAD_LIMIT: usize = 1024 * 1024;
+
+    fn trace_size(trace: &[TraceHeader]) -> usize {
+        trace
+            .iter()
+            .map(|(name, value)| name.len() + value.len())
+            .sum()
+    }
 
     impl Publisher {
         fn release(&self) {
@@ -1156,19 +1244,26 @@ mod tests {
     }
 
     impl EventPublisher for Publisher {
-        fn payload_limit(&self, _: &str) -> usize {
-            PAYLOAD_LIMIT
+        fn payload_limit(&self, _: &str, trace: &[TraceHeader]) -> usize {
+            PAYLOAD_LIMIT.saturating_sub(trace_size(trace))
         }
         fn is_payload_error(&self, _: &anyhow::Error) -> bool {
             self.refuse_payload
         }
-        async fn publish(&self, _: &str, id: &str, payload: &Bytes) -> anyhow::Result<Published> {
+        async fn publish(
+            &self,
+            _: &str,
+            id: &str,
+            trace: &[TraceHeader],
+            payload: &Bytes,
+        ) -> anyhow::Result<Published> {
             let SourceEvent::Cdc(event) = SourceEvent::decode(payload).unwrap();
             let commit_lsn = event.identity.commit_lsn;
             let n = {
                 let mut sent = self.sent.lock().unwrap();
                 sent.push(SentRow {
                     id: id.into(),
+                    trace: trace.into(),
                     event,
                 });
                 sent.len()
@@ -1762,7 +1857,8 @@ mod tests {
 
     fn prepare_test_message(envelope: Envelope) -> PreparedEvent {
         let event = SourceEvent::Cdc(envelope);
-        let mut message = PreparedEvent::new(&event, "subject".into(), "id".into()).unwrap();
+        let mut message =
+            PreparedEvent::new(&event, "subject".into(), "id".into(), Arc::default()).unwrap();
         if message.payload.len() > PAYLOAD_LIMIT {
             trim_message(event, &mut message, PAYLOAD_LIMIT).unwrap();
         }
@@ -1801,6 +1897,98 @@ mod tests {
         assert_eq!(new["big"], UNSENT_VALUE);
         assert_eq!(new["toasted"], UNSENT_VALUE);
         assert!(new["note"].is_null());
+    }
+
+    const PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+    fn transaction_message(traceparent: &str, tracestate: &str) -> ReplicationFrame<RowImage> {
+        ReplicationFrame::Message {
+            flags: 1,
+            prefix: TRANSACTION_MESSAGE.into(),
+            content: serde_json::to_vec(&serde_json::json!({
+                "depth": 3, "traceparent": traceparent, "tracestate": tracestate,
+            }))
+            .unwrap()
+            .into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_trace_values_are_left_out() {
+        let parent = ("traceparent", PARENT.to_owned());
+        let state = ("tracestate", "vendor=1".to_owned());
+        for (traceparent, tracestate, expected) in [
+            (PARENT, "vendor=1", vec![parent.clone(), state]),
+            (PARENT, "no member", vec![parent.clone()]),
+            (PARENT, "vendor=1\r\nNats-Msg-Id: other", vec![parent]),
+            ("parent", "vendor=1", vec![]),
+            ("00-1-1-01", "vendor=1", vec![]),
+            (
+                "00-+af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+                "vendor=1",
+                vec![],
+            ),
+            (
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-+1",
+                "vendor=1",
+                vec![],
+            ),
+        ] {
+            let sent = read_rows(
+                [
+                    begin(41),
+                    transaction_message(traceparent, tracestate),
+                    row(),
+                    row(),
+                    commit(41),
+                ]
+                .into(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent.len(), 2);
+            for row in sent {
+                assert_eq!(row.trace, expected);
+                assert_eq!(row.event.depth, 3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_headers_and_a_large_event_stay_under_the_limit() {
+        let image = |note: usize| {
+            let text = |size| serde_json::Value::from("x".repeat(size));
+            let columns = [("id".into(), text(1)), ("note".into(), text(note))];
+            Some(columns.into_iter().collect())
+        };
+        let read = async |note| {
+            let frames = [
+                begin(41),
+                transaction_message(PARENT, "vendor=1"),
+                change(2, Op::Insert, None, image(note)),
+                commit(41),
+            ];
+            let sent = read_rows(frames.into()).await.unwrap().remove(0);
+            let payload = serde_json::to_vec(&SourceEvent::Cdc(sent.event.clone())).unwrap();
+            assert!(payload.len() + trace_size(&sent.trace) <= PAYLOAD_LIMIT);
+            (sent, payload.len())
+        };
+        let (large, _) = read(PAYLOAD_LIMIT).await;
+        assert_eq!(large.event.new.unwrap()["note"], UNSENT_VALUE);
+        assert_eq!(large.trace.len(), 2);
+
+        // The row leaves too little room for both headers, then for any. It stays complete.
+        let (small, base) = read(1).await;
+        assert_eq!(small.trace.len(), 2);
+        for (free, kept) in [(trace_size(&small.trace) - 1, 1), (0, 0)] {
+            let note = 1 + PAYLOAD_LIMIT - base - free;
+            let (full, _) = read(note).await;
+            assert_eq!(
+                full.event.new.unwrap()["note"].as_str().unwrap().len(),
+                note
+            );
+            assert_eq!(full.trace, small.trace[..kept]);
+        }
     }
 
     #[test]

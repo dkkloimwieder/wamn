@@ -348,12 +348,15 @@ The device loop checks the result of each frame without storing it.
 A connection with store and forward saves outgoing writes independently. The sender deletes each request after the platform accepts it.
 A changed request under the same key is a conflict. A finished key returns its stored outcome.
 
-<a id="unknown-http-outcome"></a>
+<a id="unknown-outcome"></a>
 
 A POST or PATCH has an unknown outcome if the host sends it without an idempotency key and loses the answer.
 Dispatch starts when the connection is ready to send the request, after any TLS handshake.
 A timeout, transport failure, lost response or guest cancellation after dispatch can leave the outcome unknown.
 The same rule applies to a second attempt after HTTP 401 or 403, even if the guest receives the first response.
+A [topic message](platform-services.md#when-the-host-sends) that is sent without a transaction has an unknown outcome if the host gave it to the connected NATS client and got no answer from JetStream.
+The attempt limit, the operation deadline or a guest cancellation can end the wait for that answer.
+A failure before the send or a refusal from JetStream is a known outcome.
 If the operation returns an error without a host transaction, the host keeps the unfinished claim and answers `outcome-unknown`.
 If the component fails the whole request instead, the HTTP caller gets 503 `execution-failed`, and the host still keeps the claim.
 If the operation returns a value, the host commits as usual.
@@ -474,7 +477,7 @@ Text fields keep the WIT `string` type.
 The converter derives deletion markers from absent change data. It omits that data from a deleted row.
 A refusal without details returns an empty object. Absent optional refusal details stay omitted.
 Before execution, the host binds each invocation in one registry with a shared lifetime and trace context.
-`wamn-plugin` owns identity, event depth, the transaction and the WAL position.
+`wamn-plugin` owns identity, event depth, the transaction with its unsent [topic messages](platform-services.md#when-the-host-sends), and the WAL position.
 `wamn-connection` owns the release context and the attested connection invocation.
 SQL binding makes sure that the release and identity match before execution.
 HTTP, storage and integration dispatch read the connections record from the same registry.
@@ -526,7 +529,7 @@ The host sets the executing principal in the `wamn.principal_id` setting of each
 [Record history](data-access.md#record-history) stamps that principal on every write.
 
 - An authenticated caller of a route binds its principal id.
-- Native event admission and [Data change handlers](platform-services.md#data-change-handlers) run as the workflow user.
+- Native event admission, [Data change handlers](platform-services.md#data-change-handlers) and [topic handlers](platform-services.md#topic-handlers) run as the workflow user.
 - An automation delivery binds its admitted service principal.
 - A schedule delivery binds the environment's `workflow` user.
 - A workflow run binds its execution principal.
@@ -649,7 +652,7 @@ The invocation signal does not fire, so `cancelled` stays false and the event om
 A deadline or an explicit cancellation while the host reads the response body gives the outcome `response_lost`.
 The event keeps any known outcome, returned response, failed attempt and uncertain effect beside `cancelled`.
 A timeout or cancellation after dispatch marks the effect as `uncertain`, as does any transport failure.
-See [how an unknown HTTP outcome affects the claim](#unknown-http-outcome).
+See [how an unknown outcome affects the claim](#unknown-outcome).
 
 With a trusted application identity, the host sets `audience` to `application` and records the requested requirement even if no connection is bound.
 Otherwise it sets `audience` to `platform`.
@@ -1580,6 +1583,8 @@ NATS retries unadmitted events within the [delivery limits](platform-services.md
 At the end of the delay, the host stops accepting connections and refuses new HTTP requests on existing connections.
 The host waits for ingress connections to close and reserves time to stop workloads and clean up the native runtime.
 The host stops workloads locally and proceeds to native cleanup without waiting for the operator to send stop requests.
+After the workloads stop, the host sends the remaining [topic messages](platform-services.md#when-the-host-sends) during native cleanup, within the same deadline. Its NATS connection stays open for these sends.
+If the deadline passes first, the host logs `topic message lost` for each remaining message, with the cause `the host stopped`.
 After refusal, the edge closes idle upstream connections within about one renewal period (three seconds by default) plus its cleanup interval.
 At the start of drain, the host closes idle PostgreSQL connections for both logins in every project.
 Active connections close when their work ends. Requests can acquire fresh connections during drain.

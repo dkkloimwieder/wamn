@@ -79,7 +79,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use wamn_event::reader::{
         EventPublisher, Published, ReaderConfig, RelationClassification, ReplicationFrame,
-        ReplicationInput, SessionFailure, drain,
+        ReplicationInput, SessionFailure, TraceHeader, drain,
     };
 
     use super::*;
@@ -186,7 +186,7 @@ mod tests {
     }
 
     impl EventPublisher for Broker {
-        fn payload_limit(&self, _: &str) -> usize {
+        fn payload_limit(&self, _: &str, _: &[TraceHeader]) -> usize {
             if self.oversized { 0 } else { usize::MAX }
         }
         fn is_payload_error(&self, _: &anyhow::Error) -> bool {
@@ -195,7 +195,13 @@ mod tests {
         fn is_capacity_error(&self, _: &anyhow::Error) -> bool {
             self.full
         }
-        async fn publish(&self, _: &str, _: &str, payload: &Bytes) -> anyhow::Result<Published> {
+        async fn publish(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[TraceHeader],
+            payload: &Bytes,
+        ) -> anyhow::Result<Published> {
             self.attempts.fetch_add(1, Ordering::Relaxed);
             anyhow::ensure!(!self.full, "stream full");
             if self.retry {

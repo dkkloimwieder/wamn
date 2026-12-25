@@ -1,7 +1,12 @@
-//! Settlement policy for Data change deliveries.
+//! Settlement policy for event deliveries.
 
-use super::{Refusal, wit_run::Rejection};
-use wamn_event::{SourceEvent, VerifiedSourceEventId};
+use super::{
+    Refusal,
+    wit_run::{self, Rejection},
+};
+use wamn_app::{app_config::AppConfig, ingress::Header};
+use wamn_event::{DEPTH_HEADER, SourceEvent, VerifiedSourceEventId};
+use wamn_package::event_topic::{EventSource, EventTopic};
 use wamn_plugin::HandlerFailureType;
 use wamn_postgres::{DatabaseCause, DatabaseFault};
 
@@ -22,7 +27,7 @@ pub(super) fn start(count: u64, service: super::BoundService) -> super::BoundSer
 }
 
 pub(super) fn verify(
-    app: &wamn_app::app_config::AppConfig,
+    app: &AppConfig,
     body: &[u8],
     subject: &str,
     message_ids: &[String],
@@ -50,6 +55,101 @@ pub(super) fn verify(
         return Err(invalid("subject disagrees with event"));
     }
     Ok((event, id))
+}
+
+/// The headers of one handler message, with the message IDs kept apart for the delivery log.
+pub(super) struct Headers {
+    pub(super) message_ids: Vec<String>,
+    pub(super) others: Vec<Header>,
+}
+
+impl From<Vec<wit_run::Header>> for Headers {
+    fn from(headers: Vec<wit_run::Header>) -> Self {
+        let mut message_ids = Vec::new();
+        let mut others = Vec::with_capacity(headers.len());
+        for wit_run::Header { name, value } in headers {
+            if name.eq_ignore_ascii_case("Nats-Msg-Id") {
+                message_ids.push(value);
+            } else {
+                others.push(Header { name, value });
+            }
+        }
+        Self {
+            message_ids,
+            others,
+        }
+    }
+}
+
+/// The checked facts of one event for a handler.
+pub(super) struct Event {
+    pub(super) message_id: String,
+    pub(super) app: Option<wamn_registry::AppName>,
+    /// The exact topic, without wildcards.
+    pub(super) topic: EventTopic,
+    pub(super) depth: u32,
+}
+
+/// Check a message against the topic that its consumer serves.
+pub(super) fn verify_event(
+    app: &AppConfig,
+    topic: &EventTopic,
+    body: &[u8],
+    subject: &str,
+    headers: &Headers,
+) -> Result<Event, Refusal> {
+    let outside = || Refusal::InvalidInput("event outside handler topic".into());
+    let event = match topic.source {
+        EventSource::DataChange { .. } => {
+            let (SourceEvent::Cdc(event), id) = verify(app, body, subject, &headers.message_ids)?;
+            Event {
+                message_id: id.as_str().into(),
+                app: event.app,
+                topic: EventTopic {
+                    package: event.package_id,
+                    source: EventSource::DataChange {
+                        model: event.entity.parse().map_err(|_| outside())?,
+                        operation: Some(event.op),
+                    },
+                },
+                depth: event.depth,
+            }
+        }
+        EventSource::Topic(_) => verify_topic(app, subject, headers)?,
+    };
+    if topic.overlaps(&event.topic) {
+        Ok(event)
+    } else {
+        Err(outside())
+    }
+}
+
+fn verify_topic(app: &AppConfig, subject: &str, headers: &Headers) -> Result<Event, Refusal> {
+    let invalid = |reason: &str| Refusal::InvalidInput(reason.into());
+    let source = wamn_event::parse_topic_subject(&app.org, &app.project, &app.env, subject)
+        .ok_or_else(|| invalid("invalid topic subject"))?;
+    let message_id = match headers.message_ids.as_slice() {
+        [id] if !id.is_empty() => id.clone(),
+        _ => return Err(invalid("expected one Nats-Msg-Id")),
+    };
+    let mut depths = headers
+        .others
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(DEPTH_HEADER));
+    let depth = match (depths.next(), depths.next()) {
+        (Some(depth), None) => depth.value.parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| invalid("expected one valid wamn-depth"))?;
+    if depth >= wamn_event::MAX_DEPTH {
+        return Err(invalid("event depth limit reached"));
+    }
+    Ok(Event {
+        message_id,
+        app: Some(source.app),
+        topic: source.topic,
+        depth,
+    })
 }
 
 pub(super) enum Failure {
@@ -138,7 +238,7 @@ pub(super) fn reject(
             error_type,
             rollback_sqlstate,
             rollback_error_type,
-            "Data change attempt failed"
+            "event delivery attempt failed"
         );
         let delay = 500_u64 << count.saturating_sub(1);
         return Rejection::RetryAfterMs(delay.min(60_000));
@@ -159,7 +259,7 @@ pub(super) fn reject(
         ?target,
         ?subject,
         ?message_id,
-        "ended Data change delivery"
+        "ended event delivery"
     );
     Rejection::End
 }
@@ -233,6 +333,55 @@ pub(super) mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn topic_message_needs_its_subject_one_id_and_one_depth() -> anyhow::Result<()> {
+        const SUBJECT: &str = "topic.acme.dev.billing.shop-1.cat.order.done";
+        let app = crate::host::workflow::admission::tests::event_app()?;
+        let topic = "cat.order.*".parse()?;
+        let verify = |subject: &str, headers: &[(&str, &str)]| {
+            let headers: Vec<_> = headers
+                .iter()
+                .map(|(name, value)| wit_run::Header {
+                    name: (*name).into(),
+                    value: (*value).into(),
+                })
+                .collect();
+            verify_event(&app, &topic, b"text", subject, &headers.into())
+        };
+        let id = ("Nats-Msg-Id", "id");
+        let depth = ("wamn-depth", "15");
+        for id in [id, ("nats-msg-id", "id")] {
+            let event =
+                verify(SUBJECT, &[depth, id]).map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
+            assert_eq!(event.message_id, "id");
+            assert_eq!(event.app, Some("shop-1".parse()?));
+            assert_eq!(event.topic, "cat.order.done".parse()?);
+            assert_eq!(event.depth, 15);
+        }
+        for subject in [
+            "topic.acme.dev.other.shop-1.cat.order.done",
+            "topic.acme.prod.billing.shop-1.cat.order.done",
+            "topic.acme.dev.billing.Shop.cat.order.done",
+            "topic.acme.dev.billing.shop-1.cat.other",
+        ] {
+            assert!(verify(subject, &[id, depth]).is_err(), "{subject}");
+        }
+        for headers in [
+            &[depth][..],
+            &[("Nats-Msg-Id", ""), depth],
+            &[id, id, depth],
+            &[id, ("NATS-MSG-ID", "id"), depth],
+            &[id],
+            &[id, depth, depth],
+            &[id, depth, ("Wamn-Depth", "15")],
+            &[id, ("wamn-depth", "deep")],
+            &[id, ("wamn-depth", "16")],
+        ] {
+            assert!(verify(SUBJECT, headers).is_err(), "{headers:?}");
+        }
+        Ok(())
     }
 
     #[test]

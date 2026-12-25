@@ -68,6 +68,10 @@ impl Sources {
                 "wamn:node",
                 include_str!("../../../wit/wamn-node/package.wit"),
             )?;
+            world.push_source(
+                "wamn:event",
+                include_str!("../../../wit/wamn-event/package.wit"),
+            )?;
         }
         let mut matched = BTreeSet::new();
         for (group, path) in &sources.groups {
@@ -179,7 +183,7 @@ fn event_input(world: &Resolve, interface: &Interface) -> Option<Type> {
     (interface.functions.len() == 1
         && matches!(run.kind, wit_parser::FunctionKind::AsyncFreestanding)
         && input.name == "input"
-        && platform(input.ty, "wamn:node/event@0.2.0", "event-input")
+        && platform(input.ty, "wamn:event/event@0.1.0", "event-input")
         && result.ok.is_none()
         && platform(result.err?, "wamn:node/types@0.2.0", "node-error"))
     .then_some(input.ty)
@@ -193,7 +197,7 @@ fn read_operation(
 ) -> Result<Vec<String>> {
     if operation.type_ == OperationType::EventHandler {
         let input = event_input(world, interface).context(
-            "expected run: async func(input: wamn:node/event@0.2.0.event-input) -> result<_, wamn:node/types@0.2.0.node-error>",
+            "expected run: async func(input: wamn:event/event@0.1.0.event-input) -> result<_, wamn:node/types@0.2.0.node-error>",
         )?;
         ensure!(
             operation.result.is_none() && operation.error_text.is_empty(),
@@ -677,6 +681,12 @@ fn handler_requires_platform_types_through_aliases() {
                 include_str!("../../../wit/wamn-node/package.wit"),
             )
             .unwrap();
+        world
+            .push_source(
+                "wamn:event",
+                include_str!("../../../wit/wamn-event/package.wit"),
+            )
+            .unwrap();
         let package = world.push_str("event.wit", source).unwrap();
         event_input(
             &world,
@@ -686,7 +696,7 @@ fn handler_requires_platform_types_through_aliases() {
     };
     let source = r"package sample:events;
         interface changed {
-            use wamn:node/event@0.2.0.{event-input};
+            use wamn:event/event@0.1.0.{event-input};
             use wamn:node/types@0.2.0.{node-error};
             type message = event-input;
             type error = node-error;

@@ -52,6 +52,7 @@ async fn resolved_sibling_returns_begin_result() -> anyhow::Result<()> {
         components: vec![AppComponent {
             name: "probe".into(),
             package: "probe".parse()?,
+            base_packages: std::collections::BTreeSet::new(),
             digest: wamn_digest::bytes_sha256(b"probe"),
             schema: None,
             edge_connections: false,

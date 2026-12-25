@@ -13,6 +13,7 @@ use crate::{PgError, blobstore::result_signing::WorkloadFiles};
 pub struct OperationHost {
     pub(super) capture: crate::capture::Throttle,
     pub(super) store: Arc<WamnPostgres>,
+    pub(super) topic_sender: Option<Arc<crate::TopicSender>>,
     pub(super) file_workloads: RwLock<HashMap<String, Arc<WorkloadFiles>>>,
     pub(super) file_storage: Arc<ObjectStorage>,
     pub(super) authorization: Arc<Authorization>,
@@ -42,6 +43,7 @@ impl OperationHost {
     ) -> Self {
         Self {
             store,
+            topic_sender: None,
             capture: crate::capture::Throttle::default(),
             authorization,
             ingress_memory_bytes: usize::try_from(ingress_memory_bytes).unwrap_or(usize::MAX),
@@ -51,6 +53,13 @@ impl OperationHost {
             operation_workloads: RwLock::default(),
             scopes: Arc::default(),
         }
+    }
+
+    /// Publish topic messages through `sender`. Without a sender, each publish call is refused.
+    #[must_use]
+    pub fn with_topic_sender(mut self, sender: Arc<crate::TopicSender>) -> Self {
+        self.topic_sender = Some(sender);
+        self
     }
 
     /// Release the file routes and scopes of a stopped workload.

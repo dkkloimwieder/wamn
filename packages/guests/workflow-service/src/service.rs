@@ -8,7 +8,7 @@ use futures::future::{Either, join4, select};
 use wit_bindgen::spawn_local;
 
 use crate::bindings::wamn::workflow::run::{
-    self, DataChange, HandlerMessage, LeasedRun, Rejection,
+    self, DataChange, HandlerMessage, Header, LeasedRun, Rejection,
 };
 use crate::bindings::wasi::clocks::{monotonic_clock as clock, system_clock};
 use crate::bindings::workflow::{self, MessageHandle, NatsError};
@@ -143,7 +143,7 @@ async fn consumers(handlers: bool) {
                     spawn_local(pull(worker));
                 }
             }
-            Err(error) => eprintln!("list data-change consumers: {error:?}"),
+            Err(error) => eprintln!("list event consumers: {error:?}"),
         }
         clock::wait_for(CONSUMER_REFRESH).await;
     }
@@ -164,13 +164,13 @@ async fn pull(worker: Rc<Worker>) {
                         }
                         Err(NatsError::NoMessages) => {}
                         Err(error) => {
-                            eprintln!("fetch data-change event: {error:?}");
+                            eprintln!("fetch event: {error:?}");
                             break;
                         }
                     }
                 }
             }
-            Err(error) => eprintln!("open data-change consumer: {error:?}"),
+            Err(error) => eprintln!("open event consumer: {error:?}"),
         }
         clock::wait_for(CONSUMER_REOPEN_DELAY).await;
     }
@@ -179,23 +179,20 @@ async fn pull(worker: Rc<Worker>) {
 async fn process_message(spec: &Consumer, handle: &MessageHandle) {
     let work = async {
         let message = handle.message();
-        let message_ids = message
-            .headers
-            .into_iter()
-            .flatten()
-            .filter_map(|header| {
-                header
-                    .name
-                    .eq_ignore_ascii_case("Nats-Msg-Id")
-                    .then_some(header.value)
-            })
-            .collect();
+        let headers = message.headers.into_iter().flatten();
         let admission = if let Some(workflow_id) = &spec.workflow_id {
             run::admit_data_change(DataChange {
                 workflow_id: workflow_id.clone(),
                 subject: message.subject,
                 body: message.body,
-                message_ids,
+                message_ids: headers
+                    .filter_map(|header| {
+                        header
+                            .name
+                            .eq_ignore_ascii_case("Nats-Msg-Id")
+                            .then_some(header.value)
+                    })
+                    .collect(),
                 stream_sequence: handle.sequence(),
                 delivery_count: handle.delivery_count().into(),
             })
@@ -205,7 +202,12 @@ async fn process_message(spec: &Consumer, handle: &MessageHandle) {
                 consumer: spec.name.clone(),
                 subject: message.subject,
                 body: message.body,
-                message_ids,
+                headers: headers
+                    .map(|header| Header {
+                        name: header.name,
+                        value: header.value,
+                    })
+                    .collect(),
                 delivery_count: handle.delivery_count().into(),
             })
             .await
@@ -238,7 +240,7 @@ async fn process_message(spec: &Consumer, handle: &MessageHandle) {
         loop {
             clock::wait_for(PROGRESS_INTERVAL).await;
             if let Err(error) = handle.in_progress().await {
-                eprintln!("extend data-change acknowledgement wait: {error:?}");
+                eprintln!("extend event acknowledgement wait: {error:?}");
             }
         }
     };

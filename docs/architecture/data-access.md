@@ -326,6 +326,7 @@ A matching schema alone does not establish operation or business compatibility.
 ## Inputs, queries, and transactions
 
 Code sends mail and makes HTTP, Kubernetes API, and NATS requests before a database transaction begins or after it ends. This rule applies to all network calls. It limits the time that code holds row locks and pooled connections. It also prevents slow or failed calls from deciding a commit.
+A [topic message](platform-services.md#publish-a-topic-message) follows the same rule: the host keeps it with the transaction and sends it after the commit.
 
 Create input omits server-owned identity, generated, revision, and audit fields.
 Omission lets the declared database default apply, while explicit null requires a nullable writable field.
@@ -440,6 +441,7 @@ Before guest SQL, the host emits one transactional `wamn.transaction` message in
 It carries `depth` and, when available, `user`, `app`, `traceparent` and `tracestate`.
 The same batch sets `wamn.transaction_sent` to `1` for this transaction.
 The reader uses the first such message before the rows. Without valid metadata it omits `actor` and sets `depth` to zero.
+It sends a valid trace in the [headers of each event](platform-services.md#events).
 Any database role can emit this record. Never use it to authorize a call.
 
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
@@ -464,7 +466,7 @@ Outbound HTTP requests end at least one second before the invocation deadline.
 Integration exports and blob storage calls end at the invocation deadline.
 A commit whose answer is lost also leaves its outcome unknown.
 
-The host keeps the unfinished claim for an [unknown HTTP outcome](execution.md#unknown-http-outcome) outside a host transaction.
+The host keeps the unfinished claim for an [unknown outcome](execution.md#unknown-outcome) of an HTTP request or topic message outside a host transaction.
 Otherwise a refused item leaves no row, so its key is free again, and a later different request under that key does its work.
 A retry that answers a stored result commits nothing, so no event publishes a second time.
 When the write-log insert claims a key, it returns the supplied `idempotency_key`. An application row insert returns the new row's ID through `RETURNING`.

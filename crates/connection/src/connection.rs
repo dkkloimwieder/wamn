@@ -109,7 +109,7 @@ impl ConnectionInvocation {
 pub enum InvocationEntry {
     /// A route called the origin export once. The origin names the route.
     Route,
-    /// A Data change handler.
+    /// An event handler.
     Handler,
     /// One node occurrence of an exact graph version.
     Graph(GraphPosition),

@@ -99,10 +99,12 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | `wamn.postgres.set_counter` | `wamn.operation.http` | Set a counter value | None |
 | `wamn.connection_http` | `wamn.operation.http` | A guest's configured HTTP effect | `effect.operation`, `effect.outcome`, and the effect fields below |
 | `wamn.blobstore` | `wamn.operation.http` | A guest's object storage effect | `effect.operation`, `effect.outcome`, and the effect fields below |
+| `wamn.topic` | `wamn.operation.http` | A guest's [publish call](../architecture/platform-services.md#publish-a-topic-message). In a transaction, it ends when the host holds the message. Otherwise it includes the wait for NATS. | `effect.operation`, `effect.outcome`, `wamn.topic.name`, `wamn.topic.message_id`, `wamn.topic.bytes`, `wamn.topic.queued`, and the effect fields below |
 
 An authored or generated insert that calls `platform.next_number` uses its existing `wamn.postgres` span.
 A call through a guest numbering accessor uses one `wamn.postgres` span for `next_number` or `peek_number`.
 PostgreSQL reads the sequence, reads or advances counters, and formats the date inside that statement.
+`wamn.topic.queued` is true when the message waits for the commit. The later send has no span, and the host log records a [lost message](queued-automation.md#find-a-lost-topic-message).
 
 The effect fields describe the project, component, and workflow context.
 They are `wamn.project_env_key`, `wamn.project`, `wamn.component`, `wamn.package_id`, `wamn.graph_id`, `wamn.graph_version`, `wamn.node_id`, `wamn.occurrence`, `wamn.component_digest`, `wamn.component_name`, `wamn.operation`, `wamn.run_id`, and `wamn.requirement`.

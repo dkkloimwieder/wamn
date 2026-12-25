@@ -44,3 +44,19 @@ pub fn handler_event_consumer(
     );
     format!("handler_{}", hex::encode(sha256(identity.as_bytes())))
 }
+
+#[cfg(test)]
+mod tests {
+    /// A changed name makes a new consumer, which skips the waiting events.
+    #[test]
+    fn data_change_handler_keeps_its_consumer() {
+        assert_eq!(
+            super::handler_event_consumer(
+                &"platform_fixture".parse().unwrap(),
+                &"events.track".parse().unwrap(),
+                &"platform_fixture.wamn.cdc.counter.*".parse().unwrap(),
+            ),
+            "handler_7c852652aab1e948a115f874ae028be398b1758877bd9f3786a3ff7d140689c7"
+        );
+    }
+}

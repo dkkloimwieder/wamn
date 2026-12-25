@@ -5,7 +5,10 @@ use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
 use async_nats::jetstream;
 use async_nats::jetstream::context::{PublishError, PublishErrorKind};
 use bytes::Bytes;
-use wamn_event::reader::{EventPublisher, Published};
+use wamn_event::reader::{EventPublisher, Published, TraceHeader};
+
+/// JetStream refuses a larger header block with error 10097.
+const MAX_HEADER_BYTES: usize = u16::MAX as usize;
 
 /// Publish captured rows to JetStream.
 #[derive(Debug)]
@@ -25,8 +28,12 @@ impl JetStreamPublisher {
 }
 
 impl EventPublisher for JetStreamPublisher {
-    fn payload_limit(&self, id: &str) -> usize {
-        self.max_payload.saturating_sub(header_size(id))
+    fn payload_limit(&self, id: &str, trace: &[TraceHeader]) -> usize {
+        let headers = header_size(id, trace);
+        if headers > MAX_HEADER_BYTES {
+            return 0;
+        }
+        self.max_payload.saturating_sub(headers)
     }
 
     fn is_payload_error(&self, error: &anyhow::Error) -> bool {
@@ -41,9 +48,18 @@ impl EventPublisher for JetStreamPublisher {
         capacity_refusal(error)
     }
 
-    async fn publish(&self, subject: &str, id: &str, payload: &Bytes) -> anyhow::Result<Published> {
+    async fn publish(
+        &self,
+        subject: &str,
+        id: &str,
+        trace: &[TraceHeader],
+        payload: &Bytes,
+    ) -> anyhow::Result<Published> {
         let mut headers = HeaderMap::new();
         headers.insert(NATS_MESSAGE_ID, id);
+        for (name, value) in trace {
+            headers.insert(*name, value.as_str());
+        }
         let ack = self
             .js
             .publish_with_headers(subject.to_owned(), headers, payload.clone())
@@ -77,12 +93,22 @@ fn capacity_refusal(error: &anyhow::Error) -> bool {
     )
 }
 
-// HPUB counts the protocol header block as part of max_payload.
-fn header_size(id: &str) -> usize {
+fn header_size(id: &str, trace: &[TraceHeader]) -> usize {
+    let trace = trace.iter().map(|(name, value)| (*name, value.as_str()));
+    header_block_size(
+        [(AsRef::<str>::as_ref(&NATS_MESSAGE_ID), id)]
+            .into_iter()
+            .chain(trace),
+    )
+}
+
+/// The size of the protocol header block. HPUB counts it as part of `max_payload`.
+pub fn header_block_size<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> usize {
     b"NATS/1.0\r\n\r\n".len()
-        + AsRef::<str>::as_ref(&NATS_MESSAGE_ID).len()
-        + b": \r\n".len()
-        + id.len()
+        + headers
+            .into_iter()
+            .map(|(name, value)| name.len() + b": \r\n".len() + value.len())
+            .sum::<usize>()
 }
 
 #[cfg(test)]
@@ -108,10 +134,10 @@ mod tests {
     }
 
     #[test]
-    fn payload_budget_reserves_only_the_message_id_header() {
+    fn payload_budget_reserves_the_message_id_and_trace_headers() {
         assert_eq!(
-            super::header_size("id"),
-            b"NATS/1.0\r\nNats-Msg-Id: id\r\n\r\n".len()
+            super::header_size("id", &[("traceparent", "parent".into())]),
+            b"NATS/1.0\r\nNats-Msg-Id: id\r\ntraceparent: parent\r\n\r\n".len()
         );
     }
 }

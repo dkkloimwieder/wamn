@@ -10,8 +10,8 @@ manifest.Package {
         base_fixture = {
             package = "platform_fixture"
             version = "2.2.0"
-            digest = "sha256:3e99306ff033394012d0a4befb9a8ea2d78c80c3dda7aa95719f81e63180bad6"
-            operations = ["widget.archive"]
+            digest = "sha256:3e73a06dcb25774505316ea0373371dfa8dad10e472965eec4989274614c9aaf"
+            operations = ["widget.archive", "notice.record"]
         }
     }
     models = {
@@ -36,7 +36,25 @@ manifest.Package {
             }
         }
     }
+    # This command calls the base command, which publishes from the composed component.
+    custom_operations = {
+        "notice.record" = manifest.Command("notice.record") {
+            connection = None
+            idempotent_by = "claim"
+            input: {
+                request_id = "request_id"
+                key = "idempotency_key"
+            }
+        }
+    }
     connections = {}
     components = {fixture_overlay = {}}
-    routes = {auth_modes = ["pat"], path_prefix = "/overlay", id_prefix = "platform-fixture-overlay"}
+    routes = {
+        operations = {
+            "notice.record" = {id = "platform-fixture-overlay-notice-record-http", path = "/overlay/notice/record"}
+        }
+        auth_modes = ["pat"]
+        path_prefix = "/overlay"
+        id_prefix = "platform-fixture-overlay"
+    }
 }
