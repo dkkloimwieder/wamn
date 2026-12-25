@@ -6,7 +6,9 @@ use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::PgPoolOptions;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::{ConnectionGuard, GuestStatementCache, Object, SessionIdentity, SqlError};
+use wamn_postgres::{
+    ConnectionGuard, DatabaseFault, GuestStatementCache, Object, SessionIdentity, SqlError,
+};
 use wamn_test_infrastructure::{database, identity};
 
 use crate::PgError;
@@ -331,6 +333,10 @@ async fn guest_statement_error_allows_rollback_and_connection_reuse() -> anyhow:
     ensure!(
         matches!(result, Err(SqlError::QueryError((code, _))) if code == "WAMN2"),
         "the guest statement did not receive the closed transaction error"
+    );
+    ensure!(
+        transaction.statement_fault() == Some(DatabaseFault::SqlState("22012".into())),
+        "the transaction did not keep the cause of the first failed statement"
     );
     let result = transaction
         .commit(Some(InvocationExecution::default()))
