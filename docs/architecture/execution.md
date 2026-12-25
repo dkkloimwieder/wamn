@@ -1575,6 +1575,7 @@ NATS retries unadmitted events within the [delivery limits](platform-services.md
 At the end of the delay, the host stops accepting connections and refuses new HTTP requests on existing connections.
 The host waits for ingress connections to close and reserves time to stop workloads and clean up the native runtime.
 The host stops workloads locally and proceeds to native cleanup without waiting for the operator to send stop requests.
+Before native cleanup, the host stops its [capture readings](overview.md#capture-and-write-throttling), also if a workload did not stop. The readings continue until then, because the host accepts writes during the drain delay.
 After the workloads stop, the host sends the remaining [topic messages](platform-services.md#when-the-host-sends) during native cleanup, within the same deadline. Its NATS connection stays open for these sends.
 If the deadline passes first, the host logs `topic message lost` for each remaining message, with the cause `the host stopped`.
 After refusal, the edge closes idle upstream connections within about one renewal period (three seconds by default) plus its cleanup interval.

@@ -87,6 +87,7 @@ impl Settings {
 pub(super) struct Throttle {
     settings: Settings,
     projects: HashMap<ProjectId, (String, OnceCell<Signal>)>,
+    stopped: watch::Sender<bool>,
 }
 
 struct Signal {
@@ -226,11 +227,16 @@ impl OperationHost {
         for (id, database) in databases {
             projects.insert(id.clone(), (capture_slot(database)?, OnceCell::new()));
         }
-        self.capture = Throttle { settings, projects };
+        self.capture = Throttle {
+            settings,
+            projects,
+            stopped: watch::Sender::default(),
+        };
         Ok(self)
     }
 
-    pub(super) async fn monitor_capture(&self, project: &ProjectId) {
+    /// Start the sampler of `project` and wait for its first reading.
+    pub async fn monitor_capture(&self, project: &ProjectId) {
         let Some((slot, cell)) = self.capture.projects.get(project) else {
             return;
         };
@@ -241,17 +247,29 @@ impl OperationHost {
             let project = project.clone();
             let slot = slot.clone();
             let (sender, mut latest) = watch::channel((Instant::now(), ALL));
+            let mut stopped = self.capture.stopped.subscribe();
             tokio::spawn(async move {
-                monitor(&project, interval, sender, || {
+                let readings = monitor(&project, interval, sender, || {
                     settings.sample(&store, &project, &slot)
-                })
-                .await;
+                });
+                tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(|stopped| *stopped) => {}
+                    () = readings => {}
+                }
             });
             // Give the first sample the same time limit at bind time. Requests never wait.
             let _ = tokio::time::timeout(SAMPLE_TIMEOUT, latest.changed()).await;
             Signal::new(latest)
         })
         .await;
+    }
+
+    /// End all samplers, including a reading in progress, and let no new sampler run.
+    ///
+    /// The last reading expires, and then the host refuses all writes.
+    pub fn stop_capture_samplers(&self) {
+        self.capture.stopped.send_replace(true);
     }
 
     /// Return the retry delay in milliseconds when this write must wait for capture.
@@ -277,6 +295,7 @@ impl Throttle {
         Self {
             settings,
             projects: [(project, (String::new(), OnceCell::new_with(Some(signal))))].into(),
+            stopped: watch::Sender::default(),
         }
     }
 }
