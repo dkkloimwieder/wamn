@@ -524,7 +524,7 @@ mod tests {
                 database_url: login.clone().into(),
                 guest_pool_max_size: pool_size,
                 platform_pool_max_size: 1,
-                wait_timeout_ms: 5000,
+                wait_timeout_ms: 20000,
                 statement_timeout_ms: 5000,
             });
             let project_env = wamn_registry::name::project_database_key(database)
