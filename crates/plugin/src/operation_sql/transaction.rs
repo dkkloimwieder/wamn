@@ -7,7 +7,8 @@ use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::{
-    ConnectionGuard, Object, SqlError, connection_lost, destroy_connection, map_pg_error,
+    ConnectionGuard, DatabaseFault, Object, SqlError, connection_lost, destroy_connection,
+    map_pg_error,
 };
 use wamn_registry::AppName;
 
@@ -26,6 +27,8 @@ pub(super) struct TxnState {
     // A finished handle can keep its connection for host rollback.
     conn: Option<Object>,
     pub(super) finished: bool,
+    /// The cause of the first guest statement that failed.
+    statement_fault: Option<DatabaseFault>,
 }
 
 pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
@@ -51,6 +54,7 @@ impl Transaction {
             state: Arc::new(Mutex::new(TxnState {
                 conn: Some(connection.into_connection()),
                 finished: false,
+                statement_fault: None,
             })),
             finish: Mutex::new(None),
             topics: TopicQueue::default(),
@@ -87,7 +91,9 @@ impl Transaction {
         params: Vec<SqlValue>,
         statement_span: tracing::Span,
     ) -> Result<SqlRows, SqlError> {
-        let connection = ConnectionGuard::new(take_conn(&self.state)?);
+        let connection =
+            take_conn(&self.state).inspect_err(|error| keep_statement_fault(&self.state, error))?;
+        let connection = ConnectionGuard::new(connection);
         open_stream(
             connection,
             Arc::clone(&self.state),
@@ -97,6 +103,15 @@ impl Transaction {
             statement_span,
         )
         .await
+    }
+
+    /// The cause of the first guest statement that failed.
+    pub(crate) fn statement_fault(&self) -> Option<DatabaseFault> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .statement_fault
+            .clone()
     }
 
     pub(crate) fn stage_finish(&self, operation: &CanonicalName, key: &str, result: String) {
@@ -385,6 +400,15 @@ impl Transaction {
             .await
             .map_err(|error| map_pg_error(&error))
     }
+}
+
+/// Keep the cause of a failed guest statement, unless an earlier one failed.
+pub(super) fn keep_statement_fault(state: &SharedTxnState, error: &SqlError) {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .statement_fault
+        .get_or_insert_with(|| error.into());
 }
 
 pub(super) fn close_statement_access(state: &SharedTxnState, rollback: Option<ConnectionGuard>) {

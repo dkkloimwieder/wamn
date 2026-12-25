@@ -698,6 +698,16 @@ async fn handler_delivery() -> anyhow::Result<()> {
             unavailable,
             vec![("step", "begin and claim"), ("sqlstate", "42501")],
         ),
+        (
+            format!("REVOKE INSERT ON inventory.counter_event FROM {app_role}"),
+            format!("GRANT INSERT ON inventory.counter_event TO {app_role}"),
+            "handler returned an error",
+            vec![
+                ("node_error", "terminal"),
+                ("step", "handler statement"),
+                ("sqlstate", "42501"),
+            ],
+        ),
         // PostgreSQL puts the row value in the detail of this error.
         (
             format!(
@@ -718,7 +728,12 @@ async fn handler_delivery() -> anyhow::Result<()> {
             ),
             accept.into(),
             "handler returned an error",
-            vec![("node_error", "terminal"), ("rollback_sqlstate", "57P01")],
+            vec![
+                ("node_error", "terminal"),
+                ("step", "handler statement"),
+                ("sqlstate", "22012"),
+                ("rollback_sqlstate", "57P01"),
+            ],
         ),
         // The sleep lets PostgreSQL act on the signal inside the statement, so
         // the connection is lost before the rollback.
@@ -731,6 +746,8 @@ async fn handler_delivery() -> anyhow::Result<()> {
             "handler returned an error",
             vec![
                 ("node_error", "terminal"),
+                ("step", "handler statement"),
+                ("sqlstate", "57P01"),
                 ("rollback_error_type", "connection lost"),
             ],
         ),

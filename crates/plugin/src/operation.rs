@@ -1336,7 +1336,8 @@ pub struct EventHandler<'a> {
 #[derive(Debug)]
 pub struct HandlerFailure {
     pub type_: HandlerFailureType,
-    /// The database failure that ended the attempt.
+    /// The database failure that ended the attempt. For a handler error, this is
+    /// the first statement of the handler that failed.
     pub cause: Option<DatabaseCause>,
     /// A rollback that failed after `type_` had ended the attempt.
     pub rollback: Option<DatabaseFault>,
@@ -1483,11 +1484,20 @@ impl OperationHost {
                         HandlerFailure::database(type_, "commit", &error)
                     });
             }
+            let type_ = result.err().unwrap_or(Failure::Stopping);
+            let cause = matches!(type_, Failure::Guest(_))
+                .then(|| transaction.session.statement_fault())
+                .flatten()
+                .map(|fault| DatabaseCause {
+                    step: "handler statement",
+                    fault,
+                });
             // Stop the rollback here, so that the caller gets the handler error.
             let rollback = transaction.session.rollback_before(deadline).await;
             return Err(HandlerFailure {
+                type_,
+                cause,
                 rollback: rollback.err().map(|error| (&error).into()),
-                ..result.err().unwrap_or(Failure::Stopping).into()
             });
         }
         result.map_err(Into::into)
