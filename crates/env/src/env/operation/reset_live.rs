@@ -83,13 +83,14 @@ impl Installed {
         Ok(())
     }
 
-    /// Require that `change` alone turns an accepted reset into a refused one.
-    async fn refuses_after(mut self, change: &str) -> Result<()> {
+    /// Require that `change` alone turns an accepted reset into a refused one. Return the refusal.
+    async fn refuses_after(mut self, change: &str) -> Result<anyhow::Error> {
         set_role(&self.project, true).await?;
         self.check().await?;
         database::execute(&mut self.project.admin().await?, change).await?;
-        assert!(self.check().await.is_err());
-        self.assert_kept().await
+        let refusal = self.check().await.err().expect("the change refuses reset");
+        self.assert_kept().await?;
+        Ok(refusal)
     }
 }
 
@@ -171,18 +172,21 @@ async fn missing_event_function_refuses_reset_and_keeps_the_project() -> Result<
     install()
         .await?
         .refuses_after("DROP FUNCTION wamn_authority.event_transaction()")
-        .await
+        .await?;
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn captured_partition_refuses_reset_and_keeps_the_project() -> Result<()> {
-    install()
+    let refusal = install()
         .await?
         .refuses_after(
             "CREATE TABLE fixture_app.parent (id int NOT NULL) PARTITION BY RANGE (id);
              ALTER TABLE fixture_app.parent
                  ATTACH PARTITION fixture_app.item FOR VALUES FROM (0) TO (100)",
         )
-        .await
+        .await?;
+    assert!(refusal.to_string().contains("fixture_app.item"));
+    Ok(())
 }

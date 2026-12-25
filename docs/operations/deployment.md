@@ -1277,6 +1277,8 @@ Before stopping users, WAMN resolves all retained package artifacts and validate
 It also checks the handlers and the captured tables of the installed packages. It refuses the reset, stops nothing and keeps all data in these cases:
 
 - A handler role is inactive.
+- A handler names a model that its installed source package does not capture.
+- A published table belongs to a model that its installed package excludes from capture.
 - The project database lacks the event function `wamn_authority.event_transaction()`. Refresh the environment first.
 - A captured or published table is missing or cannot be [published](../architecture/data-access.md#event-capture). If a failed upgrade dropped or renamed the table, first deploy a corrected version of the package.
 
