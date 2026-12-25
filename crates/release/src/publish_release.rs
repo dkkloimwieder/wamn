@@ -6,9 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, ensure};
 
 use wamn_component_policy::AdmittedComponentOperation;
-use wamn_package::{
-    OperationType, PackageCoordinate, ServingAttachment, validate_canonical_operation_for_package,
-};
+use wamn_package::{OperationType, PackageCoordinate, ServingAttachment};
 use wamn_routes::exposure::{
     HttpRoute as AuthoredHttpRoute, canonical_http_route_template, normalize_http_route,
 };
@@ -255,147 +253,70 @@ pub fn parse_package(value: &str) -> Result<PackageCoordinate, String> {
     ))
 }
 
-fn has_base_exports<'a>(
-    dependency: &wamn_package::manifest::BaseDependencyRequirement,
-    mut operations: impl Iterator<Item = &'a wamn_package::canonical_name::CanonicalName>,
-) -> bool {
-    operations.any(|name| {
-        name.as_str().parse().is_ok_and(|operation| {
-            validate_canonical_operation_for_package(
-                &operation,
-                &dependency.package,
-                &dependency.version,
-            )
-            .is_ok()
-        })
-    })
-}
-
-fn runtime_schema<'a>(
-    manifest: &'a wamn_component_policy::PackageManifest,
-    manifests: &'a BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
-    composes: impl Fn(&wamn_package::manifest::BaseDependencyRequirement) -> bool,
-) -> anyhow::Result<Option<String>> {
-    let mut members = vec![manifest];
-    for dependency in manifest
-        .base_dependencies
+/// The schemas that the SQL declarations of one package name.
+fn declared_schemas(manifest: &wamn_component_policy::PackageManifest) -> BTreeSet<&str> {
+    let models = manifest.models.values().map(|model| &model.schema);
+    let internal = manifest
+        .internal_relations
         .values()
-        .filter(|dependency| composes(dependency))
-    {
-        members.push(
-            manifests
-                .get(&dependency.package)
-                .with_context(|| format!("missing base manifest {}", dependency.package))?,
-        );
-    }
-    let schemas = members
-        .into_iter()
-        .flat_map(|manifest| {
-            manifest
-                .models
-                .values()
-                .map(|model| model.schema.as_str())
-                .chain(
-                    manifest
-                        .internal_relations
-                        .values()
-                        .map(|relation| relation.schema.as_str()),
-                )
-                .chain(manifest.custom_operations.values().flat_map(|operation| {
-                    operation
-                        .relations
-                        .iter()
-                        .map(|relation| relation.schema.as_str())
-                }))
-        })
-        .collect::<BTreeSet<_>>();
-    match schemas.into_iter().collect::<Vec<_>>().as_slice() {
-        [] if manifest.declares_no_sql() => Ok(None),
-        [schema] => Ok(Some((*schema).to_owned())),
-        _ => anyhow::bail!(
-            "one runtime schema is required for package {}",
-            manifest.package.id
-        ),
-    }
+        .map(|relation| &relation.schema);
+    let operations = manifest
+        .custom_operations
+        .values()
+        .flat_map(|operation| &operation.relations)
+        .map(|relation| &relation.schema);
+    models
+        .chain(internal)
+        .chain(operations)
+        .map(wamn_package::manifest::source_name::SourceName::as_str)
+        .collect()
 }
 
-fn deployed_exports(
-    manifest: &wamn_component_policy::PackageManifest,
-) -> impl Iterator<Item = &wamn_package::canonical_name::CanonicalName> {
-    manifest
-        .deploy
-        .iter()
-        .flat_map(|deploy| deploy.components.values())
-        .flat_map(|component| component.descriptor.operations.keys())
-}
-
-/// Return whether the deployed package composes the integration base.
-pub fn composes_integration(manifest: &wamn_component_policy::PackageManifest) -> bool {
-    manifest.base_dependencies.values().any(|dependency| {
-        dependency.package.as_str() == "wamn_integration"
-            && has_base_exports(dependency, deployed_exports(manifest))
-    })
-}
-
-/// Derive the workload schema from its admitted exports and its composed packages.
+/// Derive the workload schema from the package and its composed bases.
+///
+/// A base is composed if its dependency lists operations. A composed base embeds its own composed
+/// bases, and all their SQL runs with the one `search_path` of the component.
+///
+/// # Errors
+///
+/// Returns an error that names the package, its bases and their schemas if the SQL needs more than
+/// one schema, or an error if a base manifest or the schema of a package with SQL is absent.
 pub fn deploy_runtime_schema(
     manifest: &wamn_component_policy::PackageManifest,
     manifests: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
 ) -> anyhow::Result<Option<String>> {
-    runtime_schema(manifest, manifests, |dependency| {
-        has_base_exports(dependency, deployed_exports(manifest))
-    })
-}
-
-/// Resolve the declared dependency permissions of an integration application.
-/// Use the manifests of the packages in the deployment.
-pub fn app_dependency_permissions(
-    manifest: &wamn_component_policy::PackageManifest,
-    manifests: &BTreeMap<&wamn_package::PackageName, &wamn_component_policy::PackageManifest>,
-) -> anyhow::Result<BTreeSet<String>> {
-    let mut permissions = BTreeSet::new();
-    for dependency in manifest.base_dependencies.values() {
-        for operation in &dependency.operations {
+    let package = &manifest.package.id;
+    let mut members = BTreeMap::from([(package, declared_schemas(manifest))]);
+    let mut pending = vec![manifest];
+    while let Some(member) = pending.pop() {
+        for dependency in member.base_dependencies.values() {
+            if dependency.operations.is_empty() || members.contains_key(&dependency.package) {
+                continue;
+            }
             let base = manifests
                 .get(&dependency.package)
-                .with_context(|| format!("missing dependency manifest {}", dependency.package))?;
-            ensure!(
-                base.package.version == dependency.version,
-                "dependency {} version differs from the release",
-                dependency.package
-            );
-            let registered = base
-                .custom_operations
-                .get(operation)
-                .map(|operation| operation.permission().is_some())
-                .or_else(|| {
-                    base.models
-                        .values()
-                        .flat_map(|model| model.operations.values())
-                        .find(|declared| declared.permission == *operation)
-                        .map(|_| true)
-                })
-                .with_context(|| {
-                    format!(
-                        "declared dependency {}:{operation} is absent from the release",
-                        dependency.package
-                    )
-                })?;
-            if registered {
-                let canonical =
-                    wamn_package::manifest::canonical_operation_identity(&base.package, operation)?;
-                permissions.insert(
-                    canonical
-                        .as_str()
-                        .split_once('@')
-                        .expect("canonical operation has a version")
-                        .0
-                        .to_owned(),
-                );
-            }
+                .with_context(|| format!("missing base manifest {}", dependency.package))?;
+            members.insert(&base.package.id, declared_schemas(base));
+            pending.push(base);
         }
     }
-    Ok(permissions)
+    let schemas: BTreeSet<_> = members.values().flatten().copied().collect();
+    let mut names = schemas.into_iter();
+    match (names.next(), names.next()) {
+        (Some(schema), None) => Ok(Some(schema.to_owned())),
+        (None, _) if manifest.declares_no_sql() => Ok(None),
+        (None, _) => anyhow::bail!("one runtime schema is required for package {package}"),
+        (Some(_), Some(_)) => {
+            let members = members
+                .iter()
+                .map(|(member, schemas)| format!("{member} uses {schemas:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "package {package} and its composed bases need more than one runtime schema: {members}"
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -771,5 +692,62 @@ mod tests {
         extra.schema = "other_schema".parse().unwrap();
         manifest.models.insert("other".parse().unwrap(), extra);
         assert!(deploy_runtime_schema(&manifest, &manifests).is_err());
+    }
+
+    /// Resolve the schema of a package in `own_schema` with one base in `base_schema`.
+    fn schema_with_base(base_schema: &str, operations: &[&str]) -> anyhow::Result<Option<String>> {
+        let mut manifest = source_manifest();
+        manifest.custom_operations.clear();
+        manifest.internal_relations.clear();
+        let mut base = manifest.clone();
+        base.package.id = "base_package".parse().unwrap();
+        for model in manifest.models.values_mut() {
+            model.schema = "own_schema".parse().unwrap();
+        }
+        for model in base.models.values_mut() {
+            model.schema = base_schema.parse().unwrap();
+        }
+        manifest.base_dependencies = BTreeMap::from([(
+            "base".parse().unwrap(),
+            wamn_package::manifest::BaseDependencyRequirement {
+                package: base.package.id.clone(),
+                version: base.package.version.clone(),
+                digest: wamn_digest::bytes_sha256(b"base"),
+                operations: operations
+                    .iter()
+                    .map(|name| name.parse().unwrap())
+                    .collect(),
+            },
+        )]);
+        let manifests = BTreeMap::from([(base.package.id.clone(), base)]);
+        deploy_runtime_schema(&manifest, &manifests)
+    }
+
+    #[test]
+    fn composed_base_in_another_schema_is_refused() {
+        let error = schema_with_base("base_schema", &["item.record"])
+            .unwrap_err()
+            .to_string();
+        let package = source_manifest().package.id;
+        for name in [
+            package.as_str(),
+            "own_schema",
+            "base_package",
+            "base_schema",
+        ] {
+            assert!(error.contains(name), "{name} is absent from: {error}");
+        }
+    }
+
+    #[test]
+    fn composed_base_in_the_same_schema_is_accepted() {
+        let schema = schema_with_base("own_schema", &["item.record"]).unwrap();
+        assert_eq!(schema.as_deref(), Some("own_schema"));
+    }
+
+    #[test]
+    fn dependency_without_operations_does_not_count() {
+        let schema = schema_with_base("base_schema", &[]).unwrap();
+        assert_eq!(schema.as_deref(), Some("own_schema"));
     }
 }

@@ -1190,12 +1190,12 @@ Status reports application release state.
 The application HTTP Service carries its route and browser pins in the `wamn.dev/web-release` annotation.
 A source deploy builds and publishes once. A digest deploy starts with the published package.
 Both forms submit one operation. The operation Job resolves the package dependencies and environment bindings. It updates the project chart under its lifecycle lock.
-Before deployment, the worker opens the packages and refuses a handler that was built with another [`wamn:event` version](../architecture/platform-services.md#data-change-handlers). Rollback does not make this check.
+Before deployment, the worker opens the packages and refuses a handler that was built with another [`wamn:event` version](../architecture/platform-services.md#data-change-handlers). It also refuses a package whose SQL needs more than one [runtime schema](../architecture/data-access.md#schema-ownership). Rollback does not make these checks.
 Before deployment or explicit rollback, the worker recovers pending Helm releases.
 It uninstalls an interrupted first install. If an upgrade or rollback is pending, it lets Helm select the previous revision.
 It refuses if an enabled workflow calls a sibling or export absent from the candidate.
 It allows up to 120 seconds for the project database to accept a SQL connection.
-It applies pending SQL and creates the application principals before running `helm upgrade --wait=watcher --rollback-on-failure`.
+It applies pending SQL before running `helm upgrade --wait=watcher --rollback-on-failure`.
 The worker starts the Helm upgrade only if at least 120 seconds remain in the Job.
 The upgrade and readiness check share at most half of the remaining time. The worker reserves time for recovery and for reporting the result.
 Helm uses the upgrade timeout for its own rollback.

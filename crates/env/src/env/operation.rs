@@ -242,6 +242,9 @@ pub(super) async fn app(
             let packages = Packages::open(platform, digest).await?;
             // Recovery can change the workload. Refuse the packages first.
             handler_check::require_event_package(&packages.manifests)?;
+            for package in packages.manifests.values() {
+                wamn_release::publish_release::deploy_runtime_schema(package, &packages.manifests)?;
+            }
             let (deadline, readiness) = recover_release(platform, &document, &release).await?;
             let registry = platform.packages.repository(component_base).await?;
             for (package, component) in
@@ -263,7 +266,6 @@ pub(super) async fn app(
             let selection = document.apps.get_mut(name).expect("declared application");
             selection.current = Some(digest);
             selection.packages = packages.manifests.keys().cloned().collect();
-            let platform_domain = env_sql_effects::platform_domain(system).await?;
             let bindings =
                 bindings::analyse(system, project, &document, packages.manifests.values()).await?;
             let mut values = write::release_values(
@@ -292,13 +294,6 @@ pub(super) async fn app(
                 stage::sequence_defaults(&document.membership(), packages.manifests.values())?;
             env_sql_effects::check_workflows(project, &app).await?;
             apply_sql(platform, system, triple, &connection, &owner, &packages).await?;
-            env_sql_effects::materialize_app_principals(
-                &platform_domain,
-                &owner,
-                &wamn_registry::project_env_key(&triple.org, &triple.project, &triple.env),
-                &packages.manifests,
-            )
-            .await?;
             env_sql_effects::create_number_sequences(project, &sequences).await?;
             super::release::apply_app(
                 &platform.cluster,

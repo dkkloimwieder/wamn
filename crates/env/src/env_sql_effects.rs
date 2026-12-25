@@ -31,7 +31,6 @@ use wamn_postgres::database::ConnectionConfig;
 use wamn_postgres::provisioning_transaction as provision_project_env;
 use wamn_registry::{
     AppName, EnvName, OrgId, ProjectEnvKey, ProjectId, Triple, instance_suffix::InstanceSuffix,
-    platform_domain::PlatformDomain,
 };
 use wamn_routes::HostOperation;
 use wamn_workflow_graph::WorkflowGraph;
@@ -404,118 +403,6 @@ pub(crate) async fn wait_publication(
     .await
     .with_context(|| format!("wait for publication {publication}"))??;
     crate::capture_sql::remove_unpublished_triggers(&mut project, publication).await
-}
-
-/// Create each integration application principal and its declared dependency role.
-/// An identical apply writes no rows.
-///
-/// # Errors
-///
-/// Returns an error if an identity is disabled or a database write fails.
-pub(crate) async fn materialize_app_principals(
-    domain: &PlatformDomain,
-    project_url: &str,
-    project_env_key: &wamn_registry::ProjectEnvKey,
-    packages: &BTreeMap<wamn_package::PackageName, PackageManifest>,
-) -> anyhow::Result<()> {
-    use wamn_principal::PlatformComponent;
-
-    let apps = packages
-        .values()
-        .filter(|package| wamn_release::publish_release::composes_integration(package))
-        .collect::<Vec<_>>();
-    if apps.is_empty() {
-        return Ok(());
-    }
-    let mut project = connect_project(project_url).await?;
-    let mut transaction = project.begin().await?;
-    wamn_postgres::operation_grant_lock::lock_operation_grants(&mut transaction, project_env_key)
-        .await?;
-    wamn_postgres::bind_platform_principal(&mut transaction, PlatformComponent::Provisioning)
-        .await?;
-    for package in &apps {
-        let subject =
-            wamn_registry::resource_names::app_subject(project_env_key, &package.package.id);
-        wamn_identity::identity::app::service::write_service(
-            &mut transaction,
-            domain,
-            &subject,
-            &subject,
-        )
-        .await?;
-        let role = format!("app-{}", package.package.id.as_str().replace('_', "-"));
-        wamn_authentication::administration::create_role(&mut transaction, &role).await?;
-    }
-    write_runtime_grants(&mut transaction, project_env_key, &apps, packages).await?;
-    transaction.commit().await?;
-    Ok(())
-}
-
-/// Add the selected application's permissions while retaining grants needed by running code.
-/// Principals and generated roles must be active. Shared or authored roles refuse.
-async fn write_runtime_grants(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    project_env_key: &wamn_registry::ProjectEnvKey,
-    apps: &[&PackageManifest],
-    packages: &BTreeMap<wamn_package::PackageName, PackageManifest>,
-) -> anyhow::Result<()> {
-    let dependency_manifests = packages
-        .values()
-        .map(|package| (&package.package.id, package))
-        .collect();
-    for package in apps {
-        let subject =
-            wamn_registry::resource_names::app_subject(project_env_key, &package.package.id);
-        let principal =
-            wamn_identity::identity::app::service::active_service(transaction, &subject)
-                .await?
-                .with_context(|| {
-                    format!("application principal {subject} is absent or inactive")
-                })?;
-        let role = format!("app-{}", package.package.id.as_str().replace('_', "-"));
-        let owned: bool = sqlx::query(
-            "SELECT EXISTS (SELECT FROM platform.role WHERE name=$1 AND created_by=wamn_authority.platform_principal($3)) \
-             AND NOT EXISTS (SELECT FROM platform.user_role WHERE role_name=$1 AND user_id<>$2)",
-        )
-        .bind(&role)
-        .bind(sqlx::types::Uuid::from(principal))
-        .bind(wamn_principal::PlatformComponent::Provisioning.principal_name())
-        .fetch_one(&mut **transaction)
-        .await?
-        .get(0);
-        ensure!(
-            owned,
-            "application role {role} is missing, authored, or shared or resolve its ownership"
-        );
-        for permission in wamn_release::publish_release::app_dependency_permissions(
-            package,
-            &dependency_manifests,
-        )? {
-            wamn_authentication::administration::mutate_grant(
-                transaction,
-                project_env_key,
-                wamn_authentication::administration::GrantAuthority::Provisioning,
-                wamn_authentication::administration::GrantChange::Permission {
-                    role: &role,
-                    reference: &permission,
-                    grant: true,
-                },
-            )
-            .await?;
-        }
-        wamn_authentication::administration::mutate_grant(
-            transaction,
-            project_env_key,
-            wamn_authentication::administration::GrantAuthority::Provisioning,
-            wamn_authentication::administration::GrantChange::UserRole {
-                user_id: &principal,
-                role: &role,
-                grant: true,
-            },
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 /// Create the `platform.number_sequence` row of each sequence default that has none.
@@ -1615,8 +1502,4 @@ pub(crate) async fn installed_packages(
     project: &LifecycleLock,
 ) -> anyhow::Result<Vec<(PackageName, Option<Digest>)>> {
     Ok(crate::package_catalog::installed_package_artifacts(&mut *project.client().await).await?)
-}
-
-pub(crate) async fn platform_domain(system: &LifecycleLock) -> anyhow::Result<PlatformDomain> {
-    Ok(wamn_identity::identity::app::service::platform_domain(&mut *system.client().await).await?)
 }

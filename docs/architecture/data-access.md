@@ -23,7 +23,8 @@ Deployment sets one runtime schema for each SQL-bearing application in its workl
 It derives the schema from the models, internal relations and declared SQL relations of the application and its composed bases.
 An application can declare models that refer to base relations without defining model operations.
 The base retains ownership of those tables.
-Deployment refuses an application that spans multiple schemas.
+A base is composed if its entry in `base_dependencies` lists operations. The bases of a composed base count too.
+Deployment refuses a package whose SQL needs more than one schema, before it stops or changes anything. The error names the package, its composed bases and their schemas.
 The host uses the configured schema for unqualified SQL in the application's transactions.
 
 Package migrations run through SQLx under one restricted login for the project database.
@@ -1025,8 +1026,9 @@ The [integration base](../../packages/integrations/wamn_integration/README.md) o
 Its private operations own their SQL and generated application grants.
 An integration composes those operations and keeps domain records in the consumer application.
 The [REST connector](../../packages/integrations/rest_connector/README.md) calls the consumer's registered `item.record` command through a pinned workflow dependency.
+The base and the consumer use different schemas, so [deployment refuses the connector](#schema-ownership).
 
-Its schedule uses the application principal and requires the consumer command permission.
+Its schedule runs as the `workflow` user, and the workflow's execution role needs the consumer command permission.
 Its event workflow reads consumer item inserts and records each delivered item in the base log.
 Only the consumer schema requires CDC capture.
 
@@ -1383,11 +1385,8 @@ An intermediate state inside one transaction was never visible to another caller
 
 Stamps and log entries are correct for writes through the supported platform paths.
 On those paths, the triggers exist and every writer binds its executing principal and its operation.
+App deployment creates the `platform.number_sequence` row of each sequence that the packages declare, as [Numbering](#numbering) describes.
 `wamn env apply` runs the project migrations and writes the project platform rows.
-The release stage also creates one service principal for each application with a scheduled workflow, targeted to that environment.
-The stage writes the service row and its dependency grants in the project database.
-It reads the platform domain from `registry.meta.platform_domain`, and it refuses while that value is unset.
-It creates the `platform.number_sequence` row of each sequence that the packages declare, as [Numbering](#numbering) describes.
 It writes or reactivates a user row for each eligible user with project environment membership or inherited administration.
 When the user loses access to that project environment, projection disables the retained row and removes its role assignments.
 `write_project_authority` uses the system admin grant to set or remove the user's `admin` assignment in `platform.user_role`.

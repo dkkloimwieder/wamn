@@ -530,7 +530,6 @@ The host sets the executing principal in the `wamn.principal_id` setting of each
 
 - An authenticated caller of a route binds its principal id.
 - Native event admission, [Data change handlers](platform-services.md#data-change-handlers) and [topic handlers](platform-services.md#topic-handlers) run as the workflow user.
-- An automation delivery binds its admitted service principal.
 - A schedule delivery binds the environment's `workflow` user.
 - A workflow run binds its execution principal.
 - A legacy queue delivery or management candidate case binds `wamn:executor`.
@@ -843,15 +842,8 @@ The reader loads the publication and slot names from `reader.json` and the repli
 It uses the project's capture login and its own NATS Certificate.
 Reset stops the reader before discarding its backlog and broker events.
 
-Apply creates one service principal per application that composes `wamn_integration`, in each environment.
-Its subject is `wamn-app-<org>--<env>--<project>--<package id>`.
-The project service row uses `<subject>@<platform-domain>` as its email.
-Repeated applies retain its identity and grants.
-
-Publish authorizes the operations that the application declares as dependencies.
-Apply assigns a role with those permissions. Repeated applies write no principal or role rows.
 The executor's database role reads only `id`, `type`, `active`, and `email` from `platform."user"`.
-It can insert the principal into a run but cannot change that identity afterward.
+It can insert a principal into a run but cannot change that identity afterward.
 
 The [JSONata node](../../packages/guests/jsonata-expression/src/lib.rs) is a palette node compiled to wasm.
 Its parameter `expression` is JSONata text, and the node evaluates it on its input inside the guest.
