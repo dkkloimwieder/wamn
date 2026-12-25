@@ -177,6 +177,8 @@ The green head is the commit at which the merge run passed.
 6. If you commit after the green run, run `cargo xtask test-changes --base <green head>` and both no-run builds.
    Do not run the whole branch selection again.
 
+Do not run two Cargo builds or test runs at the same time in one build folder, because the codegen tests compile against its library files.
+
 A green result stays valid for the inputs that did not change.
 Every report names the tests that ran and the head that they ran on.
 

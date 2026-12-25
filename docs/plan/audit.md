@@ -34,7 +34,7 @@ This section is the one order of work for WAMN. It was added on 2026-12-12 at th
 | Outcome of each connection call | A span in a durable trace store (T16, Connection events). | One shared log archive (decisions 8 and 24.4). No SQL table per call. | This audit. |
 | Connection state changes | `platform.connection_event` rows (T16). Built (F, `deploy/sql/project-grants.sql`). | Durable state keeps its transactional owner. | Both agree. |
 | Host shutdown | "Design the fix separately" (T16, X5). | Decision 1. | This audit. |
-| Topic and Data change handlers in application code | W6. | Decision 25. | Data change merged 2026-12-24 (`wamn-j9zch`). Topic built on `app-topics` (`wamn-u2qhh`). |
+| Topic and Data change handlers in application code | W6. | Decision 25. | Data change merged 2026-12-24 (`wamn-j9zch`). Topic merged 2026-12-25 (`wamn-u2qhh`). |
 | Change capture | Earlier text. | Section 27, with the rulings of 2026-12-12. | This audit. |
 | Threat model, T6 to T8 targets, workflow design W1 to W13 | Owns them. | Does not restate them. | Repository plan, as reference. |
 
@@ -151,7 +151,7 @@ Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of 
 
 Epic 8 covers the remaining work in W1 to W13, the workflow calls to the shared logger (decision 8, deliverable 5), durable integration state (decision 24.3), `wamn-6n6uf` and `wamn-gdex`.
 Decisions 17 and 18, including DES-21, merged on 2026-12-23.
-Decision 25 Part 1 merged on 2026-12-24: Data change handlers and the redelivery limit (`wamn-j9zch`). Part 2, Topic, is built on `app-topics` (`wamn-u2qhh`).
+Decision 25 Part 1 merged on 2026-12-24: Data change handlers and the redelivery limit (`wamn-j9zch`). Part 2, Topic, merged on 2026-12-25 (`wamn-u2qhh`).
 
 ### H. Cleanup and records
 
@@ -956,7 +956,7 @@ Wildcards are allowed only in the operation and the topic part.
 - Each project has one consumer for each package, handler and topic. Apps that run the same package share it.
 - The host ends delivery after 32 failed deliveries and logs one error. This includes a long database outage. Data change workflows use the same policy.
 
-**Part 2.** Topic is built on `app-topics` (`wamn-u2qhh`).
+**Part 2.** Topic merged on 2026-12-25 (`wamn-u2qhh`).
 
 - Each project and environment gets a Topic stream of 256 MiB with seven days of retention.
 - The subject is `topic.<org>.<env>.<project>.<app>.<package>.<topic>`.
@@ -1278,7 +1278,7 @@ Section 27 records the capture rulings as well as the no-ordering ruling. Implem
 | 22 | Small items | None. |
 | 23 | Added in the walk | A read of control and the web proxy for two pods. |
 | 24 | Integration structure/state and connection diagnostics | Shared logging replaces SQL logging. Preserve transactional state. The 24.6 platform-table list stands (owner, 2026-12-12). |
-| 25 | Decided 2026-12-23 | Data change handlers merged 2026-12-24 (`wamn-j9zch`). Topic built on `app-topics` (`wamn-u2qhh`). |
+| 25 | Decided 2026-12-23 | Data change handlers merged 2026-12-24 (`wamn-j9zch`). Topic merged 2026-12-25 (`wamn-u2qhh`). |
 | 26 | Operational configuration independent of product builds | Initial scope: DB tuning/input, one consistent resolution, effective config hash and reliable retry. Revision/provenance machinery deferred. Remains outside the current PG19/CDC block. |
 | 27 | CDC ordering dropped; capture by listed tables in the publication, a fixed capture setting, capture for the project's life and PostgreSQL 19 first are settled | Group A of "Plan of work": the run, the owner's ruling on its faults, the capture window test, then the rest of DEP-02; stop and report. No PG18 publication work, new revision framework or workflow change. |
 

@@ -317,7 +317,7 @@ Data change handlers and workflow admission follow the same [delivery limits](..
 
 ### W5. Topics
 
-Built on `app-topics` (`wamn-u2qhh`). [Decision 25](audit.md#25-handlers-for-data-change-and-topic-in-application-code) records the contract.
+Merged on 2026-12-25 (`wamn-u2qhh`). [Decision 25](audit.md#25-handlers-for-data-change-and-topic-in-application-code) records the contract.
 
 - Topic messages get a second stream per project and environment, separate from the data change stream, with the same limits as environment data: 256 MiB and 7 days, dropping the oldest message when full.
 - The subject is `topic.<org>.<env>.<project>.<app>.<package>.<topic>`.
@@ -331,7 +331,7 @@ Built on `app-topics` (`wamn-u2qhh`). [Decision 25](audit.md#25-handlers-for-dat
 
 [Decision 25](audit.md#25-handlers-for-data-change-and-topic-in-application-code) covers both types.
 [Data change handlers](../architecture/platform-services.md#data-change-handlers) merged on 2026-12-24.
-[Topic handlers](../architecture/platform-services.md#topic-handlers) are built on `app-topics` (`wamn-u2qhh`). They use `event_handler` with `topics` and `role`.
+[Topic handlers](../architecture/platform-services.md#topic-handlers) merged on 2026-12-25 (`wamn-u2qhh`). They use `event_handler` with `topics` and `role`.
 Write `<package>.<topic>` with wildcards only in the topic. One handler can list both types.
 `event-input` has the field `topic` for both types: the exact name without wildcards.
 
