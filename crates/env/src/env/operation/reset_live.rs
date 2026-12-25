@@ -1,14 +1,14 @@
 //! Checks that a reset makes before it stops the project.
 
 use super::{
-    DatabaseConnection, DeployPackages, LifecycleLock, apply_package,
-    capture_recovery_live::{release, request},
+    DatabaseConnection, DeployPackages, LifecycleLock, Packages, apply_package,
+    capture_recovery_live::{publication, release, request},
     reset_packages,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
-use sqlx::Connection as _;
-use wamn_digest::bytes_sha256;
+use sqlx::{Connection as _, PgConnection};
+use wamn_digest::{Digest, bytes_sha256};
 use wamn_registry::Triple;
 use wamn_test_infrastructure::{
     database,
@@ -35,9 +35,65 @@ async fn set_role(project: &database::Project, active: bool) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn inactive_handler_role_refuses_reset_and_keeps_the_project() -> Result<()> {
+/// A project with one installed package, one captured table and one row.
+struct Installed {
+    project: database::Project,
+    registry: DeployPackages,
+    artifact_base: Value,
+    digest: Digest,
+    owner: String,
+    publication: String,
+    observer: PgConnection,
+    _server: Server,
+    _scratch: tempfile::TempDir,
+}
+
+impl Installed {
+    /// Make the checks of a reset.
+    async fn check(&self) -> Result<Packages> {
+        let triple = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
+        LifecycleLock::hold(
+            DatabaseConnection::Direct(&self.owner),
+            &triple,
+            async |lock| {
+                reset_packages(
+                    &self.registry,
+                    self.artifact_base.as_str(),
+                    lock,
+                    &triple.env,
+                    &self.publication,
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    async fn assert_kept(&mut self) -> Result<()> {
+        let installed: Option<String> =
+            sqlx::query_scalar("SELECT artifact_digest FROM catalog.package WHERE package_id = $1")
+                .bind("fixture")
+                .fetch_one(&mut self.observer)
+                .await?;
+        assert_eq!(installed, Some(self.digest.to_string()));
+        let rows: Vec<i32> = sqlx::query_scalar("SELECT id FROM fixture_app.item")
+            .fetch_all(&mut self.observer)
+            .await?;
+        assert_eq!(rows, [42]);
+        Ok(())
+    }
+
+    /// Require that `change` alone turns an accepted reset into a refused one.
+    async fn refuses_after(mut self, change: &str) -> Result<()> {
+        set_role(&self.project, true).await?;
+        self.check().await?;
+        database::execute(&mut self.project.admin().await?, change).await?;
+        assert!(self.check().await.is_err());
+        self.assert_kept().await
+    }
+}
+
+async fn install() -> Result<Installed> {
     let project = database::project().await?;
     let scratch = tempfile::tempdir()?;
     let mut manifest = release("1.0.0")?;
@@ -83,38 +139,50 @@ async fn inactive_handler_role_refuses_reset_and_keeps_the_project() -> Result<(
     )
     .await?;
 
-    let triple = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
-    let check = || {
-        LifecycleLock::hold(
-            DatabaseConnection::Direct(owner.as_ref()),
-            &triple,
-            async |lock| {
-                reset_packages(
-                    &registry,
-                    settings["artifact_base"].as_str(),
-                    lock,
-                    &triple.env,
-                )
-                .await
-            },
-        )
-    };
-    set_role(&project, true).await?;
-    assert!(check().await?.manifests.contains_key("fixture"));
-    set_role(&project, false).await?;
-    let refusal = check().await.err().expect("the role is inactive");
-    assert!(refusal.to_string().contains("clerk"));
-
     let mut observer = database::observer(&project.postgres, &project.database).await?;
-    let installed: Option<String> =
-        sqlx::query_scalar("SELECT artifact_digest FROM catalog.package WHERE package_id = $1")
-            .bind(manifest.package.id.as_str())
-            .fetch_one(&mut observer)
-            .await?;
-    assert_eq!(installed, Some(digest.to_string()));
-    let rows: Vec<i32> = sqlx::query_scalar("SELECT id FROM fixture_app.item")
-        .fetch_all(&mut observer)
-        .await?;
-    assert_eq!(rows, [42]);
-    Ok(())
+    Ok(Installed {
+        publication: publication(&mut observer).await?,
+        project,
+        registry,
+        artifact_base: settings["artifact_base"].clone(),
+        digest,
+        owner,
+        observer,
+        _server: server,
+        _scratch: scratch,
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn inactive_handler_role_refuses_reset_and_keeps_the_project() -> Result<()> {
+    let mut installed = install().await?;
+    set_role(&installed.project, true).await?;
+    assert!(installed.check().await?.manifests.contains_key("fixture"));
+    set_role(&installed.project, false).await?;
+    let refusal = installed.check().await.err().expect("the role is inactive");
+    assert!(refusal.to_string().contains("clerk"));
+    installed.assert_kept().await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn missing_event_function_refuses_reset_and_keeps_the_project() -> Result<()> {
+    install()
+        .await?
+        .refuses_after("DROP FUNCTION wamn_authority.event_transaction()")
+        .await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn captured_partition_refuses_reset_and_keeps_the_project() -> Result<()> {
+    install()
+        .await?
+        .refuses_after(
+            "CREATE TABLE fixture_app.parent (id int NOT NULL) PARTITION BY RANGE (id);
+             ALTER TABLE fixture_app.parent
+                 ATTACH PARTITION fixture_app.item FOR VALUES FROM (0) TO (100)",
+        )
+        .await
 }

@@ -1274,7 +1274,12 @@ If a published table is a partition or an inherited table, [deploy a migration t
 Reset applies the packages again after it deletes the application data. A refusal at that point leaves the project without the refused package and the packages after it.
 
 Before stopping users, WAMN resolves all retained package artifacts and validates their migration files.
-It also checks the handlers of the installed packages. If a handler role is inactive, it refuses the reset and stops nothing.
+It also checks the handlers and the captured tables of the installed packages. It refuses the reset, stops nothing and keeps all data in these cases:
+
+- A handler role is inactive.
+- The project database lacks the event function `wamn_authority.event_transaction()`. Refresh the environment first.
+- A captured or published table is missing or cannot be [published](../architecture/data-access.md#event-capture). If a failed upgrade dropped or renamed the table, first deploy a corrected version of the package.
+
 The lifecycle lock excludes application deployment during reset.
 Reset stops application hosts and event users.
 It drops the objects owned by the migration login and restores that login's grants.

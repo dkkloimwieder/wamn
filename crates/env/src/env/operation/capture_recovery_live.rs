@@ -51,7 +51,7 @@ pub(super) fn request<'a>(
     })
 }
 
-async fn publication(observer: &mut sqlx::PgConnection) -> Result<String> {
+pub(super) async fn publication(observer: &mut sqlx::PgConnection) -> Result<String> {
     Ok(sqlx::query_scalar(
         "SELECT pubname::text FROM pg_publication WHERE pubowner = $1::text::regrole",
     )

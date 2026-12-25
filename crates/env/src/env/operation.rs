@@ -436,9 +436,7 @@ async fn apply_sql(
         for (id, next) in &packages.manifests {
             require_release_capture(&mut client, current.get(id).copied(), next).await?;
         }
-        env_sql_effects::require_published_capture(&mut client, &publication, &packages.manifests)
-            .await?;
-        handler_check::check(&mut client, &packages.manifests, &current).await?
+        check_packages(&mut client, &publication, &packages.manifests, &current).await?
     };
     env_sql_effects::check_capture_workflows(owner, &triple.env, &packages.manifests).await?;
     let migration = wamn_postgres::migration_scope::project_configuration(owner).await?;
@@ -487,6 +485,17 @@ async fn apply_sql(
     }
     .await;
     deployment_result(result, &invalid, capture)
+}
+
+/// Check the capture and the handlers of packages before WAMN applies or resets them.
+async fn check_packages(
+    client: &mut sqlx::PgConnection,
+    publication: &str,
+    incoming: &BTreeMap<PackageName, PackageManifest>,
+    installed: &BTreeMap<&PackageName, &PackageManifest>,
+) -> anyhow::Result<handler_check::Warnings> {
+    env_sql_effects::require_published_capture(client, publication, incoming).await?;
+    handler_check::check(client, incoming, installed).await
 }
 
 fn deployment_result(
@@ -762,6 +771,7 @@ async fn reset_packages(
     artifact_base: Option<&str>,
     project: &LifecycleLock,
     env: &EnvName,
+    publication: &str,
 ) -> anyhow::Result<Packages> {
     let unfinished = env_sql_effects::unfinished_runs(project, env, None).await?;
     ensure!(
@@ -779,13 +789,22 @@ async fn reset_packages(
         packages.artifacts.insert(id, artifact);
     }
     packages.order()?;
-    // The reset keeps the roles, so apply_sql accepts the same handlers after the deletion.
-    handler_check::check(
-        &mut *project.client().await,
+    // The reset keeps the roles and the event function, so apply_sql passes the same checks later.
+    let mut client = project.client().await;
+    check_packages(
+        &mut client,
+        publication,
         &packages.manifests,
         &BTreeMap::new(),
     )
     .await?;
+    // apply_package makes this check after its migrations, when the reset has deleted the rows.
+    let tables: Vec<_> = packages
+        .manifests
+        .values()
+        .flat_map(wamn_package::package_schema::captured_tables)
+        .collect();
+    env_sql_effects::require_replica_identity(&mut client, &tables).await?;
     Ok(packages)
 }
 
@@ -802,6 +821,9 @@ pub(super) async fn reset(
     let connection = env_sql_effects::connection(system, triple).await?;
     platform.prepare_database(&connection).await?;
     let owner = connection.to_json()?;
+    let instance = env_sql_effects::instance(system, triple).await?;
+    let publication =
+        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
     LifecycleLock::hold(
         DatabaseConnection::Direct(&owner),
         triple,
@@ -811,6 +833,7 @@ pub(super) async fn reset(
                 platform.package_artifact_base.as_deref(),
                 project,
                 &triple.env,
+                &publication,
             )
             .await?;
             super::ensure::suspend_project(platform, system, triple, None).await?;
