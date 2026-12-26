@@ -250,6 +250,11 @@ pub struct ComponentDescriptor {
     pub imports_fingerprint: wamn_digest::Digest,
     pub effects: Vec<AdmittedComponentEffect>,
     pub connections: Vec<ComponentConnection>,
+    /// The digests of the pinned bases that the component bytes contain as direct members.
+    /// A base of an embedded base is in the descriptor of that base. Admission reads the bytes
+    /// and sets this field.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub embedded_bases: BTreeSet<wamn_digest::Digest>,
 }
 
 impl ComponentDescriptor {
@@ -268,7 +273,8 @@ impl ComponentDescriptor {
         )
     }
 
-    /// The descriptor of `component`. Its target is dropped.
+    /// The descriptor of `component`. Its target is dropped. An admitted component does not name
+    /// its embedded bases, so that field is empty.
     pub fn new(component: AdmittedComponent, connections: Vec<ComponentConnection>) -> Self {
         Self {
             component: component.component,
@@ -279,6 +285,7 @@ impl ComponentDescriptor {
             imports_fingerprint: component.imports_fingerprint,
             effects: component.effects,
             connections,
+            embedded_bases: BTreeSet::new(),
         }
     }
 
@@ -393,6 +400,7 @@ pub fn normalize_component_fact(
         imports_fingerprint,
         effects,
         connections,
+        embedded_bases: BTreeSet::new(),
     })
 }
 

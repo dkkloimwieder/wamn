@@ -272,32 +272,56 @@ fn declared_schemas(manifest: &wamn_component_policy::PackageManifest) -> BTreeS
         .collect()
 }
 
+/// The admitted descriptors of the published components of one package.
+fn published_descriptors(
+    manifest: &wamn_component_policy::PackageManifest,
+) -> impl Iterator<Item = &wamn_component_policy::ComponentDescriptor> {
+    manifest
+        .deploy
+        .iter()
+        .flat_map(|deploy| deploy.components.values())
+        .map(|component| &component.descriptor)
+}
+
 /// Derive the workload schema from the package and its composed bases.
 ///
-/// A base is composed if its dependency lists operations. A composed base embeds its own composed
-/// bases, and all their SQL runs with the one `search_path` of the component.
+/// A base is composed if a published component of the package contains it. A composed base can
+/// contain its own bases, and all their SQL runs with the one `search_path` of the component.
 ///
 /// # Errors
 ///
 /// Returns an error that names the package, its bases and their schemas if the SQL needs more than
-/// one schema, or an error if a base manifest or the schema of a package with SQL is absent.
+/// one schema, or an error if a composed base or the schema of a package with SQL is absent.
 pub fn deploy_runtime_schema(
     manifest: &wamn_component_policy::PackageManifest,
     manifests: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
 ) -> anyhow::Result<Option<String>> {
     let package = &manifest.package.id;
     let mut members = BTreeMap::from([(package, declared_schemas(manifest))]);
-    let mut pending = vec![manifest];
-    while let Some(member) = pending.pop() {
+    let mut visited = BTreeSet::new();
+    let mut pending: Vec<_> = published_descriptors(manifest)
+        .map(|component| (manifest, component))
+        .collect();
+    while let Some((member, component)) = pending.pop() {
         for dependency in member.base_dependencies.values() {
-            if dependency.operations.is_empty() || members.contains_key(&dependency.package) {
+            if !component.embedded_bases.contains(&dependency.digest)
+                || !visited.insert(dependency.digest)
+            {
                 continue;
             }
             let base = manifests
                 .get(&dependency.package)
                 .with_context(|| format!("missing base manifest {}", dependency.package))?;
+            let component = published_descriptors(base)
+                .find(|component| component.component_digest == dependency.digest)
+                .with_context(|| {
+                    format!(
+                        "base {} has no component {}",
+                        dependency.package, dependency.digest
+                    )
+                })?;
             members.insert(&base.package.id, declared_schemas(base));
-            pending.push(base);
+            pending.push((base, component));
         }
     }
     let schemas: BTreeSet<_> = members.values().flatten().copied().collect();
@@ -694,14 +718,25 @@ mod tests {
         assert!(deploy_runtime_schema(&manifest, &manifests).is_err());
     }
 
-    /// Resolve the schema of a package in `own_schema` with one base in `base_schema`.
-    fn schema_with_base(base_schema: &str, operations: &[&str]) -> anyhow::Result<Option<String>> {
-        schema_with_bases(&[("base_package", base_schema, operations)])
+    /// The digest of the one component of a base package.
+    fn component_digest(package: &str) -> wamn_digest::Digest {
+        wamn_digest::bytes_sha256(package.as_bytes())
     }
 
-    /// Resolve the schema of a package in `own_schema`. Each member depends on the next base,
-    /// given as its package, its schema and the operations that the dependency lists.
-    fn schema_with_bases(bases: &[(&str, &str, &[&str])]) -> anyhow::Result<Option<String>> {
+    /// Resolve the schema of a package in `own_schema` that pins one base in `base_schema`.
+    /// Its component contains the `embedded` bases.
+    fn schema_with_base(
+        base_schema: &str,
+        embedded: &[wamn_digest::Digest],
+    ) -> anyhow::Result<Option<String>> {
+        schema_with_bases(&[("base_package", base_schema, embedded)])
+    }
+
+    /// Resolve the schema of a package in `own_schema`. Each member pins the next base, given as
+    /// its package, its schema and the digests of the bases that the pinning component contains.
+    fn schema_with_bases(
+        bases: &[(&str, &str, &[wamn_digest::Digest])],
+    ) -> anyhow::Result<Option<String>> {
         let mut source = source_manifest();
         source.custom_operations.clear();
         source.internal_relations.clear();
@@ -712,34 +747,59 @@ mod tests {
             }
             manifest
         };
+        let publish = |manifest: &mut wamn_component_policy::PackageManifest,
+                       embedded: &[wamn_digest::Digest]| {
+            let digest = component_digest(manifest.package.id.as_str());
+            let component = wamn_package::manifest::deploy::PublishedComponent {
+                descriptor: wamn_component_policy::ComponentDescriptor {
+                    component: "member".parse().unwrap(),
+                    interface_version: "0.1.0".parse().unwrap(),
+                    component_digest: digest,
+                    operations: BTreeMap::new(),
+                    imports: Vec::new(),
+                    imports_fingerprint: wamn_digest::canonical_json_sha256(&serde_json::json!([])),
+                    effects: Vec::new(),
+                    connections: Vec::new(),
+                    embedded_bases: embedded.iter().copied().collect(),
+                },
+                image_digest: digest,
+            };
+            manifest.deploy = Some(wamn_package::manifest::deploy::CompiledDeploy {
+                routes: BTreeMap::new(),
+                declarations: BTreeMap::new(),
+                components: BTreeMap::from([("member".parse().unwrap(), component)]),
+                base_packages: BTreeMap::new(),
+            });
+        };
         let mut manifests = BTreeMap::new();
         let mut dependencies = BTreeMap::new();
-        for (package, schema, operations) in bases.iter().rev() {
+        let mut contained: &[wamn_digest::Digest] = &[];
+        for (package, schema, embedded) in bases.iter().rev() {
             let mut base = in_schema(schema);
             base.package.id = package.parse().unwrap();
             base.base_dependencies = dependencies;
+            publish(&mut base, contained);
+            contained = embedded;
             dependencies = BTreeMap::from([(
                 "base".parse().unwrap(),
                 wamn_package::manifest::BaseDependencyRequirement {
                     package: base.package.id.clone(),
                     version: base.package.version.clone(),
-                    digest: wamn_digest::bytes_sha256(b"base"),
-                    operations: operations
-                        .iter()
-                        .map(|name| name.parse().unwrap())
-                        .collect(),
+                    digest: component_digest(package),
+                    operations: vec!["item.record".parse().unwrap()],
                 },
             )]);
             manifests.insert(base.package.id.clone(), base);
         }
         let mut manifest = in_schema("own_schema");
         manifest.base_dependencies = dependencies;
+        publish(&mut manifest, contained);
         deploy_runtime_schema(&manifest, &manifests)
     }
 
     #[test]
     fn composed_base_in_another_schema_is_refused() {
-        let error = schema_with_base("base_schema", &["item.record"])
+        let error = schema_with_base("base_schema", &[component_digest("base_package")])
             .unwrap_err()
             .to_string();
         let package = source_manifest().package.id;
@@ -756,8 +816,16 @@ mod tests {
     #[test]
     fn base_of_a_composed_base_in_another_schema_is_refused() {
         let error = schema_with_bases(&[
-            ("base_package", "own_schema", &["item.record"]),
-            ("deep_package", "deep_schema", &["item.record"]),
+            (
+                "base_package",
+                "own_schema",
+                &[component_digest("base_package")],
+            ),
+            (
+                "deep_package",
+                "deep_schema",
+                &[component_digest("deep_package")],
+            ),
         ])
         .unwrap_err()
         .to_string();
@@ -768,12 +836,12 @@ mod tests {
 
     #[test]
     fn composed_base_in_the_same_schema_is_accepted() {
-        let schema = schema_with_base("own_schema", &["item.record"]).unwrap();
+        let schema = schema_with_base("own_schema", &[component_digest("base_package")]).unwrap();
         assert_eq!(schema.as_deref(), Some("own_schema"));
     }
 
     #[test]
-    fn dependency_without_operations_does_not_count() {
+    fn pinned_base_that_is_not_embedded_does_not_count() {
         let schema = schema_with_base("base_schema", &[]).unwrap();
         assert_eq!(schema.as_deref(), Some("own_schema"));
     }

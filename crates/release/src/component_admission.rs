@@ -196,6 +196,7 @@ mod tests {
         let operation = "observer-fixture:audit/observe@3.0.0".parse().unwrap();
         let component = ComponentDescriptor {
             connections: Vec::new(),
+            embedded_bases: BTreeSet::new(),
             component: primary.parse().unwrap(),
             interface_version: "0.1.0".parse().unwrap(),
             operations: BTreeMap::from([(
@@ -317,6 +318,7 @@ mod tests {
     ) -> ComponentDescriptor {
         ComponentDescriptor {
             connections: Vec::new(),
+            embedded_bases: BTreeSet::new(),
             component: name.parse().unwrap(),
             interface_version: "0.1.0".parse().unwrap(),
             operations: BTreeMap::from([(

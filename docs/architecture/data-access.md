@@ -23,7 +23,8 @@ Deployment sets one runtime schema for each SQL-bearing application in its workl
 It derives the schema from the models, internal relations and declared SQL relations of the application and its composed bases.
 An application can declare models that refer to base relations without defining model operations.
 The base retains ownership of those tables.
-A base is composed if its entry in `base_dependencies` lists operations. The bases of a composed base count too.
+A base is composed if a component of the application contains it. The build composes only a base that the component imports, so a pin in `base_dependencies` alone does not count.
+Admission reads the component bytes and records the digests of the pinned bases in the published component descriptor. The bases of a composed base count too.
 Deployment refuses a package whose SQL needs more than one schema, before it stops or changes anything. The error names the package, its composed bases and their schemas.
 The host uses the configured schema for unqualified SQL in the application's transactions.
 
@@ -1026,7 +1027,7 @@ The [integration base](../../packages/integrations/wamn_integration/README.md) o
 Its private operations own their SQL and generated application grants.
 An integration composes those operations and keeps domain records in the consumer application.
 The [REST connector](../../packages/integrations/rest_connector/README.md) calls the consumer's registered `item.record` command through a pinned workflow dependency.
-The base and the consumer use different schemas, so [deployment refuses the connector](#schema-ownership).
+The connector component contains the integration base but not the consumer, so its [runtime schema](#schema-ownership) is `wamn_integration`.
 
 Its schedule runs as the `workflow` user, and the workflow's execution role needs the consumer command permission.
 Its event workflow reads consumer item inserts and records each delivered item in the base log.
