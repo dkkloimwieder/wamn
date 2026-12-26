@@ -32,7 +32,7 @@ use wash_runtime::wit::{WitInterface, WitWorld};
 use crate::byte_stream::Device;
 use crate::config::{ConnectionConfig, HttpConnectionConfig};
 use crate::native_operation::native_workload::native_component_name;
-use crate::pending::{Pending, Saved};
+use crate::pending::{Delivery, Destination, Pending, Saved, read_answer};
 use crate::serving_context::ServingContext;
 use tokio::sync::watch;
 
@@ -184,7 +184,7 @@ impl Connections {
                     tokio::select! {
                         biased;
                         _ = stopped.wait_for(|stop| *stop) => (),
-                        () = pending.run(&name, &connection, retry) => (),
+                        () = pending.run(Some(&name), &connection, retry) => (),
                     }
                 })
             })
@@ -345,7 +345,7 @@ impl ComponentConnections {
             let headers = serde_json::to_string(&headers).expect("text headers serialize");
             let save = self.pending.save(
                 writes,
-                request.requirement,
+                Some(request.requirement),
                 method,
                 request.path_and_query,
                 headers,
@@ -408,10 +408,12 @@ fn cause(context: &str, error: impl Into<anyhow::Error>) -> String {
     bounded(message)
 }
 
-pub(crate) enum Delivery {
-    Answer(u16, Vec<u8>),
-    Down(String),
-    Refused(String),
+impl Destination for Arc<Connection> {
+    async fn deliver(&self, row: &Saved, limit: Instant) -> Delivery {
+        timeout_at(limit, self.forward(row))
+            .await
+            .unwrap_or_else(|error| Delivery::Down(format!("request timeout: {error}")))
+    }
 }
 
 impl Connection {
@@ -522,7 +524,7 @@ impl Connection {
         Ok(request)
     }
 
-    pub(crate) async fn deliver(self: &Arc<Self>, row: &Saved) -> Delivery {
+    async fn forward(self: &Arc<Self>, row: &Saved) -> Delivery {
         let Ok(request) = self.restore(row) else {
             return Delivery::Refused("invalid saved request".into());
         };
@@ -536,8 +538,8 @@ impl Connection {
             return Delivery::Down("HTTP 401".into());
         }
         match read_response(response).await {
-            Ok((_, body)) => Delivery::Answer(status, body),
-            Err(ResponseError::Limit) => Delivery::Answer(status, Vec::new()),
+            Ok((_, body)) => Delivery::Answer(read_answer(status, &body, row)),
+            Err(ResponseError::Limit) => Delivery::Answer(read_answer(status, &[], row)),
             Err(ResponseError::Lost(error)) => Delivery::Down(cause("response lost", error)),
         }
     }
@@ -787,7 +789,7 @@ mod tests {
         let store = EdgeStore::open(directory.path().join("edge.db"))
             .await
             .unwrap();
-        let pending = Pending::new(store, &settings.store, &settings.connection)
+        let pending = Pending::new(store, &settings.store, &settings.connection, false)
             .await
             .unwrap();
         let component = ComponentConnections {
@@ -831,7 +833,7 @@ mod tests {
         let store = EdgeStore::open(directory.path().join("edge.db"))
             .await
             .unwrap();
-        let pending = Pending::new(store.clone(), &settings.store, &settings.connection)
+        let pending = Pending::new(store.clone(), &settings.store, &settings.connection, false)
             .await
             .unwrap();
         let ConnectionConfig::Http(config) = settings.connection.remove("readings").unwrap() else {

@@ -30,12 +30,13 @@ Set `release.dir` to the installed directory and `release.digest` to the second 
 
 ## Serve
 
-The edge accepts [bundle format 4](../architecture/components.md#edge-bundle) and SQLite schema 4. Neither has an in-place upgrade.
+The edge accepts [bundle format 4](../architecture/components.md#edge-bundle) and SQLite schema 5. Neither has an in-place upgrade.
+The edge refuses to start with a store of an older schema. The `requests` commands refuse it too.
 
-1. Stop new work. Use the old binary to [drain stored requests](#manage-stored-requests). Resolve failed requests and check outstanding commands.
+1. Stop new work. Use the old binary to [drain stored requests](#manage-stored-requests). The new binary cannot send them. Resolve failed requests and check outstanding commands.
 2. Stop the old binary. Keep the old store for reference and choose a new, unused `store.db` path. A fresh store has no record of earlier commands.
-3. Install a format 4 bundle. Set `release.dir` and pin the SHA-256 digest of its `edge-release.json` in `release.digest`.
-4. Remove the entire `[http]` section. Configure [platform calls](#call-a-device) if needed. Start the new binary and [check status](#read-the-status-of-a-running-edge).
+3. If the bundle has an older format, install a format 4 bundle. Set `release.dir` and pin the SHA-256 digest of its `edge-release.json` in `release.digest`.
+4. If the configuration has an `[http]` section, remove it. Configure [platform calls](#call-a-device) if needed. Start the new binary and [check status](#read-the-status-of-a-running-edge).
 
 Copy [edge.example.toml](../../services/edge/edge.example.toml) and set the release, device and platform addresses.
 Run the edge with a configuration file.

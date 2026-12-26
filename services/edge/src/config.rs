@@ -213,6 +213,69 @@ pub(crate) struct StoreAndForward {
     pub timeout_seconds: u32,
 }
 
+/// The settings of store and forward as a section gives them, before the check.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetrySettings {
+    pub store_and_forward: bool,
+    pub max_attempts: Option<u32>,
+    pub retry_wait_seconds: Option<u32>,
+    pub max_retry_wait_seconds: Option<u32>,
+    pub timeout_seconds: Option<u32>,
+}
+
+impl RetrySettings {
+    /// Check the settings and add the defaults. None means that store and forward is off.
+    pub(crate) fn check(
+        self,
+        default_timeout_seconds: u32,
+        max_reconnect_wait_seconds: u32,
+    ) -> Result<Option<StoreAndForward>, String> {
+        let on = self.store_and_forward;
+        let retry = StoreAndForward {
+            max_attempts: setting("max_attempts", self.max_attempts, 20, on)?,
+            retry_wait_seconds: setting("retry_wait_seconds", self.retry_wait_seconds, 5, on)?,
+            max_retry_wait_seconds: setting(
+                "max_retry_wait_seconds",
+                self.max_retry_wait_seconds,
+                900,
+                on,
+            )?,
+            max_reconnect_wait_seconds,
+            timeout_seconds: setting(
+                "timeout_seconds",
+                self.timeout_seconds,
+                default_timeout_seconds,
+                on,
+            )?,
+        };
+        if !on {
+            return Ok(None);
+        }
+        if retry.max_retry_wait_seconds < retry.retry_wait_seconds {
+            return Err("max_retry_wait_seconds is below retry_wait_seconds".into());
+        }
+        if retry.max_reconnect_wait_seconds < retry.retry_wait_seconds {
+            return Err("max_reconnect_wait_seconds is below retry_wait_seconds".into());
+        }
+        Ok(Some(retry))
+    }
+}
+
+/// Check `max_reconnect_wait_seconds` and add its default.
+pub(crate) fn max_reconnect_wait(value: Option<u32>, allowed: bool) -> Result<u32, String> {
+    setting("max_reconnect_wait_seconds", value, 60, allowed)
+}
+
+fn setting(name: &str, value: Option<u32>, default: u32, allowed: bool) -> Result<u32, String> {
+    if value.is_some() && !allowed {
+        return Err(format!("{name} requires store_and_forward"));
+    }
+    if value == Some(0) {
+        return Err(format!("{name} must be positive"));
+    }
+    Ok(value.unwrap_or(default))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HttpConnectionSettings {
@@ -255,41 +318,23 @@ impl TryFrom<HttpConnectionSettings> for HttpConnectionConfig {
         if settings.store_and_forward && settings.token_file.is_none() {
             return Err("store_and_forward requires token_file".into());
         }
-        let setting = |name: &str, value: Option<u32>, default| {
-            if value.is_some() && !settings.store_and_forward {
-                return Err(format!("{name} requires store_and_forward"));
-            }
-            if value == Some(0) {
-                return Err(format!("{name} must be positive"));
-            }
-            Ok(value.unwrap_or(default))
-        };
-        let retry = StoreAndForward {
-            max_attempts: setting("max_attempts", settings.max_attempts, 20)?,
-            retry_wait_seconds: setting("retry_wait_seconds", settings.retry_wait_seconds, 5)?,
-            max_retry_wait_seconds: setting(
-                "max_retry_wait_seconds",
-                settings.max_retry_wait_seconds,
-                900,
-            )?,
-            max_reconnect_wait_seconds: setting(
-                "max_reconnect_wait_seconds",
-                settings.max_reconnect_wait_seconds,
-                60,
-            )?,
-            timeout_seconds: setting("timeout_seconds", settings.timeout_seconds, 70)?,
-        };
-        if retry.max_retry_wait_seconds < retry.retry_wait_seconds {
-            return Err("max_retry_wait_seconds is below retry_wait_seconds".into());
+        let reconnect = max_reconnect_wait(
+            settings.max_reconnect_wait_seconds,
+            settings.store_and_forward,
+        )?;
+        let store_and_forward = RetrySettings {
+            store_and_forward: settings.store_and_forward,
+            max_attempts: settings.max_attempts,
+            retry_wait_seconds: settings.retry_wait_seconds,
+            max_retry_wait_seconds: settings.max_retry_wait_seconds,
+            timeout_seconds: settings.timeout_seconds,
         }
-        if retry.max_reconnect_wait_seconds < retry.retry_wait_seconds {
-            return Err("max_reconnect_wait_seconds is below retry_wait_seconds".into());
-        }
+        .check(70, reconnect)?;
         Ok(Self {
             url,
             token_file: settings.token_file.map(Into::into),
             ca_file: settings.ca_file,
-            store_and_forward: settings.store_and_forward.then_some(retry),
+            store_and_forward,
         })
     }
 }
@@ -378,6 +423,54 @@ token_file = "/missing"
                 max_reconnect_wait_seconds: 60,
                 timeout_seconds: 70,
             })
+        );
+    }
+
+    #[test]
+    fn platform_retry_settings_need_store_and_forward_and_supply_defaults() {
+        let read = |settings: &str| {
+            let platform = "[platform]\nurl='wss://example.test'\ncreds_file='/missing'\n";
+            EdgeConfig::parse(&format!("{EXAMPLE}\n{platform}{settings}"))
+                .unwrap()
+                .platform
+                .unwrap()
+                .retry()
+        };
+        assert_eq!(read("").unwrap(), (60, None));
+        // The shorter limit of the direct mode has no conflict with a retry default.
+        let short = "max_reconnect_wait_seconds = 2\n";
+        assert_eq!(read(short).unwrap(), (2, None));
+        assert_eq!(
+            read("store_and_forward = true").unwrap(),
+            (
+                60,
+                Some(super::StoreAndForward {
+                    max_attempts: 20,
+                    retry_wait_seconds: 5,
+                    max_retry_wait_seconds: 900,
+                    max_reconnect_wait_seconds: 60,
+                    timeout_seconds: 5,
+                })
+            )
+        );
+        let refused = |settings: &str, setting: &str| {
+            let message = read(settings).unwrap_err().to_string();
+            assert!(
+                message.contains(&format!("platform.{setting}")),
+                "{message}"
+            );
+        };
+        for name in [
+            "max_attempts",
+            "retry_wait_seconds",
+            "max_retry_wait_seconds",
+            "timeout_seconds",
+        ] {
+            refused(&format!("{name} = 10"), name);
+        }
+        refused(
+            &format!("store_and_forward = true\n{short}"),
+            "max_reconnect_wait_seconds",
         );
     }
 

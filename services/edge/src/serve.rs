@@ -129,7 +129,15 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     } else {
         None
     };
-    let pending = Pending::new(store.clone(), &config.store, &config.connection).await?;
+    let pending = Pending::new(
+        store.clone(),
+        &config.store,
+        &config.connection,
+        platform
+            .as_ref()
+            .is_some_and(|platform| platform.store_and_forward().is_some()),
+    )
+    .await?;
     let connections = Arc::new(crate::connection::Connections::new(
         release.release(),
         config.connection,

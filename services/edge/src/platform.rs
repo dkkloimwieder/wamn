@@ -7,7 +7,8 @@ use async_nats::{ConnectOptions, Event, ServerError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
-use crate::{config::TargetConfig, connection, pending::timestamp};
+use crate::config::{RetrySettings, StoreAndForward, TargetConfig, max_reconnect_wait};
+use crate::{connection, pending::timestamp};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,16 +17,40 @@ pub(crate) struct Settings {
     url: String,
     creds_file: PathBuf,
     ca_file: Option<PathBuf>,
-    max_reconnect_wait_seconds: Option<u64>,
+    #[serde(default)]
+    store_and_forward: bool,
+    max_attempts: Option<u32>,
+    retry_wait_seconds: Option<u32>,
+    max_retry_wait_seconds: Option<u32>,
+    max_reconnect_wait_seconds: Option<u32>,
+    timeout_seconds: Option<u32>,
 }
 
 pub(crate) struct Connection {
     url: async_nats::ServerAddr,
     options: ConnectOptions,
     calls: Option<(String, String)>,
+    store_and_forward: Option<StoreAndForward>,
 }
 
 impl Settings {
+    /// The longest wait between two dials, and how to save topic messages.
+    pub(crate) fn retry(&self) -> anyhow::Result<(u32, Option<StoreAndForward>)> {
+        max_reconnect_wait(self.max_reconnect_wait_seconds, true)
+            .and_then(|reconnect| {
+                let topics = RetrySettings {
+                    store_and_forward: self.store_and_forward,
+                    max_attempts: self.max_attempts,
+                    retry_wait_seconds: self.retry_wait_seconds,
+                    max_retry_wait_seconds: self.max_retry_wait_seconds,
+                    timeout_seconds: self.timeout_seconds,
+                }
+                .check(5, reconnect)?;
+                Ok((reconnect, topics))
+            })
+            .map_err(|error| anyhow::anyhow!("platform.{error}"))
+    }
+
     pub(crate) fn prepare(self, target: &TargetConfig) -> anyhow::Result<Connection> {
         let url = url::Url::parse(&self.url).context("invalid platform.url")?;
         ensure!(
@@ -39,11 +64,7 @@ impl Settings {
             "platform.url requires a wss host and optional port"
         );
         let url = async_nats::ServerAddr::from_url(url).context("invalid platform.url")?;
-        let maximum = self.max_reconnect_wait_seconds.unwrap_or(60);
-        ensure!(
-            maximum > 0,
-            "platform.max_reconnect_wait_seconds must be positive"
-        );
+        let (maximum, store_and_forward) = self.retry()?;
 
         let creds = connection::read_private_file(&self.creds_file, u64::MAX)
             .context("platform.creds_file")?;
@@ -81,11 +102,12 @@ impl Settings {
             .ping_interval(Duration::from_secs(20))
             .retry_on_initial_connect()
             .max_reconnects(None)
-            .reconnect_delay_callback(move |attempt| delay(attempt, maximum));
+            .reconnect_delay_callback(move |attempt| delay(attempt, maximum.into()));
         Ok(Connection {
             url,
             options,
             calls,
+            store_and_forward,
         })
     }
 }
@@ -134,6 +156,11 @@ pub(crate) struct State {
 }
 
 impl Connection {
+    /// How to save topic messages. None means that the edge sends them directly.
+    pub(crate) fn store_and_forward(&self) -> Option<&StoreAndForward> {
+        self.store_and_forward.as_ref()
+    }
+
     pub(crate) fn role(&self) -> Option<&str> {
         self.calls.as_ref().map(|(_, role)| role.as_str())
     }
@@ -293,7 +320,12 @@ mod tests {
             url: "wss://example.org".into(),
             creds_file: path,
             ca_file: None,
+            store_and_forward: false,
+            max_attempts: None,
+            retry_wait_seconds: None,
+            max_retry_wait_seconds: None,
             max_reconnect_wait_seconds: None,
+            timeout_seconds: None,
         }
     }
 

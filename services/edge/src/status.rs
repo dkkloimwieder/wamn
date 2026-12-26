@@ -56,8 +56,13 @@ impl Facts {
     /// The status answer.
     async fn read(&self) -> anyhow::Result<Value> {
         let connections = self.pending.status().await?;
+        let topics = self.pending.topics_status().await?;
+        let mut platform = json!(self.platform.as_ref().map(|state| json!(&*state.borrow())));
+        if let Some(topics) = topics {
+            platform["topics"] = topics;
+        }
         Ok(json!({
-            "platform": self.platform.as_ref().map(|state| json!(&*state.borrow())),
+            "platform": platform,
             "started_at": self.started_at,
             "device": self.device.as_ref().map(|(dropped, failed)| {
                 json!({
@@ -206,23 +211,22 @@ pub async fn read(db: &Path) -> anyhow::Result<Value> {
 pub fn text_of(status: &Value) -> Result<String, std::fmt::Error> {
     let mut output = String::new();
     writeln!(output, "started_at\t{}", plain(&status["started_at"]))?;
-    for name in ["device", "platform"] {
-        if let Some(fields) = status[name].as_object() {
-            for (field, value) in fields {
-                writeln!(output, "{name}.{field}\t{}", plain(value))?;
-            }
-        }
-    }
-    if let Some(connections) = status["connections"].as_object() {
-        for (name, state) in connections {
-            if let Some(fields) = state.as_object() {
-                for (field, value) in fields {
-                    writeln!(output, "connection.{name}.{field}\t{}", plain(value))?;
-                }
-            }
-        }
-    }
+    write_fields(&mut output, "device", &status["device"])?;
+    write_fields(&mut output, "platform", &status["platform"])?;
+    write_fields(&mut output, "connection", &status["connections"])?;
     Ok(output)
+}
+
+/// Write one line for each field of `value`, with the names of the outer objects before it.
+fn write_fields(output: &mut String, prefix: &str, value: &Value) -> std::fmt::Result {
+    for (name, value) in value.as_object().into_iter().flatten() {
+        if value.is_object() {
+            write_fields(output, &format!("{prefix}.{name}"), value)?;
+        } else {
+            writeln!(output, "{prefix}.{name}\t{}", plain(value))?;
+        }
+    }
+    Ok(())
 }
 
 /// A JSON value as text: a string without its quotes.

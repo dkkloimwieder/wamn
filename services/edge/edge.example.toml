@@ -78,3 +78,11 @@ max_frame = 256
 # creds_file = "/etc/wamn-edge/device.creds" # only the owner has access: mode 0400 or 0600
 # ca_file = "/etc/wamn-edge/platform-ca.pem" # optional, in addition to system roots
 # max_reconnect_wait_seconds = 60
+# Save each topic message in [store] and send it when the platform answers.
+# Without it, a publish while the platform is down returns an error.
+# store_and_forward = true
+# These settings require store_and_forward.
+# max_attempts = 20
+# retry_wait_seconds = 5
+# max_retry_wait_seconds = 900
+# timeout_seconds = 5
