@@ -1190,12 +1190,12 @@ Status reports application release state.
 The application HTTP Service carries its route and browser pins in the `wamn.dev/web-release` annotation.
 A source deploy builds and publishes once. A digest deploy starts with the published package.
 Both forms submit one operation. The operation Job resolves the package dependencies and environment bindings. It updates the project chart under its lifecycle lock.
-Before deployment, the worker opens the packages and refuses a handler that was built with another [`wamn:event` version](../architecture/platform-services.md#data-change-handlers). Rollback does not make this check.
+Before deployment, the worker opens the packages and refuses a handler that was built with another [`wamn:event` version](../architecture/platform-services.md#data-change-handlers). It also refuses a package whose SQL needs more than one [runtime schema](../architecture/data-access.md#schema-ownership). Rollback does not make these checks.
 Before deployment or explicit rollback, the worker recovers pending Helm releases.
 It uninstalls an interrupted first install. If an upgrade or rollback is pending, it lets Helm select the previous revision.
 It refuses if an enabled workflow calls a sibling or export absent from the candidate.
 It allows up to 120 seconds for the project database to accept a SQL connection.
-It applies pending SQL and creates the application principals before running `helm upgrade --wait=watcher --rollback-on-failure`.
+It applies pending SQL before running `helm upgrade --wait=watcher --rollback-on-failure`.
 The worker starts the Helm upgrade only if at least 120 seconds remain in the Job.
 The upgrade and readiness check share at most half of the remaining time. The worker reserves time for recovery and for reporting the result.
 Helm uses the upgrade timeout for its own rollback.
@@ -1270,11 +1270,19 @@ The registry must authorize data loss by recording the environment as disposable
 Reset stays within the selected project database.
 
 Before a reset, pause writes and [let pending deliveries finish](queued-automation.md#let-pending-deliveries-finish).
-If a published table is a partition or an inherited table, [deploy a migration that removes its parent](#deployment-ordering) before the reset.
+Earlier versions of WAMN accepted a captured table with a parent, or with a generated column in its primary key. If an installed package still has such a table, [deploy a migration that corrects it](#deployment-ordering) before the reset.
 Reset applies the packages again after it deletes the application data. A refusal at that point leaves the project without the refused package and the packages after it.
 
 Before stopping users, WAMN resolves all retained package artifacts and validates their migration files.
-It also checks the handlers of the installed packages. If a handler role is inactive, it refuses the reset and stops nothing.
+It also checks the handlers and the capture settings of the installed packages. It refuses the reset, stops nothing and keeps all data in these cases:
+
+- A handler role is inactive.
+- A handler names a model that its installed source package does not capture. This can happen after a failed upgrade that installed the new base but not the new overlay. First deploy a corrected version of the package with the handler.
+- A published table belongs to a model that its installed package excludes from capture.
+- The project database lacks the event function `wamn_authority.event_transaction()`. Refresh the environment first.
+
+A captured table that a failed upgrade dropped, renamed or changed does not stop the reset. Reset builds the tables again from the installed packages.
+
 The lifecycle lock excludes application deployment during reset.
 Reset stops application hosts and event users.
 It drops the objects owned by the migration login and restores that login's grants.
@@ -1535,10 +1543,11 @@ wamn deploy --env env.yaml --app platform-fixture --release "$RELEASE_DIGEST"
 The operation worker holds the environment lock through SQL and the application rollout.
 A CI completion order does not set deployment precedence.
 
-Published tables must be permanent and have a primary key, even with [REPLICA IDENTITY FULL](../application-schema-changes.md#capture-previous-values).
+Published tables must be permanent and have a primary key without generated columns, even with [REPLICA IDENTITY FULL](../application-schema-changes.md#capture-previous-values).
 A partition or an inherited table [cannot be published](../architecture/data-access.md#event-capture).
-If a table with a parent is already published, WAMN refuses every later package deploy in that project.
-To correct this, add a migration that runs `ALTER TABLE <parent> DETACH PARTITION <table>` or `ALTER TABLE <table> NO INHERIT <parent>`. The parent then no longer includes the rows of that table.
+If a table with a parent or with a generated column in its primary key is already published, WAMN refuses every later package deploy in that project.
+To correct the key, add one migration file that [drops the primary key and adds one](../application-schema-changes.md#capture-previous-values) without generated columns.
+To remove the parent, add a migration that runs `ALTER TABLE <parent> DETACH PARTITION <table>` or `ALTER TABLE <table> NO INHERIT <parent>`. The parent then no longer includes the rows of that table.
 The check runs after the migrations of each package and covers all published tables. A release applies base packages first, so the check of a base package can refuse before a later package runs its migration.
 The deployment worker accepts only DEFAULT and FULL. It names invalid tables, keeps published tables and skips invalid additions after a failure.
 Before a platform upgrade that changes the event or handler contract, [disable all enabled Data change workflows](queued-automation.md#upgrade-data-change-workflows) in each affected environment.

@@ -889,7 +889,7 @@ interface state {
 - This does not combine workflow nodes. Current REST consumer and finish/checkpoint nodes use separate transactions; changing this state API alone cannot make them atomic. The incomplete workflow design must decide checkpoint/retry/replay behavior. [L20]
 - A new connection to the same outside account starts its sync from the beginning.
 - It is called state, not setting. A setting is something an admin sets.
-- Removed with the package: the pin in each consumer's `wamn.k`, the name match in `crates/release/src/publish_release.rs::composes_integration`, and the build order rule.
+- Removed with the package: the pin in each consumer's `wamn.k` and the build order rule. `composes_integration` no longer exists: `crates/release/src/publish_release.rs::deploy_runtime_schema` uses the bases that each component contains.
 - Remove `wamn_integration.log` after adapting its remaining append callers. It currently deduplicates delivery/record identifiers; it is not an ordinary text logger. Preserve any required delivery correctness in durable state/idempotency before deleting that mechanism. Diagnostic messages use decision 8.
 - Correction: the interface belongs in `wamn:connection`, which already resolves a connection from a requirement name. `wamn:integration` serves a component bound to one connection and takes no requirement name (F, `wit/`).
 - The guest-facing SQL-only alternative remains rejected: the host resolves a requirement to a connection and authenticated application. Internally, a narrow privileged platform function may perform the write on the **same guest transaction connection**, consistent with project grants. Do not grant broad platform writes or switch to a separate platform-pool transaction.

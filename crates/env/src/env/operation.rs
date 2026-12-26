@@ -242,6 +242,9 @@ pub(super) async fn app(
             let packages = Packages::open(platform, digest).await?;
             // Recovery can change the workload. Refuse the packages first.
             handler_check::require_event_package(&packages.manifests)?;
+            for package in packages.manifests.values() {
+                wamn_release::publish_release::deploy_runtime_schema(package, &packages.manifests)?;
+            }
             let (deadline, readiness) = recover_release(platform, &document, &release).await?;
             let registry = platform.packages.repository(component_base).await?;
             for (package, component) in
@@ -263,7 +266,6 @@ pub(super) async fn app(
             let selection = document.apps.get_mut(name).expect("declared application");
             selection.current = Some(digest);
             selection.packages = packages.manifests.keys().cloned().collect();
-            let platform_domain = env_sql_effects::platform_domain(system).await?;
             let bindings =
                 bindings::analyse(system, project, &document, packages.manifests.values()).await?;
             let mut values = write::release_values(
@@ -292,13 +294,6 @@ pub(super) async fn app(
                 stage::sequence_defaults(&document.membership(), packages.manifests.values())?;
             env_sql_effects::check_workflows(project, &app).await?;
             apply_sql(platform, system, triple, &connection, &owner, &packages).await?;
-            env_sql_effects::materialize_app_principals(
-                &platform_domain,
-                &owner,
-                &wamn_registry::project_env_key(&triple.org, &triple.project, &triple.env),
-                &packages.manifests,
-            )
-            .await?;
             env_sql_effects::create_number_sequences(project, &sequences).await?;
             super::release::apply_app(
                 &platform.cluster,
@@ -436,9 +431,7 @@ async fn apply_sql(
         for (id, next) in &packages.manifests {
             require_release_capture(&mut client, current.get(id).copied(), next).await?;
         }
-        env_sql_effects::require_published_capture(&mut client, &publication, &packages.manifests)
-            .await?;
-        handler_check::check(&mut client, &packages.manifests, &current).await?
+        check_packages(&mut client, &publication, &packages.manifests, &current).await?
     };
     env_sql_effects::check_capture_workflows(owner, &triple.env, &packages.manifests).await?;
     let migration = wamn_postgres::migration_scope::project_configuration(owner).await?;
@@ -487,6 +480,17 @@ async fn apply_sql(
     }
     .await;
     deployment_result(result, &invalid, capture)
+}
+
+/// Check the capture and the handlers of packages before WAMN applies or resets them.
+async fn check_packages(
+    client: &mut sqlx::PgConnection,
+    publication: &str,
+    incoming: &BTreeMap<PackageName, PackageManifest>,
+    installed: &BTreeMap<&PackageName, &PackageManifest>,
+) -> anyhow::Result<handler_check::Warnings> {
+    env_sql_effects::require_published_capture(client, publication, incoming).await?;
+    handler_check::check(client, incoming, installed).await
 }
 
 fn deployment_result(
@@ -762,6 +766,7 @@ async fn reset_packages(
     artifact_base: Option<&str>,
     project: &LifecycleLock,
     env: &EnvName,
+    publication: &str,
 ) -> anyhow::Result<Packages> {
     let unfinished = env_sql_effects::unfinished_runs(project, env, None).await?;
     ensure!(
@@ -779,9 +784,10 @@ async fn reset_packages(
         packages.artifacts.insert(id, artifact);
     }
     packages.order()?;
-    // The reset keeps the roles, so apply_sql accepts the same handlers after the deletion.
-    handler_check::check(
+    // The reset keeps the roles and the event function, so apply_sql passes the same checks later.
+    check_packages(
         &mut *project.client().await,
+        publication,
         &packages.manifests,
         &BTreeMap::new(),
     )
@@ -802,6 +808,9 @@ pub(super) async fn reset(
     let connection = env_sql_effects::connection(system, triple).await?;
     platform.prepare_database(&connection).await?;
     let owner = connection.to_json()?;
+    let instance = env_sql_effects::instance(system, triple).await?;
+    let publication =
+        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
     LifecycleLock::hold(
         DatabaseConnection::Direct(&owner),
         triple,
@@ -811,6 +820,7 @@ pub(super) async fn reset(
                 platform.package_artifact_base.as_deref(),
                 project,
                 &triple.env,
+                &publication,
             )
             .await?;
             super::ensure::suspend_project(platform, system, triple, None).await?;

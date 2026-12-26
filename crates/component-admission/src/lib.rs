@@ -108,8 +108,16 @@ fn validate_with_handlers(
 
     let component_digest = wamn_digest::bytes_sha256(component_bytes);
     let effects = derive_effects(&imports);
-    normalize_component_fact(request.declaration, component_digest, imports, effects)
-        .map_err(|source| ComponentAdmissionError::new(component_name.as_str(), source))
+    let mut descriptor =
+        normalize_component_fact(request.declaration, component_digest, imports, effects)
+            .map_err(|source| ComponentAdmissionError::new(component_name.as_str(), source))?;
+    descriptor.embedded_bases = embedded
+        .members
+        .iter()
+        .map(|(digest, _)| *digest)
+        .filter(|digest| request.base_digests.contains(digest))
+        .collect();
+    Ok(descriptor)
 }
 
 fn check_run_signature(
@@ -1053,6 +1061,26 @@ mod tests {
         // A package can pin a base that its workflow graphs name without composing it.
         validate_component_admission(&engine, &component_bytes(""), request_pinning(&base))
             .expect("a pinned base that is not composed admits");
+    }
+
+    #[test]
+    fn admission_records_only_the_pinned_bases_that_are_embedded() {
+        let engine = build_engine(&[]).expect("engine builds");
+        let base = base_bytes();
+        let absent = wamn_digest::bytes_sha256(b"a pinned base that is not embedded");
+        let mut request = request_pinning(&base);
+        request.base_digests.insert(absent);
+        // A composition also contains the application's own part, which no package pins.
+        let own_part = component_bytes("");
+        let bytes = composed(&composed(&component_bytes(""), &base), &own_part);
+
+        let component = validate_component_admission(&engine, &bytes, request)
+            .expect("a composed pinned base admits");
+
+        assert_eq!(
+            component.embedded_bases,
+            BTreeSet::from([wamn_digest::bytes_sha256(&base)])
+        );
     }
 
     // The engine parses a second handler export only with this feature enabled.

@@ -8,7 +8,9 @@ use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{ConnectionGuard, SqlError, map_pg_error};
 
-use super::transaction::{SharedTxnState, close_statement_access, restore_connection};
+use super::transaction::{
+    SharedTxnState, close_statement_access, keep_statement_fault, restore_connection,
+};
 use super::values::{PgParam, columns_of, decode_row};
 use super::{SqlRows, SqlValue};
 
@@ -68,6 +70,12 @@ pub(super) async fn open_stream(
             }) => result.unwrap_or_else(|| Err(interrupted_sql_error(&execution))),
             () = rows.closed() => Err(SqlError::ConnectionUnavailable),
         };
+        // A guest that stops reading ends its own statement. That is not a failure.
+        if let Err(error) = &result
+            && !rows.is_closed()
+        {
+            keep_statement_fault(&state, error);
+        }
         // Release the connection before reporting completion.
         if result.is_ok() {
             restore_connection(connection, &state);

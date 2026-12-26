@@ -518,6 +518,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
     let Plugins {
         handlers,
         native_event_bindings,
+        postgres,
         operations,
         files,
         routing,
@@ -630,17 +631,12 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         control_gone,
         drain_ingress(&ingress_server),
         workload_drain.stop_workloads(&native_host),
-        async {
-            // The control and the topic sender do not depend on each other. Send the
-            // remaining messages also if the control does not stop.
-            let (native, ()) = tokio::join!(
-                stop_native_after_control(control.shutdown(), async {
-                    Arc::clone(&native_host).stop().await
-                }),
-                topics.drain(),
-            );
-            native
-        },
+        clean_up_native(
+            &postgres,
+            control.shutdown(),
+            async { Arc::clone(&native_host).stop().await },
+            topics.drain(),
+        ),
         Shutdown {
             stop_http,
             probes: &probe_state,
@@ -664,6 +660,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
 struct Plugins {
     handlers: Vec<Arc<dyn plugin::HostPlugin>>,
     native_event_bindings: plugin::PluginBindings,
+    postgres: Arc<OperationHost>,
     operations: Arc<wamn_engine::operation::WamnOperation>,
     files: Arc<files::Files>,
     routing: Arc<IngressRouting>,
@@ -803,7 +800,7 @@ async fn plugins(
         Arc::new(plugin::wasi_otel::WasiOtel::default()),
         Arc::clone(&operations) as Arc<dyn plugin::HostPlugin>,
         Arc::clone(&workflow) as Arc<dyn plugin::HostPlugin>,
-        postgres,
+        Arc::clone(&postgres) as Arc<dyn plugin::HostPlugin>,
         // Keep routes in memory. PAT authentication reads grants from the project pool.
         Arc::clone(&ingress_routing) as Arc<dyn plugin::HostPlugin>,
         Arc::new(
@@ -819,6 +816,7 @@ async fn plugins(
     Ok(Plugins {
         handlers,
         native_event_bindings,
+        postgres,
         operations,
         files,
         routing: ingress_routing,
@@ -910,6 +908,25 @@ async fn stop_native_after_control(
     // An incomplete control shutdown can leave command tasks using plugins.
     stop_control.await.context("shut down host control")?;
     stop_host.await
+}
+
+/// Clean up after the workloads stop, or after their time to stop ends.
+async fn clean_up_native(
+    postgres: &OperationHost,
+    stop_control: impl Future<Output = anyhow::Result<()>>,
+    stop_host: impl Future<Output = anyhow::Result<()>>,
+    drain_topics: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    // Writes needed fresh capture readings until now. A sampler that continues
+    // can hold a pool connection until the shutdown deadline.
+    postgres.stop_capture_samplers();
+    // The control and the topic sender do not depend on each other. Send the
+    // remaining messages also if the control does not stop.
+    let (native, ()) = tokio::join!(
+        stop_native_after_control(stop_control, stop_host),
+        drain_topics,
+    );
+    native
 }
 
 struct Shutdown<'a> {
@@ -1309,6 +1326,118 @@ mod tests {
         )
         .await;
         assert!(result.unwrap_err().is::<UnexpectedStop>());
+    }
+
+    /// Start the capture sampler of `project`, as a workload start does.
+    async fn sampled_host(
+        pools: &Arc<WamnPostgres>,
+        project: &wamn_registry::ProjectId,
+        database: &str,
+    ) -> OperationHost {
+        let host = OperationHost::new(
+            Arc::clone(pools),
+            Arc::new(Authorization::new(Arc::clone(pools))),
+            MEMORY_CAP_BYTES as u64,
+            Arc::default(),
+        )
+        .with_capture_throttle(
+            wamn_plugin::capture::Settings::default(),
+            [(project, database)],
+        )
+        .unwrap();
+        host.monitor_capture(project).await;
+        host
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_ends_promptly_with_an_unreachable_database() {
+        // The listener completes each connection and never answers it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let project: wamn_registry::ProjectId = "billing".parse().unwrap();
+        let database = wamn_registry::name::project_env_database_name(
+            &"acme".parse().unwrap(),
+            &project,
+            &"dev".parse().unwrap(),
+            &"a1b2c3d4".parse().unwrap(),
+        );
+        let mut provider = wamn_postgres::StaticCredentialProvider::default();
+        provider.insert(
+            project.clone(),
+            wamn_postgres::ProjectConfig {
+                credentials: wamn_postgres::ClassCredentials::default().with_class(
+                    wamn_identity_protocol::AuthorityClass::Platform,
+                    format!("postgres://platform@{address}/{database}"),
+                ),
+                guest_pool_max_size: 1,
+                platform_pool_max_size: 1,
+                wait_timeout_ms: 2000,
+                statement_timeout_ms: 2000,
+            },
+        );
+        let pools = Arc::new(WamnPostgres::with_provider(Arc::new(provider)));
+        let postgres = sampled_host(&pools, &project, &database).await;
+
+        let (stop_http, _) = tokio::sync::watch::channel(false);
+        let delay = Duration::from_secs(5);
+        let started = Instant::now();
+        stop_combined_after(
+            async { Ok(()) },
+            std::future::pending(),
+            std::future::pending(),
+            async { Ok(()) },
+            async { Ok(()) },
+            clean_up_native(&postgres, async { Ok(()) }, async { Ok(()) }, async {}),
+            Shutdown {
+                stop_http,
+                probes: &ProbeState::default(),
+                workload_drain: &commands::WorkloadDrain::default(),
+                pools: &pools,
+                delay,
+                budget: shutdown_budget(300, delay).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() < delay + Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn a_write_during_the_drain_delay_is_accepted() -> anyhow::Result<()> {
+        use wamn_test_infrastructure::database;
+
+        let db = database::project().await?;
+        let project = wamn_registry::name::project_database_key(&db.database)
+            .unwrap()
+            .triple()
+            .project;
+        let pools = Arc::new(database::local_store(&db)?);
+        let postgres = sampled_host(&pools, &project, &db.database).await;
+
+        let (stop_http, _) = tokio::sync::watch::channel(false);
+        // A reading from before the drain expires within this delay.
+        let delay = Duration::from_secs(5);
+        stop_combined_after(
+            async { Ok(()) },
+            std::future::pending(),
+            std::future::pending(),
+            async {
+                assert_eq!(postgres.capture_retry_ms(&project), None);
+                Ok(())
+            },
+            async { Ok(()) },
+            clean_up_native(&postgres, async { Ok(()) }, async { Ok(()) }, async {}),
+            Shutdown {
+                stop_http,
+                probes: &ProbeState::default(),
+                workload_drain: &commands::WorkloadDrain::default(),
+                pools: &pools,
+                delay,
+                budget: shutdown_budget(300, delay)?,
+            },
+        )
+        .await
     }
 
     #[derive(Debug, clap::Parser)]

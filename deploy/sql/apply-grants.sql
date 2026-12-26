@@ -8,7 +8,7 @@ GRANT SELECT ON registry.org, registry.project_env,
     registry.target, identity.org_role, identity.project_role,
     identity.project_env_membership, identity.principal TO wamn_apply;
 GRANT SELECT ON registry.integration_type, registry.integration_type_version TO wamn_apply;
-GRANT SELECT (platform_domain) ON registry.meta TO wamn_apply;
+REVOKE SELECT (platform_domain) ON registry.meta FROM wamn_apply;
 REVOKE INSERT (org, id) ON registry.project FROM wamn_apply;
 GRANT SELECT (org, id, active) ON registry.project TO wamn_apply;
 GRANT INSERT (org, env, project, instance_suffix) ON registry.project_env TO wamn_apply;
