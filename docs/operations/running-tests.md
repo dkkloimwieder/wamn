@@ -274,13 +274,14 @@ Secret-redaction checks search for the actual supplied secret. Payload round tri
 `cargo xtask prepare-tests` builds `packages/target/wamn/edge-device` from the [device package](../../packages/fixtures/edge_device/README.md) and its grants for `wamn-edge` and the `edge_https` journey.
 The [format 4 bundle](../architecture/components.md#edge-bundle) contains the `edge_device` guest, serving manifest, role grants and `edge-release.json`.
 For `http_write`, set `WAMN_NATIVE_C_NATS_BIN` to the NATS server executable.
-The `platform` test uses Docker. The signed ingress route test in `wamn-plugin` reads the prepared `wasm32-wasip2/release/ingress.wasm`.
+The `platform` and `topics` tests use Docker. They start NATS with the image of the platform chart and need no variable. The signed ingress route test in `wamn-plugin` reads the prepared `wasm32-wasip2/release/ingress.wasm`.
 
 ```bash
 cargo test -p wamn-cli --test edge_bundle
 cargo test -p wamn-edge --lib --test device --test store_and_forward
 cargo test -p wamn-edge --test http_write -- --include-ignored
 cargo test -p wamn-edge --test platform -- --ignored
+cargo test -p wamn-edge --test topics -- --ignored
 cargo test -p wamn-plugin --test signed_route
 ```
 

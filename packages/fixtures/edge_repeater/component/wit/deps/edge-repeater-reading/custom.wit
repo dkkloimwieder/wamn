@@ -1,0 +1,5 @@
+interface repeat {
+  use wamn:event/event@0.2.0.{event-input};
+  use wamn:node/types@0.2.0.{node-error};
+  run: async func(input: event-input) -> result<_, node-error>;
+}

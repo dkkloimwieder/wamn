@@ -91,10 +91,8 @@ common::journey! {
         printer.set_nonblocking(true)?;
         let config = dir.join("edge.toml");
         let url = api.replacen("http://", "https://", 1);
-        fs::write(
-            &config,
-            format!(
-                r#"
+        let settings = format!(
+            r#"
 [target]
 org = "{org_name}"
 project = "{project}"
@@ -144,22 +142,33 @@ url = "{url}"
 token_file = "{root}/scale.pat"
 ca_file = "{root}/ca.pem"
 "#,
-                org_name = env.triple.org,
-                project = env.triple.project,
-                environment = env.triple.env,
-                bundle = bundle.display(),
-                printer_address = printer.local_addr()?,
-                root = dir.display(),
-                principal = Uuid::new_v4()
-            ),
-        )?;
+            org_name = env.triple.org,
+            project = env.triple.project,
+            environment = env.triple.env,
+            bundle = bundle.display(),
+            printer_address = printer.local_addr()?,
+            root = dir.display(),
+            principal = Uuid::new_v4()
+        );
         let program = org.cluster.outputs.wamn.with_file_name("wamn-edge");
-        let mut edge = Command::new(&program)
-            .kill_on_drop(true)
-            .arg("--config")
-            .arg(&config)
-            .spawn()?;
+        let start = || {
+            Command::new(&program)
+                .kill_on_drop(true)
+                .arg("--config")
+                .arg(&config)
+                .spawn()
+        };
         let socket = dir.join("status.sock");
+
+        // First the device loop publishes each reading as a topic message.
+        fs::write(&config, settings.replace("reading-send-http", "reading-publish-http"))?;
+        let mut edge = start()?;
+        wait(&mut edge, &socket, |s| s["platform"]["up"] == true).await?;
+        published(db, &mut serial).await?;
+        edge.kill().await?;
+
+        fs::write(&config, &settings)?;
+        let mut edge = start()?;
         let initial = wait(&mut edge, &socket, |s| s["platform"]["up"] == true).await?;
         let connected = initial["platform"]["last_success"].as_str().context("first connection")?;
         let mut status = std::process::Command::new(&program);
@@ -363,6 +372,35 @@ async fn delivered(db: &mut sqlx::PgConnection, label: &str) -> Result<()> {
     })
     .await
     .context("waiting for a counter")?
+}
+
+/// Publish a reading until the handler stores it. The handler receives no message from
+/// before its consumer exists.
+async fn published(db: &mut sqlx::PgConnection, serial: &mut File) -> Result<()> {
+    let frame = Uuid::new_v4().to_string();
+    let source: (Option<String>, Option<String>) = timeout(EDGE_WAIT, async {
+        loop {
+            writeln!(serial, "{frame}")?;
+            sleep(Duration::from_secs(1)).await;
+            let row = sqlx::query_as(
+                "SELECT app, device FROM inventory.topic_message
+                 WHERE body::jsonb ->> 'frame' = $1 LIMIT 1",
+            )
+            .bind(&frame)
+            .fetch_optional(&mut *db)
+            .await?;
+            if let Some(row) = row {
+                return anyhow::Ok(row);
+            }
+        }
+    })
+    .await
+    .context("waiting for the reading of the device")??;
+    ensure!(
+        source == (None, Some("scale".into())),
+        "unexpected message source: {source:?}"
+    );
+    Ok(())
 }
 
 // Each TCP write opens a connection and finishes before the device answers.

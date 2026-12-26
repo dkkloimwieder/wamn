@@ -174,6 +174,7 @@ pub(super) fn fixture(
                 WitInterface::from("wamn:log/logging@0.1.0"),
                 WitInterface::from("wamn:postgres/types,statements@0.4.0"),
                 WitInterface::from("wamn:topic/publisher@0.1.0"),
+                WitInterface::from("wamn:connection/http@0.1.0"),
             ],
         },
     };
@@ -297,6 +298,14 @@ pub(super) async fn host(
                 wamn_plugin::inbound::write,
             )
             .with_authenticator(Arc::new(Admin(user))),
+        ))?
+        .with_plugin(Arc::new(
+            wamn_plugin::bound_http::ConnectionHttp::new(
+                Arc::clone(&postgres.scopes),
+                Arc::new(wamn_http::transport::HttpTransport::new()?),
+                &wamn_plugin::host_policy::CONNECTION_HOST_POLICY,
+            )
+            .with_edge(broker.client()),
         ))?
         .with_plugin(operations)?
         .with_plugin(Arc::new(workflow))?
