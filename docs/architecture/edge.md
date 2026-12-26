@@ -147,8 +147,8 @@ It sets mode `0600` before listening. It removes the socket on shutdown.
 The socket uses its own accept loop and has no TCP port.
 
 The JSON answer contains `started_at`, `device`, `platform` and `connections`.
-Without `[platform]`, `platform` is null. Otherwise it contains `up`, `last_success` and `last_error`.
-If the edge saves topic messages or still holds some, `platform.topics` contains `waiting`, `oldest`, `failed` and `lost`, also without `[platform]`.
+With `[platform]`, `platform` contains `up`, `last_success` and `last_error`. If the edge saves topic messages, or its store held some at start, it also contains `topics` with `waiting`, `oldest`, `failed` and `lost`.
+Without `[platform]`, `platform` contains only `topics` if the store held topic messages at start. Otherwise it is null.
 Without a device, `device` is null. Otherwise it contains `dropped_frames` and `failed_calls`.
 Each connection entry reports `up`, `waiting`, `oldest`, `failed`, `lost`, `last_success` and `last_error`.
 A full store adds each deletion and refusal to `lost` for the affected connection or for the topic messages.

@@ -285,10 +285,12 @@ The command `reading.publish` of the [device application](../../packages/fixture
 
 1. [Connect to the platform](#connect-to-the-platform) and configure `[platform]`.
 2. Set `device.attachment` to `reading-publish-http`.
+   Make sure that the role in `device.role` has `reading.publish` in the [grants file](#build-and-install-a-bundle) of the bundle.
 3. To keep messages while the platform is not available, set `store_and_forward = true` in `[platform]`.
 4. In a package of the project, add a [topic handler](../architecture/platform-services.md#topic-handlers) for `edge_device.reading.captured`.
 
-The body is JSON with the trimmed `frame` and `captured_at`, the time when the edge read the frame.
+The body is JSON with the trimmed `frame` and `captured_at`.
+`captured_at` is the time when the device loop takes the frame, after the call for the previous frame ends. If a call is slow, this time is later than the arrival of the frame at the port.
 
 ## Read the status of a running edge
 

@@ -44,6 +44,8 @@ The workflow input is the whole event. Use `op` for the operation.
 Upgrade the edge devices of the project only after these steps. See the [upgrade of an edge](edge.md#upgrade).
 An inactive project gets its `TOPIC_` stream at the next environment apply or activation.
 
+Before a platform rollback, stop each edge device that publishes topic messages. An old host ends the delivery of each message that names a device.
+Calls to an upgraded edge device fail with 400 `invalid-header` until you upgrade the platform again.
 For a platform rollback, disable Data change workflows again and restore the app releases that ran on the old host. Their workflow service matches that host.
 An old host cannot read a `wamn.app` with topic names or base packages. A host from before handlers also cannot read one with Data change handlers. Rolling back the platform leaves retained events and topic messages unchanged.
 Wait until the old readers and hosts are in place before enabling workflows, so the new consumers skip retained events with `app`.

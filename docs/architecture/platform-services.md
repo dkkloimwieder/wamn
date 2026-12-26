@@ -472,7 +472,7 @@ On reactivation, the worker replaces revoked host and reader credentials before 
 The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
 The NATS plugin sets `workloadConfig: deny`.
 The `workflow` binding limits access to the two streams of the application's project and their subjects.
-Only the native workflow login and [device logins](edge.md#platform-connection) can publish to subjects under `topic.<org>.<env>.>`. A device login can publish only under its own name. NATS refuses a publish from the `workflow` login to these subjects.
+Only the native workflow login and [device logins](edge.md#platform-connection) can publish to subjects under `topic.<org>.<env>.>`. NATS refuses a publish from the `workflow` login to these subjects.
 The NATS HTTP monitor binds to loopback.
 
 ### Publish a topic message
@@ -572,7 +572,7 @@ Write `<package>.wamn.cdc.<model>.<op>`. Use `insert`, `update`, `delete` or `*`
 Name the source package and model exactly.
 One handler can list topics of both types. Topics within one handler must not overlap, wildcards included. Different handlers can listen to the same topic.
 The handler has no public route, workflow call, custom input, result value or declared errors.
-A package without SQL can have a handler and needs no model.
+A package without SQL and without a base package can have a handler and needs no model.
 
 ```wit
 interface observe {
