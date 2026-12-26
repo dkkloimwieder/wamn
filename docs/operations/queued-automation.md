@@ -31,7 +31,7 @@ If a replacement needs a different consumer filter or start sequence, disable th
 2. Install the new platform with `wamn platform deploy`. Do not deploy an app until step 4 is complete. A host from before the refresh refuses the new app release, and the app does not start.
 3. Make sure that every NATS member is up. Then run `wamn platform rollout`, which refreshes each environment. Refresh creates the `TOPIC_` stream of each active project and renews the NATS logins, so that hosts can publish topic messages. If a member is down, refresh stops and names it. Run the rollout again after the member returns.
 4. Wait for environment refresh to finish and make sure that all readers and host pods run the new version. Refresh updates active readers before hosts. An old reader ignores transaction metadata with `app`, so those events have no user and depth zero. An old host ends delivery of an event with `app`.
-5. Build and publish each package with a handler again. `event-input` has the new field `topic` and is now in the WIT package `wamn:event@0.1.0`. In each handler, take the type from `wamn:event/event@0.1.0` and not from `wamn:node/event@0.2.0`. If a handler was built with another version, deploy names the package and the handler and changes nothing. A rollback to an app release does not make this check, so do not roll back to a release from before the upgrade while the new host runs.
+5. Build and publish each package with a handler again. `event-input` has the new field `device` and is now in the WIT package `wamn:event@0.2.0`. In each handler, take the type from `wamn:event/event@0.2.0`. If a handler was built with another version, deploy names the package and the handler and changes nothing. A rollback to an app release does not make this check, so do not roll back to a release from before the upgrade while the new host runs.
 6. Redeploy every app with the new platform bundle. The application chart supplies the workflow service, which must match the host version. An app that you do not redeploy does not start on the new host, so plan for downtime until its redeploy.
 7. After the first deploy with a handler, make sure that [its consumer exists](#find-event-consumers). A new consumer starts at new messages, so JetStream does not deliver earlier messages to the handler.
 8. Enable the workflows you disabled, then resume writes. This creates new consumers with one exact [subject](../architecture/platform-services.md#events) filter per operation, including the package and model.
@@ -41,6 +41,7 @@ If a stored version has a condition, move the check to the first node after entr
 A run admitted before the upgrade from a version with a condition fails during recovery.
 The workflow input is the whole event. Use `op` for the operation.
 
+Upgrade the edge devices of the project only after these steps. See the [upgrade of an edge](edge.md#upgrade).
 An inactive project gets its `TOPIC_` stream at the next environment apply or activation.
 
 For a platform rollback, disable Data change workflows again and restore the app releases that ran on the old host. Their workflow service matches that host.
@@ -82,7 +83,7 @@ The name of a handler consumer starts with `handler_`. The name of a workflow co
 For each topic of the handler, find a `handler_` line with the matching filter:
 
 - A Data change topic has the filter `evt.<org>.<env>.<project>.<package>.<model>.<op>`.
-- A topic name has the filter `topic.<org>.<env>.<project>.*.<package>.<topic>`. The `*` after the project selects every app.
+- A topic name has the filter `topic.<org>.<env>.<project>.*.<package>.<topic>`. The `*` after the project selects every app and every edge device.
 
 The filter keeps the wildcards of the topic.
 If several handlers use one topic, each handler has its own line with the same filter.
@@ -93,7 +94,7 @@ If the line does not appear, search the host logs for `handler consumer unavaila
 
 ## Let pending deliveries finish
 
-1. Pause all writes, including direct SQL. Keep the applications and the reader running.
+1. Pause all writes, including direct SQL. Stop each edge device that publishes topic messages. Keep the applications and the reader running.
 2. Set `namespace` and `cluster` as in [Recover a lost CDC slot](backup-and-recovery.md#recover-a-lost-cdc-slot). Record the current write-ahead log position in the project database.
 
    ```bash
@@ -153,6 +154,8 @@ Search the logs of every host pod in the environment for these errors. They neve
 
 - `topic message lost` gives the app, topic, message ID and cause. The host drops a message 30 seconds after the commit, or earlier if the host stops.
 - `topic messages not sent because the commit outcome is unknown` gives only the message IDs. The rows can be in the database.
+
+For a message from an edge device, search the log of the edge for `publish failed`. If the edge saves its messages, [read its status](edge.md#read-the-status-of-a-running-edge) for failed and lost ones.
 
 The `wamn.topic` [span](observability.md#authorization-and-database-spans) of a sampled call links a message ID to its operation.
 If the log has no error, [find the handler's consumer](#find-event-consumers). A message that arrived before the consumer existed is not delivered.

@@ -114,7 +114,7 @@ SQLx reads and writes it as text. `platform.login_principal` keeps its login-to-
 
 ## Environment names
 
-`wamn_registry` owns the `OrgId`, `EnvName`, `ProjectId`, and `AppName` types.
+`wamn_registry` owns the `OrgId`, `EnvName`, `ProjectId`, `AppName`, and `DeviceName` types.
 Each name is one URL-safe segment of 1 to 40 bytes.
 Names contain lowercase ASCII letters, digits, and single hyphens.
 Names start and end with a letter or digit.
@@ -134,6 +134,7 @@ Each project login Secret adds the login role to that identity and fits in 44 ch
 The PostgreSQL publication and replication slot include the generation.
 `wamn_event::subject` builds `evt.<org>.<env>.<project>.<package>.<model>.<op>` using the model name in `entity`.
 `wamn_event::topic_subject` builds `topic.<org>.<env>.<project>.<app>.<package>.<topic>`.
+For a message from an edge device, `edge_<device>` takes the place of `<app>`. An app name cannot contain `_`, so the two never clash.
 The project streams are `EVT_` and `TOPIC_` followed by `<length>_<value>` for the org, environment and project, joined by `_`.
 The database name adds the prefix `wamn-db-` and the stored instance suffix.
 

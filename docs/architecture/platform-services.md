@@ -11,8 +11,8 @@ The host checks whether it implements the imported functions when it loads the c
 An absent pair refuses, without other version ranges, normalization, or namespace guesses.
 An application component can import `wamn:postgres/statements@0.4.0` with the Postgres grant.
 Each query uses the operation transaction.
-Every package component can import `wamn:topic/publisher@0.1.0` to [publish a topic message](#publish-a-topic-message). The edge bundle refuses this import.
-A component with an event handler imports [`wamn:event@0.1.0`](../../wit/wamn-event/package.wit), which holds the type of the handler input.
+Every package component can import `wamn:topic/publisher@0.1.0` to [publish a topic message](#publish-a-topic-message). On an edge device, [other rules](edge.md#topic-messages) apply.
+A component with an event handler imports [`wamn:event@0.2.0`](../../wit/wamn-event/package.wit), which holds the type of the handler input.
 The platform's own native workloads use their separate publication authority.
 
 Ambient interfaces support execution without a declared external effect.
@@ -472,13 +472,14 @@ On reactivation, the worker replaces revoked host and reader credentials before 
 The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
 The NATS plugin sets `workloadConfig: deny`.
 The `workflow` binding limits access to the two streams of the application's project and their subjects.
-The native workflow login is the only login that can publish to `topic.<org>.<env>.>`. NATS refuses a publish from the `workflow` login to these subjects.
+Only the native workflow login and [device logins](edge.md#platform-connection) can publish to subjects under `topic.<org>.<env>.>`. A device login can publish only under its own name. NATS refuses a publish from the `workflow` login to these subjects.
 The NATS HTTP monitor binds to loopback.
 
 ### Publish a topic message
 
 A topic message is text that application code sends to the handlers of a project.
 Use Data change when a message must not be lost. The host can [lose a topic message](#what-can-be-lost).
+An edge device publishes with the same call. This section describes the host, and [topic messages of a device](edge.md#topic-messages) gives the differences.
 
 ```wit
 publish: async func(topic: string, body: string) -> result<_, publish-error>;
@@ -499,6 +500,7 @@ A component can publish under its own package name and under the name of each ba
 The host cannot tell the members of a composed component apart. All code in the component can use each of these names.
 
 The host builds the subject `topic.<org>.<env>.<project>.<app>.<package>.<topic>`. The app is the one that runs the operation.
+A message from an edge device has the [device part](naming.md#environment-names) in the place of the app.
 The host also sets these headers:
 
 - `Nats-Msg-Id` is a new UUIDv7.
@@ -550,7 +552,7 @@ A topic message is lost in these cases:
 - The handler's consumer did not exist when the stream stored the message.
 - Delivery to the handler ends after a permanent refusal or at the [delivery limit](#data-change-delivery).
 
-The last three cases also apply to a Data change event. The first three do not, because the reader publishes committed changes from the PostgreSQL log and retries until JetStream acknowledges them.
+The last three cases also apply to a Data change event and to a message from an edge device. The first three do not apply to a Data change event, because the reader publishes committed changes from the PostgreSQL log and retries until JetStream acknowledges them.
 
 ### Data change handlers
 
@@ -570,10 +572,11 @@ Write `<package>.wamn.cdc.<model>.<op>`. Use `insert`, `update`, `delete` or `*`
 Name the source package and model exactly.
 One handler can list topics of both types. Topics within one handler must not overlap, wildcards included. Different handlers can listen to the same topic.
 The handler has no public route, workflow call, custom input, result value or declared errors.
+A package without SQL can have a handler and needs no model.
 
 ```wit
 interface observe {
-    use wamn:event/event@0.1.0.{event-input};
+    use wamn:event/event@0.2.0.{event-input};
     use wamn:node/types@0.2.0.{node-error};
     run: async func(input: event-input) -> result<_, node-error>;
 }
@@ -582,7 +585,7 @@ interface observe {
 The type `event-input` has its own package, [`wamn:event`](../../wit/wamn-event/package.wit). Each change of the type changes the package version.
 Deploy refuses a package if the component of a handler does not import the current `wamn:event` version. Build and publish that package again.
 
-`message-id` is the broker message ID. Optional `app` identifies the writing application.
+`message-id` is the broker message ID. Optional `app` identifies the writing application. `device` is empty for a Data change event.
 `subject` is the full broker subject. `body` is the whole event as JSON text, without a CloudEvents wrapper.
 `topic` is the exact topic without wildcards, for example `platform_fixture.wamn.cdc.counter.insert`. Use it to tell the messages of one handler apart.
 A Rust handler can return success without SQL.
@@ -621,11 +624,11 @@ Write `<package>.<topic>` in `topics`. This handler receives each message that h
 
 Wildcards are valid only in `<topic>`. `*` is one part. `>` is the rest of the name and is valid only at the end.
 `platform_fixture.>` selects every topic message of the package. It never includes a Data change event, because those use another stream.
-Deploy cannot tell whether a component publishes the topic. If the source package is missing, deploy prints a warning and continues.
+Deploy cannot tell whether a component publishes the topic. If the source package is missing, deploy prints a warning and continues. The warning says that the source can also be an edge device.
 
 `event-input` has the same fields for a topic message:
 
-- `app` is always set. It is the publishing app from the subject.
+- `app` is the publishing app and `device` is the publishing edge device, both from the subject. Exactly one of them is set.
 - `topic` is the exact name `<package>.<topic>`.
 - `body` is the text that the publisher sent.
 
@@ -635,7 +638,7 @@ The handler runs at `wamn-depth` plus one and continues the trace of the publish
 
 If two apps run the same package, either app can run the handler for a message of the other app.
 The app that pulls the message supplies the code and the connections. Its name goes on the rows and topic messages that the handler writes.
-Read the publishing app from `event-input`.
+Read the publishing app or device from `event-input`.
 
 ### Data change delivery
 

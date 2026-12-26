@@ -249,6 +249,7 @@ An overlay's `wamn.k` imports nothing from its base; `base_dependencies` stays a
 ### Publish a topic message from a component
 
 Any command, workflow node or handler can [publish a topic message](../architecture/platform-services.md#publish-a-topic-message) to the handlers of its project.
+A command on an [edge device](../architecture/edge.md#topic-messages) can publish too, but only under the name of its own package.
 A read operation cannot publish. Use [Data change](#add-a-data-change-handler) when a message must not be lost.
 
 1. Choose the full name, for example `platform_fixture.notice.created`. Start with your package or a base package that your manifest pins.
@@ -261,7 +262,7 @@ A read operation cannot publish. Use [Data change](#add-a-data-change-handler) w
 3. Handle the `PublishError` in `published`. A refused message does not roll back the transaction. To undo the SQL, return an error from the operation.
 4. Run [wamn build](#wamn-build). The guest crate supplies the WIT import, so `wamn.k` needs no entry for the topic.
 
-If the operation has a transaction, the host sends the message after the commit.
+On the platform, if the operation has a transaction, the host sends the message after the commit.
 A command has a transaction by default, also without SQL. An event handler has one only if it declares SQL. To send at once and get the result, declare a command without SQL and set these values:
 
 ```kcl
