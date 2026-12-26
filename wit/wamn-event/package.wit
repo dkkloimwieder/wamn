@@ -1,4 +1,4 @@
-package wamn:event@0.1.0;
+package wamn:event@0.2.0;
 
 /// The message that an event handler receives.
 ///
@@ -8,7 +8,10 @@ package wamn:event@0.1.0;
 interface event {
   record event-input {
     message-id: string,
+    /// The app that made the change or published the message.
     app: option<string>,
+    /// The edge device that published the message. A topic message has either `app` or `device`.
+    device: option<string>,
     subject: string,
     body: string,
     /// The full name of the received topic, without wildcards.

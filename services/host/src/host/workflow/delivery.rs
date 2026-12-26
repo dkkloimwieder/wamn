@@ -84,7 +84,7 @@ impl From<Vec<wit_run::Header>> for Headers {
 /// The checked facts of one event for a handler.
 pub(super) struct Event {
     pub(super) message_id: String,
-    pub(super) app: Option<wamn_registry::AppName>,
+    pub(super) source: Option<TopicSource>,
     /// The exact topic, without wildcards.
     pub(super) topic: EventTopic,
     pub(super) depth: u32,
@@ -104,7 +104,7 @@ pub(super) fn verify_event(
             let (SourceEvent::Cdc(event), id) = verify(app, body, subject, &headers.message_ids)?;
             Event {
                 message_id: id.as_str().into(),
-                app: event.app,
+                source: event.app.map(TopicSource::App),
                 topic: EventTopic {
                     package: event.package_id,
                     source: EventSource::DataChange {
@@ -128,9 +128,6 @@ fn verify_topic(app: &AppConfig, subject: &str, headers: &Headers) -> Result<Eve
     let invalid = |reason: &str| Refusal::InvalidInput(reason.into());
     let source = wamn_event::parse_topic_subject(&app.org, &app.project, &app.env, subject)
         .ok_or_else(|| invalid("invalid topic subject"))?;
-    let TopicSource::App(source_app) = source.source else {
-        return Err(invalid("invalid topic subject"));
-    };
     let message_id = match headers.message_ids.as_slice() {
         [id] if !id.is_empty() => id.clone(),
         _ => return Err(invalid("expected one Nats-Msg-Id")),
@@ -149,7 +146,7 @@ fn verify_topic(app: &AppConfig, subject: &str, headers: &Headers) -> Result<Eve
     }
     Ok(Event {
         message_id,
-        app: Some(source_app),
+        source: Some(source.source),
         topic: source.topic,
         depth,
     })
@@ -359,10 +356,21 @@ pub(super) mod tests {
             let event =
                 verify(SUBJECT, &[depth, id]).map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
             assert_eq!(event.message_id, "id");
-            assert_eq!(event.app, Some("shop-1".parse()?));
+            assert_eq!(event.source, Some(TopicSource::App("shop-1".parse()?)));
             assert_eq!(event.topic, "cat.order.done".parse()?);
             assert_eq!(event.depth, 15);
         }
+        let device = TopicSource::Device("plc-1".parse()?);
+        let subject = wamn_event::topic_subject(
+            &app.org,
+            &app.project,
+            &app.env,
+            &device,
+            &"cat.order.done".parse()?,
+        );
+        let event =
+            verify(&subject, &[id, depth]).map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
+        assert_eq!(event.source, Some(device));
         for subject in [
             "topic.acme.dev.other.shop-1.cat.order.done",
             "topic.acme.prod.billing.shop-1.cat.order.done",

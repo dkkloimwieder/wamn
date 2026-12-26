@@ -210,6 +210,25 @@ mod tests {
     }
 
     #[test]
+    fn a_topic_filter_has_a_wildcard_in_the_place_of_the_app_or_device() {
+        let (org, project, env) = (
+            "acme".parse().unwrap(),
+            "app".parse().unwrap(),
+            "dev".parse().unwrap(),
+        );
+        let topic = "cat.order.done".parse().unwrap();
+        for (source, token) in [
+            (TopicSource::App("shop-1".parse().unwrap()), "shop-1"),
+            (TopicSource::Device("plc-1".parse().unwrap()), "edge_plc-1"),
+        ] {
+            assert_eq!(
+                topic_subject(&org, &project, &env, &source, &topic).replace(token, "*"),
+                filter_subject(&org, &project, &env, &topic)
+            );
+        }
+    }
+
+    #[test]
     fn device_topic_filter_round_trips_and_refuses_other_text() {
         let expected = DeviceCoordinate {
             org: "acme".parse().unwrap(),
