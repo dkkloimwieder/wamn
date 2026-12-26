@@ -34,6 +34,20 @@ saved ones. A retry can arrive after a later reading. The platform remembers
 request keys for 30 days. If it stored a reading and the reply was lost,
 reconnecting after 30 days can create a duplicate.
 
+## Publish a reading
+
+The `reading.publish` command takes the same input as `reading.send`.
+It trims the frame, refuses a blank `value.frame` and publishes the topic message `edge_device.reading.captured` with this JSON body.
+
+```json
+{"captured_at":"2026-12-26T09:00:00Z","frame":"12 kg"}
+```
+
+The command returns `{"published":true}`. If the edge cannot send the message, it returns the error `unavailable`.
+To publish each serial frame, set `device.attachment` to `reading-publish-http`.
+Because this component can publish, the edge refuses to start without `[platform]`.
+The handler `events.receive` of the [platform fixture](../platform_fixture/wamn.k) stores the message with the name of the device.
+
 ## Ask a question
 
 Leave `connection.platform` direct. For a counter with ID `42`, set `value.id` to `"42"` in the operation input.

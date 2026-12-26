@@ -8,6 +8,8 @@ mod login;
 #[path = "support/nats.rs"]
 mod nats;
 use nats::{Broker, request};
+#[path = "support/offline.rs"]
+mod offline;
 #[path = "support/platform.rs"]
 mod platform;
 #[path = "support/pty.rs"]
@@ -275,8 +277,10 @@ url="http://127.0.0.1"
 async fn a_read_only_device_declaration_refuses_start() {
     let directory = tempfile::tempdir().unwrap();
     let digest = copy_bundle(directory.path(), true);
-    let config = configure(directory.path(), DIRECT, DEVICES, digest);
-    assert!(wamn_edge::serve(config).await.is_err());
+    let connections = format!("{DIRECT}{}", offline::platform(directory.path()));
+    let config = configure(directory.path(), &connections, DEVICES, digest);
+    let error = wamn_edge::serve(config).await.unwrap_err().to_string();
+    assert!(error.contains("printer"), "{error}");
 }
 
 #[tokio::test]

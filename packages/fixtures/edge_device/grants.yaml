@@ -1,5 +1,6 @@
 admin:
   - counter.ask
   - label.print
+  - reading.publish
   - reading.send
   - weight.read

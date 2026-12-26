@@ -313,18 +313,23 @@ pub(super) async fn project() -> anyhow::Result<(database::Project, sqlx::PgConn
     let db = database::project().await?;
     let mut admin = db.admin().await?;
     let migrations = input("WAMN_ROLLBACK_FIXTURE_SOURCE")?.join("migrations");
-    let tables = ["0007_counter_event.sql", "0009_topic_message.sql"]
-        .map(|file| std::fs::read_to_string(migrations.join(file)));
-    let [counter_event, topic_message] = tables;
+    let tables = [
+        "0007_counter_event.sql",
+        "0009_topic_message.sql",
+        "0011_topic_message_device.sql",
+    ]
+    .map(|file| std::fs::read_to_string(migrations.join(file)));
+    let [counter_event, topic_message, message_device] = tables;
     database::execute(
         &mut admin,
         &format!(
-            "CREATE SCHEMA inventory; {} {}
-        GRANT USAGE ON SCHEMA inventory TO {2};
-        GRANT INSERT, SELECT ON inventory.counter_event, inventory.topic_message TO {2};
-        GRANT USAGE ON ALL SEQUENCES IN SCHEMA inventory TO {2};",
+            "CREATE SCHEMA inventory; {} {} {}
+        GRANT USAGE ON SCHEMA inventory TO {3};
+        GRANT INSERT, SELECT ON inventory.counter_event, inventory.topic_message TO {3};
+        GRANT USAGE ON ALL SEQUENCES IN SCHEMA inventory TO {3};",
             counter_event?,
             topic_message?,
+            message_device?,
             WorkloadRoleFamily::App.acl_role()
         ),
     )

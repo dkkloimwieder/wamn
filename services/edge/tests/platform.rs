@@ -4,12 +4,10 @@ mod https;
 mod support;
 
 use std::io::Write as _;
-#[path = "support/login.rs"]
-mod login;
 use std::os::unix::fs::PermissionsExt as _;
 
 use serde_json::Value;
-use support::{Edge, ROLE, copy_bundle, pseudo_terminal, write_config};
+use support::{Edge, ROLE, copy_bundle, login, pseudo_terminal, write_config};
 use testcontainers::{
     ImageExt as _,
     core::{CmdWaitFor, ExecCommand},
