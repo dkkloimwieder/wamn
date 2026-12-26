@@ -17,6 +17,7 @@ fn disconnected() -> ConnectionError {
 pub(super) async fn send(
     client: Option<&Client>,
     execution: &dyn InvocationLifetime,
+    depth: u32,
     event: &mut CallEvent<'_>,
 ) -> Result<Response, ConnectionError> {
     event.edge_level = Some(wamn_log_event::Severity::Info);
@@ -89,6 +90,7 @@ pub(super) async fn send(
         event.caller.principal.unwrap_or(device.user).to_string(),
     );
     headers.insert(wire::REMAINING_MS, remaining.as_millis().to_string());
+    headers.insert(wamn_event::DEPTH_HEADER, depth.to_string());
     let mut trace = http::HeaderMap::new();
     wamn_http::inject_trace_context(&mut trace);
     for key in [wire::TRACEPARENT, wire::TRACESTATE] {
@@ -97,18 +99,7 @@ pub(super) async fn send(
         }
     }
     let body = request.body.clone().unwrap_or_default();
-    // HPUB counts the NATS version line, each "name: value\r\n" and the final CRLF.
-    let size = b"NATS/1.0\r\n\r\n".len()
-        + body.len()
-        + headers
-            .iter()
-            .map(|(key, values)| {
-                values
-                    .iter()
-                    .map(|v| AsRef::<str>::as_ref(key).len() + v.as_str().len() + 4)
-                    .sum::<usize>()
-            })
-            .sum::<usize>();
+    let size = crate::topic_sender::payload_size(&headers, body.len());
     if size > wire::MAX_MESSAGE_BYTES.min(client.max_payload()) {
         event.reason = Some("request_too_large");
         return Err(ConnectionError::Transport(CALL_TOO_LARGE.into()));

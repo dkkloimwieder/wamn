@@ -170,7 +170,8 @@ impl ConnectionHttp {
             if !component.edge_connections {
                 return Err(ConnectionError::Unbound);
             }
-            return edge::send(self.edge.as_ref(), &execution, event).await;
+            let depth = crate::scope_registry::current_depth(&self.scopes, scope);
+            return edge::send(self.edge.as_ref(), &execution, depth, event).await;
         };
         event.integration = Some(binding.integration_type.as_str().to_owned());
         event.connection = binding.connection_id.parse().ok();

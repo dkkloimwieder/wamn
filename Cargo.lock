@@ -6637,6 +6637,7 @@ dependencies = [
  "wamn-digest",
  "wamn-edge-document",
  "wamn-engine",
+ "wamn-event",
  "wamn-http-client",
  "wamn-identity",
  "wamn-identity-protocol",

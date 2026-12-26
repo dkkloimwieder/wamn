@@ -107,6 +107,9 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     )
     .await
     .context("load the release bundle")?;
+    if platform.is_none() {
+        crate::topic::require_platform(release.components())?;
+    }
     if let Some(role) = platform
         .as_ref()
         .and_then(crate::platform::Connection::role)
@@ -151,6 +154,14 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let status_socket = status::socket_path(&config.store.db)?;
     let status_listener = status::bind(&status_socket)?;
+    let platform = match platform {
+        Some(connection) => Some(connection.connect().await?),
+        None => None,
+    };
+    let topics = platform
+        .as_ref()
+        .and_then(crate::platform::Connected::publisher)
+        .map(|publisher| Arc::new(crate::topic::Topics::new(publisher, Arc::clone(&scopes))));
     let logger = Arc::new(wamn_plugin::log::Logger::edge(
         Arc::clone(&scopes),
         release.release().target().project_env_key.triple(),
@@ -160,6 +171,7 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         &mut release,
         logger,
         Arc::clone(&connections),
+        topics,
     )
     .await
     .context("load the release application")?;

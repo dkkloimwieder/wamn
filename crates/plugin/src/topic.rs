@@ -12,6 +12,7 @@ use wamn_authority::effect_span::{
 };
 use wamn_engine::invocation_scope::InvocationScopes;
 use wamn_engine::invocation_trace::invocation_trace;
+use wamn_package::PackageName;
 use wamn_package::event_topic::EventTopic;
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx};
 use wash_runtime::wasmtime::component::Accessor;
@@ -30,6 +31,68 @@ static PUBLISH_DURATION_MS: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         .with_description("wamn:topic publish latency in ms, by effect.operation")
         .build()
 });
+
+/// Why the host refuses a message before it tries to send it.
+#[derive(Debug)]
+pub enum TopicRefusal {
+    ReadOperation,
+    /// The text names the broken rule.
+    InvalidTopic(String),
+    TooLarge,
+}
+
+impl std::fmt::Display for TopicRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReadOperation => formatter.write_str("a read operation cannot publish"),
+            Self::InvalidTopic(rule) => formatter.write_str(rule),
+            Self::TooLarge => write!(formatter, "the body has more than {MAX_BODY_BYTES} bytes"),
+        }
+    }
+}
+
+impl std::error::Error for TopicRefusal {}
+
+impl From<TopicRefusal> for PublishError {
+    fn from(refusal: TopicRefusal) -> Self {
+        match refusal {
+            TopicRefusal::ReadOperation => Self::ReadOperation,
+            TopicRefusal::InvalidTopic(rule) => Self::InvalidTopic(rule),
+            TopicRefusal::TooLarge => Self::TooLarge,
+        }
+    }
+}
+
+/// Check the operation, the name, the package and the body size, in this order.
+///
+/// `can_publish_as` tells whether the component can publish topics of a package.
+/// The current span records the name, if it has the field `wamn.topic.name`.
+///
+/// # Errors
+///
+/// Returns the first broken rule.
+pub fn check_topic(
+    read: bool,
+    topic: &str,
+    body: &str,
+    can_publish_as: impl FnOnce(&PackageName) -> bool,
+) -> Result<EventTopic, TopicRefusal> {
+    if read {
+        return Err(TopicRefusal::ReadOperation);
+    }
+    let topic = EventTopic::exact_topic(topic)
+        .map_err(|error| TopicRefusal::InvalidTopic(error.to_string()))?;
+    if !can_publish_as(&topic.package) {
+        return Err(TopicRefusal::InvalidTopic(
+            "a component publishes only topics of its own package or of a base package".into(),
+        ));
+    }
+    tracing::Span::current().record("wamn.topic.name", tracing::field::display(&topic));
+    if body.len() > MAX_BODY_BYTES {
+        return Err(TopicRefusal::TooLarge);
+    }
+    Ok(topic)
+}
 
 impl publisher::Host for ActiveCtx<'_> {}
 
@@ -134,20 +197,9 @@ impl OperationHost {
             .as_ref()
             .ok_or(PublishError::Unavailable)?;
 
-        if read {
-            return Err(PublishError::ReadOperation);
-        }
-        let topic = EventTopic::exact_topic(topic)
-            .map_err(|error| PublishError::InvalidTopic(error.to_string()))?;
-        if !component.can_publish_as(&topic.package) {
-            return Err(PublishError::InvalidTopic(
-                "a component publishes only topics of its own package or of a base package".into(),
-            ));
-        }
-        span.record("wamn.topic.name", tracing::field::display(&topic));
-        if body.len() > MAX_BODY_BYTES {
-            return Err(PublishError::TooLarge);
-        }
+        let topic = check_topic(read, topic, &body, |package| {
+            component.can_publish_as(package)
+        })?;
         let mut trace = http::HeaderMap::new();
         wamn_http::inject_trace_context(&mut trace);
         let message = TopicMessage::new(&app, topic, depth, &trace, body);

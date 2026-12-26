@@ -9,7 +9,7 @@ use async_nats::connection::State;
 use async_nats::header::NATS_MESSAGE_ID;
 use async_nats::jetstream::ErrorCode;
 use async_nats::jetstream::context::{
-    PublishAckFuture, PublishError as NatsError, PublishErrorKind,
+    Context, PublishAckFuture, PublishError as NatsError, PublishErrorKind,
 };
 use bytes::Bytes;
 use futures_util::future::join_all;
@@ -20,6 +20,7 @@ use wamn_authority::EffectOutcome;
 use wamn_broker::nats::NativeConnection;
 use wamn_package::event_topic::EventTopic;
 use wamn_registry::AppName;
+use wamn_routes::edge_call::{TRACEPARENT, TRACESTATE};
 
 use super::bindings::wamn::topic::publisher::PublishError;
 use super::operation_sql::CommitFailure;
@@ -31,7 +32,7 @@ const TRANSACTION_BYTES: usize = 4 << 20;
 /// Parallel attempts for one transaction. A message that waits for its retry does not count.
 const PARALLEL_SENDS: usize = 64;
 /// The longest wait for the connection and the acknowledgement in one attempt.
-pub(crate) const ATTEMPT_LIMIT: Duration = Duration::from_secs(5);
+pub const ATTEMPT_LIMIT: Duration = Duration::from_secs(5);
 /// The wait after the first failed attempt. It doubles after each attempt.
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 /// The longest wait between attempts.
@@ -40,9 +41,10 @@ const LONGEST_RETRY: Duration = Duration::from_secs(5);
 const RETRY_LIMIT: Duration = Duration::from_secs(30);
 
 /// One message with its subject and headers.
-pub(crate) struct TopicMessage {
-    pub(crate) id: uuid::Uuid,
-    app: AppName,
+pub struct TopicMessage {
+    pub id: uuid::Uuid,
+    /// The app that publishes. An edge device has none.
+    app: Option<AppName>,
     topic: EventTopic,
     subject: String,
     headers: HeaderMap,
@@ -68,45 +70,100 @@ impl TopicMessage {
         trace: &http::HeaderMap,
         body: String,
     ) -> Self {
-        let id = uuid::Uuid::now_v7();
+        let subject = wamn_event::topic_subject(
+            &app.org,
+            &app.project,
+            &app.env,
+            &wamn_event::TopicSource::App(app.app.clone()),
+            &topic,
+        );
+        let trace = |name| trace.get(name).and_then(|value| value.to_str().ok());
+        Self {
+            app: Some(app.app.clone()),
+            ..Self::with_subject(
+                uuid::Uuid::now_v7(),
+                subject,
+                topic,
+                depth,
+                trace(TRACEPARENT),
+                trace(TRACESTATE),
+                body,
+            )
+        }
+    }
+
+    /// Build the message `id` for `subject`. The W3C trace fields are optional.
+    pub fn with_subject(
+        id: uuid::Uuid,
+        subject: String,
+        topic: EventTopic,
+        depth: u32,
+        traceparent: Option<&str>,
+        tracestate: Option<&str>,
+        body: String,
+    ) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(NATS_MESSAGE_ID, id.to_string());
         headers.insert(wamn_event::DEPTH_HEADER, depth.to_string());
-        for name in ["traceparent", "tracestate"] {
-            if let Some(value) = trace.get(name).and_then(|value| value.to_str().ok()) {
+        for (name, value) in [(TRACEPARENT, traceparent), (TRACESTATE, tracestate)] {
+            if let Some(value) = value {
                 headers.insert(name, value);
             }
         }
         Self {
             id,
-            subject: wamn_event::topic_subject(
-                &app.org,
-                &app.project,
-                &app.env,
-                &wamn_event::TopicSource::App(app.app.clone()),
-                &topic,
-            ),
-            app: app.app.clone(),
+            app: None,
             topic,
+            subject,
             headers,
             body: body.into(),
         }
     }
 
     /// The bytes that count for the `max_payload` of the server.
-    pub(crate) fn payload_size(&self) -> usize {
-        let headers = self.headers.iter().flat_map(|(name, values)| {
-            values
-                .iter()
-                .map(move |value| (AsRef::<str>::as_ref(name), value.as_str()))
-        });
-        wamn_broker::publisher::header_block_size(headers) + self.body.len()
+    pub fn payload_size(&self) -> usize {
+        payload_size(&self.headers, self.body.len())
+    }
+
+    /// Give the message to the connected client. After an error, NATS never gets it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendFailure::NotSent`] if the client is not connected or cannot take the message.
+    pub async fn dispatch(
+        &self,
+        context: &Context,
+        limit: Instant,
+    ) -> Result<PublishAckFuture, SendFailure> {
+        // The client keeps a publish while it is disconnected and sends it later.
+        if context.client().connection_state() != State::Connected {
+            return Err(SendFailure::NotSent("NATS is disconnected".into()));
+        }
+        let publish = context.publish_with_headers(
+            self.subject.clone(),
+            self.headers.clone(),
+            self.body.clone(),
+        );
+        tokio::time::timeout_at(limit, publish)
+            .await
+            .map_err(|_| SendFailure::NotSent("the NATS client is full".into()))?
+            .map_err(|error| SendFailure::NotSent(format!("NATS client: {}", error.kind())))
     }
 
     /// The bytes that count for the limits of the transaction and the host.
     pub(crate) fn size(&self) -> usize {
         self.subject.len() + self.payload_size()
     }
+}
+
+/// The bytes of a header block and a body that count for the `max_payload` of the server.
+pub(crate) fn payload_size(headers: &HeaderMap, body: usize) -> usize {
+    let headers = headers.iter().flat_map(|(name, values)| {
+        values
+            .iter()
+            .map(move |value| (AsRef::<str>::as_ref(name), value.as_str()))
+    });
+    wamn_broker::publisher::header_block_size(headers) + body
 }
 
 /// Sends the messages of all applications on one host.
@@ -164,36 +221,23 @@ impl HeldMessage {
         acknowledged(answer, limit).await
     }
 
-    /// Give the message to the connected client. After an error, NATS never gets it.
+    /// Connect if necessary and give the message to the client. After an error, NATS never gets it.
     pub(crate) async fn dispatch(&self, limit: Instant) -> Result<PublishAckFuture, SendFailure> {
         let context = tokio::time::timeout_at(limit, self.connection.context())
             .await
             .map_err(|_| SendFailure::NotSent("connect to NATS timed out".into()))?
             // The outer context names the failed step. The full error can name the server.
             .map_err(|error| SendFailure::NotSent(error.to_string()))?;
-        // The client keeps a publish while it is disconnected and sends it later.
-        if context.client().connection_state() != State::Connected {
-            return Err(SendFailure::NotSent("NATS is disconnected".into()));
-        }
-        let TopicMessage {
-            subject,
-            headers,
-            body,
-            ..
-        } = &self.message;
-        let publish = context.publish_with_headers(subject.clone(), headers.clone(), body.clone());
-        tokio::time::timeout_at(limit, publish)
-            .await
-            .map_err(|_| SendFailure::NotSent("the NATS client is full".into()))?
-            .map_err(|error| SendFailure::NotSent(format!("NATS client: {}", error.kind())))
+        self.message.dispatch(context, limit).await
     }
 }
 
 /// Wait for the answer of JetStream until `limit`.
-pub(crate) async fn acknowledged(
-    answer: PublishAckFuture,
-    limit: Instant,
-) -> Result<(), SendFailure> {
+///
+/// # Errors
+///
+/// Returns why JetStream did not acknowledge the message.
+pub async fn acknowledged(answer: PublishAckFuture, limit: Instant) -> Result<(), SendFailure> {
     tokio::time::timeout_at(limit, answer)
         .await
         .map_err(|_| SendFailure::NoAcknowledgement)?
@@ -204,10 +248,12 @@ pub(crate) async fn acknowledged(
 
 /// Why one attempt failed.
 #[derive(Debug)]
-pub(crate) enum SendFailure {
+pub enum SendFailure {
     /// The client did not take the message. The text names the step.
     NotSent(String),
+    /// No JetStream server got the message.
     NoStream,
+    /// JetStream refused the message.
     Refused(ErrorCode),
     /// The client took the message. JetStream can have stored it.
     NoAcknowledgement,
@@ -367,7 +413,7 @@ impl Drop for Unsent {
         if let Some(cause) = &self.cause {
             let message = &self.held.message;
             tracing::error!(
-                app = %message.app,
+                app = message.app.as_ref().map(tracing::field::display),
                 topic = %message.topic,
                 message_id = %message.id,
                 %cause,

@@ -163,6 +163,7 @@ pub fn headers(path: &str, remaining_ms: u64) -> async_nats::HeaderMap {
     headers.insert(wire::PATH, format!("/{path}"));
     headers.insert(wire::USER, "0b5c7f3e-9a41-4d2e-8f6a-1c2d3e4f5a6b");
     headers.insert(wire::REMAINING_MS, remaining_ms.to_string());
+    headers.insert(wamn_event::DEPTH_HEADER, "0");
     headers
 }
 

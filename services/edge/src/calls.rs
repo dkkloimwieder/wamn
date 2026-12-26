@@ -4,6 +4,7 @@ use async_nats::{Client, HeaderMap, Message, Subject, Subscriber};
 use futures_util::StreamExt as _;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
+use wamn_event::DEPTH_HEADER;
 use wamn_routes::{
     edge_call::{
         CONTENT_TYPE, MAX_MESSAGE_BYTES, METHOD, PATH, REMAINING_MS, STATUS, TRACEPARENT,
@@ -17,6 +18,8 @@ pub(crate) struct Call {
     pub target: String,
     pub user: wamn_identity_protocol::PrincipalId,
     pub deadline: Instant,
+    /// The depth of the operation that calls the device.
+    pub depth: u32,
     pub traceparent: Option<String>,
     pub tracestate: Option<String>,
     pub body: bytes::Bytes,
@@ -43,6 +46,9 @@ fn parse(message: Message, received: Instant) -> Result<Call, HttpResponse> {
     let ms = header(REMAINING_MS)?
         .parse::<u64>()
         .map_err(|_| invalid(REMAINING_MS))?;
+    let depth = header(DEPTH_HEADER)?
+        .parse()
+        .map_err(|_| invalid(DEPTH_HEADER))?;
     let traceparent = headers.get(TRACEPARENT).map(ToString::to_string);
     let tracestate = traceparent
         .as_ref()
@@ -53,6 +59,7 @@ fn parse(message: Message, received: Instant) -> Result<Call, HttpResponse> {
         target: header(PATH)?.into(),
         user: header(USER)?.parse().map_err(|_| invalid(USER))?,
         deadline: received + Duration::from_millis(ms.min(wamn_app::MAX_HOST_CALL_MS)),
+        depth,
         traceparent,
         tracestate,
         body: message.payload,
@@ -166,4 +173,48 @@ pub(crate) async fn listen(
     let remaining = deadline.saturating_duration_since(Instant::now());
     while active.join_next().await.is_some() {}
     remaining
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_needs_one_valid_depth() {
+        for (depths, expected) in [
+            (&["7"][..], Some(7)),
+            (&[], None),
+            (&[""], None),
+            (&["-1"], None),
+            (&["1", "1"], None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(METHOD, "GET");
+            headers.insert(PATH, "/");
+            headers.insert(USER, uuid::Uuid::nil().to_string());
+            headers.insert(REMAINING_MS, "1000");
+            for depth in depths {
+                headers.append(DEPTH_HEADER, *depth);
+            }
+            let message = Message {
+                subject: "edge".into(),
+                reply: None,
+                payload: bytes::Bytes::new(),
+                headers: Some(headers),
+                status: None,
+                description: None,
+                length: 0,
+            };
+            match (parse(message, Instant::now()), expected) {
+                (Ok(call), Some(depth)) => assert_eq!(call.depth, depth),
+                (Err(refusal), None) => {
+                    let body: serde_json::Value = serde_json::from_slice(&refusal.body).unwrap();
+                    assert_eq!(refusal.status, 400);
+                    assert_eq!(body["error"]["code"], "invalid-header");
+                    assert_eq!(body["error"]["data"]["header"], DEPTH_HEADER);
+                }
+                (result, _) => panic!("{depths:?} accepted: {}", result.is_ok()),
+            }
+        }
+    }
 }

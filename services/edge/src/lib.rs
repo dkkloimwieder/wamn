@@ -21,6 +21,7 @@ mod serve;
 mod serving_context;
 mod status;
 mod store;
+mod topic;
 mod writes;
 
 pub use config::{CONFIG_VARIABLE, EdgeConfig};

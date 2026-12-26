@@ -14,13 +14,14 @@ test = false
 base64.workspace = true
 futures-util.workspace = true
 url.workspace = true
-async-nats = { workspace = true, features = ["websockets", "aws-lc-rs", "nkeys"] }
+async-nats = { workspace = true, features = ["websockets", "aws-lc-rs", "jetstream", "nkeys"] }
 wamn-plugin.workspace = true
 wamn-log-event.workspace = true
 wamn-app.workspace = true
 wamn-authority.workspace = true
 wamn-connection-type.workspace = true
 wamn-edge-document.workspace = true
+wamn-event.workspace = true
 wamn-component-policy.workspace = true
 wamn-package.workspace = true
 wamn-routes.workspace = true
@@ -42,8 +43,8 @@ wash-runtime = { workspace = true, features = ["wasm_component_model_implements"
 rustix = { workspace = true, features = ["termios"] }
 # The configuration file.
 toml = { workspace = true }
-# The request ID and the capture time of each frame.
-uuid = { workspace = true, features = ["v4"] }
+# The request ID and the capture time of each frame. The ID of each topic message.
+uuid = { workspace = true, features = ["v4", "v7"] }
 chrono = { workspace = true, features = ["clock"] }
 # Each connection uses HTTPS with rustls and aws-lc-rs.
 bytes = { workspace = true }

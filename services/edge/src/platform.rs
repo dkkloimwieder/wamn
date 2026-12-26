@@ -6,9 +6,10 @@ use anyhow::{Context as _, ensure};
 use async_nats::{ConnectOptions, Event, ServerError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
+use wamn_event::DeviceCoordinate;
 
 use crate::config::{RetrySettings, StoreAndForward, TargetConfig, max_reconnect_wait};
-use crate::{connection, pending::timestamp};
+use crate::{connection, pending::timestamp, topic::Publisher};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,8 +30,17 @@ pub(crate) struct Settings {
 pub(crate) struct Connection {
     url: async_nats::ServerAddr,
     options: ConnectOptions,
+    device: Option<DeviceCoordinate>,
     calls: Option<(String, String)>,
     store_and_forward: Option<StoreAndForward>,
+}
+
+/// The client, which dials in the background and never stops retrying.
+pub(crate) struct Connected {
+    client: async_nats::Client,
+    events: mpsc::Receiver<Event>,
+    device: Option<DeviceCoordinate>,
+    calls: Option<(String, String)>,
 }
 
 impl Settings {
@@ -106,10 +116,21 @@ impl Settings {
         Ok(Connection {
             url,
             options,
+            device: device_coordinate(&creds),
             calls,
             store_and_forward,
         })
     }
+}
+
+fn device_coordinate(creds: &str) -> Option<DeviceCoordinate> {
+    let (subject, login) = device_subject(creds)?;
+    Some(DeviceCoordinate {
+        org: login.org,
+        project: login.project,
+        env: login.env,
+        device: subject.rsplit('.').next()?.parse().ok()?,
+    })
 }
 
 // The server verifies the signature and enforces these permissions at login.
@@ -165,6 +186,33 @@ impl Connection {
         self.calls.as_ref().map(|(_, role)| role.as_str())
     }
 
+    /// Create the client. This does not wait for the server.
+    pub(crate) async fn connect(self) -> anyhow::Result<Connected> {
+        let (tx, events) = mpsc::channel(16);
+        let options = self.options.event_callback(move |event| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(event).await;
+            }
+        });
+        Ok(Connected {
+            client: options
+                .connect(self.url)
+                .await
+                .context("invalid platform.url")?,
+            events,
+            device: self.device,
+            calls: self.calls,
+        })
+    }
+}
+
+impl Connected {
+    pub(crate) fn publisher(&self) -> Option<Publisher> {
+        let device = self.device.clone()?;
+        Some(Publisher::new(self.client.clone(), device))
+    }
+
     pub(crate) fn start(
         self,
         mut stopped: watch::Receiver<bool>,
@@ -172,18 +220,13 @@ impl Connection {
     ) -> (watch::Receiver<State>, tokio::task::JoinHandle<()>) {
         let (state, status) = watch::channel(State::default());
         let task = tokio::spawn(async move {
-            let (tx, mut events) = mpsc::channel(16);
-            let options = self.options.event_callback(move |event| {
-                let tx = tx.clone();
-                async move {
-                    let _ = tx.send(event).await;
-                }
-            });
-            let Ok(client) = options.connect(self.url).await else {
-                down(&state, "invalid platform.url".into());
-                return;
-            };
-            let calls = if let Some((subject, role)) = self.calls {
+            let Self {
+                client,
+                mut events,
+                calls,
+                ..
+            } = self;
+            let calls = if let Some((subject, role)) = calls {
                 let Ok(subscription) = client.queue_subscribe(subject, "wamn-edge".into()).await
                 else {
                     down(&state, "subscription failed".into());
