@@ -409,7 +409,7 @@ fn cause(context: &str, error: impl Into<anyhow::Error>) -> String {
 }
 
 impl Destination for Arc<Connection> {
-    async fn deliver(&self, row: &Saved, limit: Instant) -> Delivery {
+    async fn deliver(&self, row: &mut Saved, limit: Instant) -> Delivery {
         timeout_at(limit, self.forward(row))
             .await
             .unwrap_or_else(|error| Delivery::Down(format!("request timeout: {error}")))

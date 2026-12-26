@@ -1,16 +1,19 @@
 //! The outbound platform connection. Only the edge initiates traffic.
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use async_nats::{ConnectOptions, Event, ServerError};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use wamn_event::DeviceCoordinate;
 
 use crate::config::{RetrySettings, StoreAndForward, TargetConfig, max_reconnect_wait};
-use crate::{connection, pending::timestamp, topic::Publisher};
+use crate::connection;
+use crate::pending::{Pending, timestamp};
+use crate::topic::{Publisher, StoredTopics};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +46,7 @@ pub(crate) struct Connected {
     events: mpsc::Receiver<Event>,
     device: DeviceCoordinate,
     role: Option<String>,
+    store_and_forward: Option<StoreAndForward>,
 }
 
 impl Settings {
@@ -194,6 +198,19 @@ pub(crate) struct State {
     last_error: Option<String>,
 }
 
+/// Wait until the client connects after this call.
+pub(crate) fn next_connect(state: &watch::Receiver<State>) -> impl Future<Output = ()> + use<> {
+    let mut state = state.clone();
+    // `up` can still show a connection that is already lost, so compare the connect time.
+    let before = state.borrow().last_success.clone();
+    async move {
+        let connected = state.wait_for(|now| now.up && now.last_success != before);
+        if connected.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 impl Connection {
     /// How to save topic messages. None means that the edge sends them directly.
     pub(crate) fn store_and_forward(&self) -> Option<&StoreAndForward> {
@@ -221,6 +238,7 @@ impl Connection {
             events,
             device: self.device,
             role: self.role,
+            store_and_forward: self.store_and_forward,
         })
     }
 }
@@ -230,18 +248,24 @@ impl Connected {
         Publisher::new(self.client.clone(), self.device.clone())
     }
 
+    /// Run until `stopped`. The client stays open until `device_ended` ends, so that the last
+    /// device call can publish.
     pub(crate) fn start(
         self,
         mut stopped: watch::Receiver<bool>,
-        operation: std::sync::Arc<crate::operation::EdgeOperation>,
+        device_ended: oneshot::Receiver<()>,
+        operation: Arc<crate::operation::EdgeOperation>,
+        pending: Arc<Pending>,
     ) -> (watch::Receiver<State>, tokio::task::JoinHandle<()>) {
         let (state, status) = watch::channel(State::default());
+        let topics = StoredTopics::new(self.publisher(), status.clone());
         let task = tokio::spawn(async move {
             let Self {
                 client,
                 mut events,
                 device,
                 role,
+                store_and_forward,
             } = self;
             let calls = if let Some(role) = role {
                 let subject = call_subject(&device);
@@ -260,15 +284,25 @@ impl Connected {
             } else {
                 None
             };
+            let send_stored = async {
+                match &store_and_forward {
+                    Some(retry) => pending.run(None, &topics, retry).await,
+                    None => std::future::pending().await,
+                }
+            };
+            // The stop interrupts a send of a stored message. Its row stays.
             tokio::select! {
                 _ = stopped.wait_for(|done| *done) => {},
                 () = monitor(&state, &mut events) => {},
+                () = send_stored => {},
             }
             let flush_replies = calls.is_some();
             let remaining = match calls {
                 Some(calls) => calls.await.unwrap_or_default(),
                 None => crate::calls::SHUTDOWN_TIMEOUT,
             };
+            // An error means that the host is gone.
+            let _ = device_ended.await;
             let _ = tokio::time::timeout(remaining, async {
                 if flush_replies {
                     let _ = client.flush().await;
@@ -351,6 +385,7 @@ mod login;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt as _;
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -464,6 +499,22 @@ mod tests {
         );
         let file = tempfile::NamedTempFile::new().unwrap();
         assert!(settings(file.path().into()).prepare(&target()).is_err());
+    }
+
+    #[test]
+    fn only_a_connect_after_the_call_ends_the_wait() {
+        let connect = |time: &str| State {
+            up: true,
+            last_success: Some(time.into()),
+            last_error: None,
+        };
+        // `up` is still true for a connection that is lost.
+        let (sender, state) = watch::channel(connect("first"));
+        assert!(next_connect(&state).now_or_never().is_none());
+        let next = next_connect(&state);
+        sender.send_modify(|state| state.up = false);
+        sender.send_replace(connect("second"));
+        assert!(next.now_or_never().is_some());
     }
 
     #[test]

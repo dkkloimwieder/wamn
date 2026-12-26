@@ -54,8 +54,13 @@ pub(crate) struct Saved {
 
 /// Where a sender sends its rows.
 pub(crate) trait Destination: Sync {
-    /// Make one attempt and give its result before `limit`.
-    fn deliver(&self, row: &Saved, limit: Instant) -> impl Future<Output = Delivery> + Send;
+    /// Make one attempt and give its result before `limit`. The attempt can take the body.
+    fn deliver(&self, row: &mut Saved, limit: Instant) -> impl Future<Output = Delivery> + Send;
+
+    /// Wait until a lost connection comes up after this call. Without it, only the time counts.
+    fn restored(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
 }
 
 /// The result of one attempt.
@@ -348,7 +353,7 @@ impl Pending {
             }
             return Ok(());
         }
-        let saved = Saved {
+        let mut saved = Saved {
             id: row.try_get(0)?,
             created: row.try_get(1)?,
             method: row.try_get(2)?,
@@ -359,7 +364,9 @@ impl Pending {
         };
         drop(row);
         let limit = Instant::now() + delay(retry.timeout_seconds);
-        let answer = match destination.deliver(&saved, limit).await {
+        // The connection can come up during the attempt.
+        let restored = destination.restored();
+        let answer = match destination.deliver(&mut saved, limit).await {
             Delivery::Answer(answer) => answer,
             Delivery::Refused(message) => {
                 let refusal = Refusal {
@@ -390,10 +397,14 @@ impl Pending {
                     .bind(&saved.created)
                     .execute(pool)
                     .await?;
-                sleep(delay(*reconnect)).await;
-                *reconnect = reconnect
-                    .saturating_mul(2)
-                    .min(retry.max_reconnect_wait_seconds);
+                tokio::select! {
+                    () = sleep(delay(*reconnect)) => {
+                        *reconnect = reconnect
+                            .saturating_mul(2)
+                            .min(retry.max_reconnect_wait_seconds);
+                    }
+                    () = restored => *reconnect = retry.retry_wait_seconds,
+                }
                 return Ok(());
             }
         };
@@ -714,7 +725,7 @@ mod tests {
         /// Gives one fixed result, because only a server gives a real refusal.
         struct Fixed(fn() -> Delivery);
         impl Destination for Fixed {
-            fn deliver(&self, _: &Saved, _: Instant) -> impl Future<Output = Delivery> + Send {
+            fn deliver(&self, _: &mut Saved, _: Instant) -> impl Future<Output = Delivery> + Send {
                 std::future::ready((self.0)())
             }
         }

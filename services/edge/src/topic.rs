@@ -4,8 +4,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_nats::connection::State;
 use async_nats::jetstream;
-use tokio::time::Instant;
+use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 use wamn_component_policy::AdmittedComponent;
 use wamn_engine::invocation_scope::{INVOCATION_SCOPES_ID, InvocationExecution, InvocationScopes};
 use wamn_event::{DeviceCoordinate, TopicSource};
@@ -21,6 +23,8 @@ use wash_runtime::wasmtime::component::Accessor;
 use wash_runtime::wit::{WitInterface, WitWorld};
 
 use crate::connection::bounded;
+use crate::pending::{Delivery, Destination, Pending, Refusal, Saved};
+use crate::platform;
 use crate::writes::Writes;
 
 mod bindings {
@@ -37,6 +41,9 @@ use bindings::wamn::topic::publisher::{self, PublishError};
 
 const PUBLISHER: &str = "wamn:topic/publisher@0.1.0";
 const TOPICS_ID: &str = "wamn-edge-topics";
+/// The method of the row of a stored message.
+const STORED_METHOD: &str = "publish";
+const OVER_SERVER_LIMIT: &str = "the message is over the limit of the server";
 
 /// Refuse a release that publishes from an edge without a platform login.
 pub(crate) fn require_platform(components: &[AdmittedComponent]) -> anyhow::Result<()> {
@@ -95,12 +102,28 @@ impl Publisher {
         tracestate: Option<&str>,
         body: String,
     ) -> TopicMessage {
-        let subject =
-            wamn_event::topic_subject(&self.org, &self.project, &self.env, &self.source, &topic);
+        let subject = self.subject(&topic);
         TopicMessage::with_subject(id, subject, topic, depth, traceparent, tracestate, body)
     }
 
-    /// Whether the server takes a message of this size.
+    fn subject(&self, topic: &EventTopic) -> String {
+        wamn_event::topic_subject(&self.org, &self.project, &self.env, &self.source, topic)
+    }
+
+    /// Build the message of a row and take its body. None means that the row is not readable.
+    fn restore(&self, row: &mut Saved) -> Option<TopicMessage> {
+        let topic = EventTopic::exact_topic(&row.path).ok()?;
+        let headers: Vec<(String, String)> = serde_json::from_str(&row.headers).ok()?;
+        let body = std::mem::take(&mut row.body);
+        TopicMessage::from_headers(self.subject(&topic), topic, &headers, body)
+    }
+
+    fn is_connected(&self) -> bool {
+        self.context.client().connection_state() == State::Connected
+    }
+
+    /// Whether the server takes a message of this size. Before the first connect, the limit is
+    /// the 1 MiB default of the client.
     fn fits(&self, message: &TopicMessage) -> bool {
         message.payload_size() <= self.context.client().max_payload()
     }
@@ -116,10 +139,52 @@ impl Publisher {
     }
 }
 
+/// Sends the stored topic messages.
+pub(crate) struct StoredTopics {
+    publisher: Publisher,
+    platform: watch::Receiver<platform::State>,
+}
+
+impl StoredTopics {
+    pub(crate) fn new(publisher: Publisher, platform: watch::Receiver<platform::State>) -> Self {
+        Self {
+            publisher,
+            platform,
+        }
+    }
+}
+
+impl Destination for StoredTopics {
+    async fn deliver(&self, row: &mut Saved, limit: Instant) -> Delivery {
+        let Some(message) = self.publisher.restore(row) else {
+            return Delivery::Refused("invalid saved message".into());
+        };
+        // The client refuses such a message without an answer. It must not stop the later ones.
+        if self.publisher.is_connected() && !self.publisher.fits(&message) {
+            return Delivery::Refused(OVER_SERVER_LIMIT.into());
+        }
+        match self.publisher.send(&message, limit).await {
+            Ok(()) => Delivery::Answer(Ok(())),
+            Err(failure @ SendFailure::Refused(_)) => Delivery::Answer(Err(Refusal {
+                status: None,
+                message: failure.to_string(),
+                code: None,
+            })),
+            Err(failure) => Delivery::Down(failure.to_string()),
+        }
+    }
+
+    fn restored(&self) -> impl Future<Output = ()> + Send {
+        platform::next_connect(&self.platform)
+    }
+}
+
 /// Provides `wamn:topic/publisher` to the components of the release.
 #[derive(Debug)]
 pub(crate) struct Topics {
     publisher: Publisher,
+    /// Saves each message. None means that the edge sends it directly.
+    pending: Option<Arc<Pending>>,
     scopes: Arc<InvocationScopes>,
 }
 
@@ -131,8 +196,16 @@ fn unavailable(reason: impl Into<String>) -> Failure {
 }
 
 impl Topics {
-    pub(crate) fn new(publisher: Publisher, scopes: Arc<InvocationScopes>) -> Self {
-        Self { publisher, scopes }
+    pub(crate) fn new(
+        publisher: Publisher,
+        pending: Option<Arc<Pending>>,
+        scopes: Arc<InvocationScopes>,
+    ) -> Self {
+        Self {
+            publisher,
+            pending,
+            scopes,
+        }
     }
 
     async fn publish(
@@ -164,12 +237,12 @@ impl Topics {
             body,
         );
         if !self.publisher.fits(&message) {
-            return Err((
-                PublishError::TooLarge,
-                "the message is over the limit of the server".into(),
-            ));
+            return Err((PublishError::TooLarge, OVER_SERVER_LIMIT.into()));
         }
-        self.send_now(&message, execution, writes).await
+        match &self.pending {
+            Some(pending) => save(pending, message, execution, writes).await,
+            None => self.send_now(&message, execution, writes).await,
+        }
     }
 
     /// Send once. Only a message without an answer counts as a possible effect.
@@ -195,6 +268,37 @@ impl Topics {
             })
             .await
             .unwrap_or_else(|| Err(unavailable("the operation ended")))
+    }
+}
+
+/// Commit the message to the store. The sender of the topic messages sends it later.
+async fn save(
+    pending: &Arc<Pending>,
+    message: TopicMessage,
+    execution: &InvocationExecution,
+    writes: &Writes,
+) -> Result<(), Failure> {
+    let topic = message.topic().to_string();
+    let headers = serde_json::to_string(&message.headers().collect::<Vec<_>>())
+        .expect("text headers serialize");
+    let save = pending.save(
+        writes.clone(),
+        None,
+        STORED_METHOD.into(),
+        topic,
+        headers,
+        message.into_body(),
+    );
+    let saved = execution
+        .run(timeout_at(execution.deadline(), save))
+        .await
+        .ok_or_else(|| unavailable("the operation ended"))?
+        .map_err(|_| unavailable("save not confirmed before the deadline"))?
+        .map_err(|_| unavailable("could not save the message"))?;
+    if saved {
+        Ok(())
+    } else {
+        Err(unavailable("message store full"))
     }
 }
 
@@ -256,7 +360,9 @@ impl HostPlugin for Topics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::StoreAndForward;
     use serde_json::json;
+    use std::collections::HashMap;
     use wamn_test_infrastructure::containers;
 
     fn topics(client: async_nats::Client) -> Topics {
@@ -266,7 +372,7 @@ mod tests {
             env: "dev".parse().unwrap(),
             device: "scale".parse().unwrap(),
         };
-        Topics::new(Publisher::new(client, device), Arc::default())
+        Topics::new(Publisher::new(client, device), None, Arc::default())
     }
 
     /// Publish once for a new claim. Give the result and whether the claim has a possible effect.
@@ -340,6 +446,83 @@ mod tests {
             (Err(PublishError::Unavailable), true)
         ));
         server.unpause().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn a_stored_message_that_can_never_leave_does_not_stop_the_later_ones()
+    -> anyhow::Result<()> {
+        let rendered = containers::render_platform_with(
+            json!({"nats":{"config":{
+                "cluster":{"enabled":false}, "resolver":{"enabled":false},
+                "merge":{"max_payload":4_000}
+            }}}),
+            &[],
+        )?;
+        let server = containers::start_nats(&rendered, "").await?;
+        let client = server.connect_options().connect(server.url()).await?;
+        let mut stream = jetstream::new(client.clone())
+            .create_stream(jetstream::stream::Config {
+                name: "TOPIC".into(),
+                subjects: vec!["topic.acme.dev.shop.edge_scale.orders.>".into()],
+                ..Default::default()
+            })
+            .await?;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("edge.db");
+        let store = crate::store::EdgeStore::open(&path).await?;
+        let config = toml::from_str(&format!("db='{}'", path.display()))?;
+        let pending = Pending::new(store, &config, &HashMap::new(), true).await?;
+        let publisher = topics(client).publisher;
+        let (_sender, platform) = watch::channel(platform::State::default());
+
+        let unreadable = pending.save(
+            Writes::default(),
+            None,
+            STORED_METHOD.into(),
+            "orders.done".into(),
+            "[]".into(),
+            String::new(),
+        );
+        assert!(unreadable.await?);
+        for size in [5_000, 1] {
+            let message = publisher.message(
+                uuid::Uuid::now_v7(),
+                "orders.done".parse()?,
+                0,
+                None,
+                None,
+                "b".repeat(size),
+            );
+            let execution = InvocationExecution::default();
+            assert!(
+                save(&pending, message, &execution, &Writes::default())
+                    .await
+                    .is_ok()
+            );
+        }
+        let retry = StoreAndForward {
+            max_attempts: 1,
+            retry_wait_seconds: 1,
+            max_retry_wait_seconds: 1,
+            max_reconnect_wait_seconds: 1,
+            timeout_seconds: 5,
+        };
+        let stored = StoredTopics::new(publisher, platform);
+        let sent = async {
+            while pending.topics_status().await?.expect("a topic sender")["waiting"] != 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        };
+        tokio::select! {
+            () = pending.run(None, &stored, &retry) => unreachable!("the sender does not end"),
+            sent = tokio::time::timeout(Duration::from_secs(30), sent) => sent??,
+        }
+        let status = pending.topics_status().await?.expect("a topic sender");
+        assert_eq!(status["failed"], 2);
+        assert_eq!(stream.info().await?.state.messages, 1);
         Ok(())
     }
 }

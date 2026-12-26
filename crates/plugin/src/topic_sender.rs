@@ -4,13 +4,13 @@ use std::error::Error as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use async_nats::HeaderMap;
 use async_nats::connection::State;
 use async_nats::header::NATS_MESSAGE_ID;
 use async_nats::jetstream::ErrorCode;
 use async_nats::jetstream::context::{
     Context, PublishAckFuture, PublishError as NatsError, PublishErrorKind,
 };
+use async_nats::{HeaderMap, HeaderName, HeaderValue};
 use bytes::Bytes;
 use futures_util::future::join_all;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -120,6 +120,56 @@ impl TopicMessage {
         }
     }
 
+    /// Build a saved message again from its [`headers`](Self::headers).
+    ///
+    /// None means that they are not the headers of a topic message.
+    pub fn from_headers(
+        subject: String,
+        topic: EventTopic,
+        saved: &[(String, String)],
+        body: String,
+    ) -> Option<Self> {
+        let mut headers = HeaderMap::new();
+        for (name, value) in saved {
+            headers.insert(
+                name.parse::<HeaderName>().ok()?,
+                value.parse::<HeaderValue>().ok()?,
+            );
+        }
+        let id = headers.get(NATS_MESSAGE_ID)?.as_str().parse().ok()?;
+        headers
+            .get(wamn_event::DEPTH_HEADER)?
+            .as_str()
+            .parse::<u32>()
+            .ok()?;
+        Some(Self {
+            id,
+            app: None,
+            topic,
+            subject,
+            headers,
+            body: body.into(),
+        })
+    }
+
+    pub fn topic(&self) -> &EventTopic {
+        &self.topic
+    }
+
+    /// The headers by name.
+    pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
+        header_pairs(&self.headers)
+    }
+
+    /// Take the body without a copy.
+    ///
+    /// # Panics
+    ///
+    /// Never, because each message starts with a text body.
+    pub fn into_body(self) -> String {
+        String::from_utf8(self.body.into()).expect("the body of a topic message is text")
+    }
+
     /// The bytes that count for the `max_payload` of the server.
     pub fn payload_size(&self) -> usize {
         payload_size(&self.headers, self.body.len())
@@ -158,12 +208,15 @@ impl TopicMessage {
 
 /// The bytes of a header block and a body that count for the `max_payload` of the server.
 pub(crate) fn payload_size(headers: &HeaderMap, body: usize) -> usize {
-    let headers = headers.iter().flat_map(|(name, values)| {
+    wamn_broker::publisher::header_block_size(header_pairs(headers)) + body
+}
+
+fn header_pairs(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+    headers.iter().flat_map(|(name, values)| {
         values
             .iter()
-            .map(move |value| (AsRef::<str>::as_ref(name), value.as_str()))
-    });
-    wamn_broker::publisher::header_block_size(headers) + body
+            .map(move |value| (name.as_ref(), value.as_str()))
+    })
 }
 
 /// Sends the messages of all applications on one host.
