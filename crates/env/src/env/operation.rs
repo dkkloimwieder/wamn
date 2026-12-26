@@ -785,21 +785,13 @@ async fn reset_packages(
     }
     packages.order()?;
     // The reset keeps the roles and the event function, so apply_sql passes the same checks later.
-    let mut client = project.client().await;
     check_packages(
-        &mut client,
+        &mut *project.client().await,
         publication,
         &packages.manifests,
         &BTreeMap::new(),
     )
     .await?;
-    // apply_package makes this check after its migrations, when the reset has deleted the rows.
-    let tables: Vec<_> = packages
-        .manifests
-        .values()
-        .flat_map(wamn_package::package_schema::captured_tables)
-        .collect();
-    env_sql_effects::require_replica_identity(&mut client, &tables).await?;
     Ok(packages)
 }
 

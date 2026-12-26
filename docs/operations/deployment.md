@@ -1270,17 +1270,18 @@ The registry must authorize data loss by recording the environment as disposable
 Reset stays within the selected project database.
 
 Before a reset, pause writes and [let pending deliveries finish](queued-automation.md#let-pending-deliveries-finish).
-If a published table is a partition or an inherited table, [deploy a migration that removes its parent](#deployment-ordering) before the reset.
+Before WAMN refused captured tables with a parent, a deploy could install a package that creates one. If an installed package still has such a partition or inherited table, [deploy a migration that removes its parent](#deployment-ordering) before the reset.
 Reset applies the packages again after it deletes the application data. A refusal at that point leaves the project without the refused package and the packages after it.
 
 Before stopping users, WAMN resolves all retained package artifacts and validates their migration files.
-It also checks the handlers and the captured tables of the installed packages. It refuses the reset, stops nothing and keeps all data in these cases:
+It also checks the handlers and the capture settings of the installed packages. It refuses the reset, stops nothing and keeps all data in these cases:
 
 - A handler role is inactive.
 - A handler names a model that its installed source package does not capture.
 - A published table belongs to a model that its installed package excludes from capture.
 - The project database lacks the event function `wamn_authority.event_transaction()`. Refresh the environment first.
-- A captured or published table is missing or cannot be [published](../architecture/data-access.md#event-capture). If a failed upgrade dropped or renamed the table, first deploy a corrected version of the package.
+
+A captured table that a failed upgrade dropped, renamed or changed does not stop the reset. Reset builds the tables again from the installed packages.
 
 The lifecycle lock excludes application deployment during reset.
 Reset stops application hosts and event users.
