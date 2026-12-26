@@ -79,7 +79,13 @@ impl TopicMessage {
         }
         Self {
             id,
-            subject: wamn_event::topic_subject(&app.org, &app.project, &app.env, &app.app, &topic),
+            subject: wamn_event::topic_subject(
+                &app.org,
+                &app.project,
+                &app.env,
+                &wamn_event::TopicSource::App(app.app.clone()),
+                &topic,
+            ),
             app: app.app.clone(),
             topic,
             headers,

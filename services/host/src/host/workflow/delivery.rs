@@ -5,7 +5,7 @@ use super::{
     wit_run::{self, Rejection},
 };
 use wamn_app::{app_config::AppConfig, ingress::Header};
-use wamn_event::{DEPTH_HEADER, SourceEvent, VerifiedSourceEventId};
+use wamn_event::{DEPTH_HEADER, SourceEvent, TopicSource, VerifiedSourceEventId};
 use wamn_package::event_topic::{EventSource, EventTopic};
 use wamn_plugin::HandlerFailureType;
 use wamn_postgres::{DatabaseCause, DatabaseFault};
@@ -128,6 +128,9 @@ fn verify_topic(app: &AppConfig, subject: &str, headers: &Headers) -> Result<Eve
     let invalid = |reason: &str| Refusal::InvalidInput(reason.into());
     let source = wamn_event::parse_topic_subject(&app.org, &app.project, &app.env, subject)
         .ok_or_else(|| invalid("invalid topic subject"))?;
+    let TopicSource::App(source_app) = source.source else {
+        return Err(invalid("invalid topic subject"));
+    };
     let message_id = match headers.message_ids.as_slice() {
         [id] if !id.is_empty() => id.clone(),
         _ => return Err(invalid("expected one Nats-Msg-Id")),
@@ -146,7 +149,7 @@ fn verify_topic(app: &AppConfig, subject: &str, headers: &Headers) -> Result<Eve
     }
     Ok(Event {
         message_id,
-        app: Some(source.app),
+        app: Some(source_app),
         topic: source.topic,
         depth,
     })

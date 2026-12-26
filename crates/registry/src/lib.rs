@@ -3,9 +3,11 @@
 use std::borrow::Cow;
 
 pub mod configuration;
+mod device_name;
 mod env_app;
 pub mod resource_names;
 
+pub use device_name::{DeviceName, ParseDeviceNameError};
 pub use env_app::{AppDefinition, AppName, EnvApps, ParseAppNameError, app_for_package};
 pub mod identifiers;
 pub mod instance_suffix;

@@ -163,16 +163,27 @@ mod tests {
             "app".parse().unwrap(),
             "dev".parse().unwrap(),
         );
-        let expected = TopicSubject {
-            app: "shop-1".parse().unwrap(),
-            topic: "cat.order.done".parse().unwrap(),
-        };
-        let subject = topic_subject(&org, &project, &env, &expected.app, &expected.topic);
-        assert_eq!(subject, "topic.acme.dev.app.shop-1.cat.order.done");
-        assert_eq!(
-            parse_topic_subject(&org, &project, &env, &subject),
-            Some(expected)
-        );
+        for (source, expected_subject) in [
+            (
+                TopicSource::App("shop-1".parse().unwrap()),
+                "topic.acme.dev.app.shop-1.cat.order.done",
+            ),
+            (
+                TopicSource::Device("plc-1".parse().unwrap()),
+                "topic.acme.dev.app.edge_plc-1.cat.order.done",
+            ),
+        ] {
+            let expected = TopicSubject {
+                source,
+                topic: "cat.order.done".parse().unwrap(),
+            };
+            let subject = topic_subject(&org, &project, &env, &expected.source, &expected.topic);
+            assert_eq!(subject, expected_subject);
+            assert_eq!(
+                parse_topic_subject(&org, &project, &env, &subject),
+                Some(expected)
+            );
+        }
         for other in [
             "evt.acme.dev.app.shop-1.cat.order.done",
             "topic.other.dev.app.shop-1.cat.order.done",
@@ -184,6 +195,11 @@ mod tests {
             "topic.acme.dev.app.shop-1.cat.wamn.cdc.orders.insert",
             "topic.acme.dev.app.shop-1.cat",
             "topic.acme.dev.app.shop-1",
+            "topic.acme.dev.other.edge_plc-1.cat.order.done",
+            "topic.acme.dev.app.device_plc-1.cat.order.done",
+            "topic.acme.dev.app.edge_plc_1.cat.order.done",
+            "topic.acme.dev.app.edge_wamn-plc.cat.order.done",
+            "topic.acme.dev.app.edge_.cat.order.done",
         ] {
             assert_eq!(
                 parse_topic_subject(&org, &project, &env, other),
@@ -191,6 +207,40 @@ mod tests {
                 "{other}"
             );
         }
+    }
+
+    #[test]
+    fn device_topic_filter_round_trips_and_refuses_other_text() {
+        let expected = DeviceCoordinate {
+            org: "acme".parse().unwrap(),
+            project: "app".parse().unwrap(),
+            env: "dev".parse().unwrap(),
+            device: "plc-1".parse().unwrap(),
+        };
+        let filter = device_topic_filter(
+            &expected.org,
+            &expected.project,
+            &expected.env,
+            &expected.device,
+        );
+        assert_eq!(filter, "topic.acme.dev.app.edge_plc-1.>");
+        assert_eq!(parse_device_topic_filter(&filter), Some(expected));
+        for other in [
+            "evt.acme.dev.app.edge_plc-1.>",
+            "topic.acme.dev.app.shop-1.>",
+            "topic.acme.dev.app.edge_.>",
+            "topic.acme.dev.*.edge_plc-1.>",
+            "topic.acme.dev.app.edge_plc-1",
+            "topic.acme.dev.app.edge_plc-1.cat.>",
+        ] {
+            assert_eq!(parse_device_topic_filter(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn an_app_name_is_never_the_subject_token_of_a_device() {
+        let token = format!("{DEVICE_PREFIX}plc-1");
+        assert!(token.parse::<wamn_registry::AppName>().is_err());
     }
 
     #[test]
@@ -411,10 +461,20 @@ pub fn filter_subject(
     }
 }
 
-/// The app and the exact topic of one published message.
+/// Marks the name of an edge device in the place of the app. An app name cannot contain `_`.
+const DEVICE_PREFIX: &str = "edge_";
+
+/// The publisher of a topic message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicSource {
+    App(wamn_registry::AppName),
+    Device(wamn_registry::DeviceName),
+}
+
+/// The publisher and the exact topic of one published message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicSubject {
-    pub app: wamn_registry::AppName,
+    pub source: TopicSource,
     pub topic: EventTopic,
 }
 
@@ -423,13 +483,14 @@ pub fn topic_subject(
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
     env: &wamn_registry::EnvName,
-    app: &wamn_registry::AppName,
+    source: &TopicSource,
     topic: &EventTopic,
 ) -> String {
-    format!(
-        "{}{app}.{topic}",
-        wamn_registry::name::topic_prefix(org, project, env)
-    )
+    let prefix = wamn_registry::name::topic_prefix(org, project, env);
+    match source {
+        TopicSource::App(app) => format!("{prefix}{app}.{topic}"),
+        TopicSource::Device(device) => format!("{prefix}{DEVICE_PREFIX}{device}.{topic}"),
+    }
 }
 
 /// Read a subject of [`topic_subject`]. Each other text gives None.
@@ -439,11 +500,54 @@ pub fn parse_topic_subject(
     env: &wamn_registry::EnvName,
     subject: &str,
 ) -> Option<TopicSubject> {
-    let (app, topic) = subject
+    let (source, topic) = subject
         .strip_prefix(&wamn_registry::name::topic_prefix(org, project, env))?
         .split_once('.')?;
     Some(TopicSubject {
-        app: app.parse().ok()?,
+        source: match source.strip_prefix(DEVICE_PREFIX) {
+            Some(device) => TopicSource::Device(device.parse().ok()?),
+            None => TopicSource::App(source.parse().ok()?),
+        },
         topic: EventTopic::exact_topic(topic).ok()?,
+    })
+}
+
+/// One edge device and the project deployment that it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCoordinate {
+    pub org: wamn_registry::OrgId,
+    pub project: wamn_registry::ProjectId,
+    pub env: wamn_registry::EnvName,
+    pub device: wamn_registry::DeviceName,
+}
+
+/// The filter of all topic subjects that one edge device can publish.
+pub fn device_topic_filter(
+    org: &wamn_registry::OrgId,
+    project: &wamn_registry::ProjectId,
+    env: &wamn_registry::EnvName,
+    device: &wamn_registry::DeviceName,
+) -> String {
+    format!(
+        "{}{DEVICE_PREFIX}{device}.>",
+        wamn_registry::name::topic_prefix(org, project, env)
+    )
+}
+
+/// Read a filter of [`device_topic_filter`]. Each other text gives None.
+pub fn parse_device_topic_filter(filter: &str) -> Option<DeviceCoordinate> {
+    let mut tokens = filter.split('.').skip(1);
+    let (org, env, project, device) = (
+        tokens.next()?.parse().ok()?,
+        tokens.next()?.parse().ok()?,
+        tokens.next()?.parse().ok()?,
+        tokens.next()?.strip_prefix(DEVICE_PREFIX)?.parse().ok()?,
+    );
+    // The comparison covers the first token and the text after the device.
+    (device_topic_filter(&org, &project, &env, &device) == filter).then_some(DeviceCoordinate {
+        org,
+        project,
+        env,
+        device,
     })
 }
