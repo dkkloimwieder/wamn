@@ -7,15 +7,25 @@ pub const SUBJECT: &str = "edge.org-a.edge.plant.scale";
 pub fn operator(file: &mut std::fs::File) -> anyhow::Result<wamn_identity::nats::Bootstrap> {
     let issued_at = chrono::Utc::now().timestamp();
     let key = |pair| Key { pair, issued_at };
+    let topics = wamn_event::device_topic_filter(
+        &"org-a".parse()?,
+        &"plant".parse()?,
+        &"edge".parse()?,
+        &"scale".parse()?,
+    );
     let account = KeyPair::new_account();
     let user = KeyPair::new_user();
+    let inbox = format!(
+        "{}.>",
+        wamn_registry::name::nats_user_inbox(&user.public_key())
+    );
     // The public platform signer only issues STANDARD users.
     let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
     let claims = URL_SAFE_NO_PAD.encode(
         json!({
             "iat": issued_at, "iss": account.public_key(), "sub": user.public_key(),
             "nats": {"type": "user", "version": 2, "allowed_connection_types": ["WEBSOCKET"],
-                     "pub":{"deny":[">"]},"sub":{"allow":[SUBJECT]},"resp":{"max":1,"ttl":60_000_000_000_u64},
+                     "pub":{"allow":[topics]},"sub":{"allow":[SUBJECT, inbox]},"resp":{"max":1,"ttl":60_000_000_000_u64},
                      "subs": -1, "data": -1, "payload": -1}
         })
         .to_string(),

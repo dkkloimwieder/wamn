@@ -160,7 +160,7 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     };
     let topics = platform
         .as_ref()
-        .and_then(crate::platform::Connected::publisher)
+        .map(crate::platform::Connected::publisher)
         .map(|publisher| Arc::new(crate::topic::Topics::new(publisher, Arc::clone(&scopes))));
     let logger = Arc::new(wamn_plugin::log::Logger::edge(
         Arc::clone(&scopes),

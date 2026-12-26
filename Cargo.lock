@@ -6632,6 +6632,7 @@ dependencies = [
  "uuid",
  "wamn-app",
  "wamn-authority",
+ "wamn-broker",
  "wamn-component-policy",
  "wamn-connection-type",
  "wamn-digest",

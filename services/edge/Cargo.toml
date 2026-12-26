@@ -16,6 +16,7 @@ futures-util.workspace = true
 url.workspace = true
 async-nats = { workspace = true, features = ["websockets", "aws-lc-rs", "jetstream", "nkeys"] }
 wamn-plugin.workspace = true
+wamn-broker.workspace = true
 wamn-log-event.workspace = true
 wamn-app.workspace = true
 wamn-authority.workspace = true

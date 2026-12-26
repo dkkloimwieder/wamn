@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use async_nats::{ConnectOptions, Event, ServerError};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use wamn_event::DeviceCoordinate;
@@ -30,8 +31,9 @@ pub(crate) struct Settings {
 pub(crate) struct Connection {
     url: async_nats::ServerAddr,
     options: ConnectOptions,
-    device: Option<DeviceCoordinate>,
-    calls: Option<(String, String)>,
+    /// The device that the login belongs to.
+    device: DeviceCoordinate,
+    role: Option<String>,
     store_and_forward: Option<StoreAndForward>,
 }
 
@@ -39,8 +41,8 @@ pub(crate) struct Connection {
 pub(crate) struct Connected {
     client: async_nats::Client,
     events: mpsc::Receiver<Event>,
-    device: Option<DeviceCoordinate>,
-    calls: Option<(String, String)>,
+    device: DeviceCoordinate,
+    role: Option<String>,
 }
 
 impl Settings {
@@ -83,27 +85,33 @@ impl Settings {
             !roots.is_empty(),
             "platform.ca_file or system roots required"
         );
-        let calls = self
-            .role
-            .map(|role| -> anyhow::Result<_> {
-                ensure!(
-                    role.parse::<wamn_role::RoleName>()
-                        .is_ok_and(|parsed| parsed.as_str() == role),
-                    "invalid platform.role"
-                );
-                let (subject, login) = device_subject(&creds)
-                    .context("platform.role requires one device subscription")?;
-                ensure!(
-                    login.org == target.org && login.env == target.env && login.project == target.project,
-                    "platform login (org {}, environment {}, project {}) differs from [target] (org {}, environment {}, project {})",
-                    login.org, login.env, login.project, target.org, target.env, target.project
-                );
-                Ok((subject, role))
-            })
-            .transpose()?;
-        let options = ConnectOptions::new()
-            .subscription_capacity(64)
-            .credentials(&creds)
+        if let Some(role) = &self.role {
+            ensure!(
+                role.parse::<wamn_role::RoleName>()
+                    .is_ok_and(|parsed| parsed.as_str() == role),
+                "invalid platform.role"
+            );
+        }
+        let device = login_device(&creds).with_context(|| {
+            format!(
+                "platform.creds_file {} is not a current device login, run \"wamn edge-device create\" again",
+                self.creds_file.display()
+            )
+        })?;
+        ensure!(
+            device.org == target.org
+                && device.env == target.env
+                && device.project == target.project,
+            "platform login (org {}, environment {}, project {}) differs from [target] (org {}, environment {}, project {})",
+            device.org,
+            device.env,
+            device.project,
+            target.org,
+            target.env,
+            target.project
+        );
+        let options = ConnectOptions::new().subscription_capacity(64);
+        let options = wamn_broker::nats::user_options(options, &creds)
             .map_err(|_| {
                 anyhow::anyhow!("invalid platform.creds_file {}", self.creds_file.display())
             })?
@@ -116,26 +124,36 @@ impl Settings {
         Ok(Connection {
             url,
             options,
-            device: device_coordinate(&creds),
-            calls,
+            device,
+            role: self.role,
             store_and_forward,
         })
     }
 }
 
-fn device_coordinate(creds: &str) -> Option<DeviceCoordinate> {
-    let (subject, login) = device_subject(creds)?;
-    Some(DeviceCoordinate {
-        org: login.org,
-        project: login.project,
-        env: login.env,
-        device: subject.rsplit('.').next()?.parse().ok()?,
-    })
+/// The claims of a user JWT that name its device.
+#[derive(Deserialize)]
+struct Claims {
+    sub: String,
+    nats: Permissions,
 }
 
+#[derive(Deserialize)]
+struct Permissions {
+    #[serde(rename = "pub")]
+    publish: Allowed,
+    #[serde(rename = "sub")]
+    subscribe: Allowed,
+}
+
+#[derive(Deserialize)]
+struct Allowed {
+    allow: Vec<String>,
+}
+
+/// Read the device of a login that identity signs today. Each other login gives None.
 // The server verifies the signature and enforces these permissions at login.
-fn device_subject(creds: &str) -> Option<(String, TargetConfig)> {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+fn login_device(creds: &str) -> Option<DeviceCoordinate> {
     let jwt = creds
         .split_once("-----BEGIN NATS USER JWT-----")?
         .1
@@ -143,22 +161,22 @@ fn device_subject(creds: &str) -> Option<(String, TargetConfig)> {
         .lines()
         .next()?;
     let bytes = URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?).ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let [subject] = claims["nats"]["sub"]["allow"].as_array()?.as_slice() else {
+    let Claims { sub, nats } = serde_json::from_slice(&bytes).ok()?;
+    let [topics] = nats.publish.allow.as_slice() else {
         return None;
     };
-    let subject = subject.as_str()?;
-    let mut parts = subject.split('.');
-    if parts.next()? != "edge" {
-        return None;
-    }
-    let org = parts.next()?.parse().ok()?;
-    let env = parts.next()?.parse().ok()?;
-    let project = parts.next()?.parse().ok()?;
-    let device = parts.next()?;
-    (wamn_registry::identifiers::api_service_name_is_valid(device)
-        && subject == wamn_registry::name::edge_device_subject(&org, &project, &env, device))
-    .then(|| (subject.to_owned(), TargetConfig { org, project, env }))
+    let device = wamn_event::parse_device_topic_filter(topics)?;
+    let inbox = format!("{}.>", wamn_registry::name::nats_user_inbox(&sub));
+    (nats.subscribe.allow == [call_subject(&device), inbox]).then_some(device)
+}
+
+fn call_subject(device: &DeviceCoordinate) -> String {
+    wamn_registry::name::edge_device_subject(
+        &device.org,
+        &device.project,
+        &device.env,
+        device.device.as_str(),
+    )
 }
 
 // async-nats calls this before even the first dial, and resets on success.
@@ -183,7 +201,7 @@ impl Connection {
     }
 
     pub(crate) fn role(&self) -> Option<&str> {
-        self.calls.as_ref().map(|(_, role)| role.as_str())
+        self.role.as_deref()
     }
 
     /// Create the client. This does not wait for the server.
@@ -202,15 +220,14 @@ impl Connection {
                 .context("invalid platform.url")?,
             events,
             device: self.device,
-            calls: self.calls,
+            role: self.role,
         })
     }
 }
 
 impl Connected {
-    pub(crate) fn publisher(&self) -> Option<Publisher> {
-        let device = self.device.clone()?;
-        Some(Publisher::new(self.client.clone(), device))
+    pub(crate) fn publisher(&self) -> Publisher {
+        Publisher::new(self.client.clone(), self.device.clone())
     }
 
     pub(crate) fn start(
@@ -223,10 +240,11 @@ impl Connected {
             let Self {
                 client,
                 mut events,
-                calls,
-                ..
+                device,
+                role,
             } = self;
-            let calls = if let Some((subject, role)) = calls {
+            let calls = if let Some(role) = role {
+                let subject = call_subject(&device);
                 let Ok(subscription) = client.queue_subscribe(subject, "wamn-edge".into()).await
                 else {
                     down(&state, "subscription failed".into());
@@ -345,11 +363,36 @@ mod tests {
     }
 
     #[test]
-    fn platform_role_requires_a_login_for_the_target_environment() {
+    fn an_old_login_is_refused_with_the_command_that_replaces_it() {
+        let key = nkeys::KeyPair::new_user();
+        let claims = serde_json::json!({
+            "sub": key.public_key(),
+            "nats": {"pub": {"deny": [">"]}, "sub": {"allow": [login::SUBJECT]}},
+        });
+        let jwt = format!(
+            "header.{}.signature",
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let creds = wamn_identity::nats::credentials(&jwt, &key).unwrap();
+        std::fs::write(file.path(), creds.as_bytes()).unwrap();
+        let mut settings = settings(file.path().into());
+        for role in [None, Some("operator".into())] {
+            settings.role = role;
+            let error = settings.clone().prepare(&target()).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("run \"wamn edge-device create\" again")
+            );
+        }
+    }
+
+    #[test]
+    fn the_login_must_belong_to_the_target_environment() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         login::operator(file.as_file_mut()).unwrap();
-        let mut settings = settings(file.path().into());
-        settings.role = Some("operator".into());
+        let settings = settings(file.path().into());
         let mut target = target();
         assert!(settings.clone().prepare(&target).is_ok());
         target.env = "staging".parse().unwrap();
@@ -374,15 +417,10 @@ mod tests {
 
     #[test]
     fn only_a_secure_websocket_authority_is_accepted() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let key = nkeys::KeyPair::new_user();
-        let creds = wamn_identity::nats::credentials("test", &key).unwrap();
-        std::fs::write(file.path(), creds.as_bytes()).unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        login::operator(file.as_file_mut()).unwrap();
         let mut valid = settings(file.path().into());
         assert!(valid.clone().prepare(&target()).is_ok());
-        let mut missing_subject = valid.clone();
-        missing_subject.role = Some("admin".into());
-        assert!(missing_subject.prepare(&target()).is_err());
         for url in [
             "ws://host",
             "https://host",
