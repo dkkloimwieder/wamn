@@ -237,7 +237,7 @@ fn imports_fingerprint(imports: &[String]) -> wamn_digest::Digest {
 
 /// The admitted facts of one component as a package artifact carries them
 /// (docs/operations/building.md#reading-a-pushed-package, contract A): an [`AdmittedComponent`]
-/// without its target, plus its connections. A package artifact is project-free,
+/// without its target, plus its connections and embedded bases. A package artifact is project-free,
 /// so the reader supplies the target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]

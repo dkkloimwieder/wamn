@@ -1070,10 +1070,12 @@ mod tests {
         let absent = wamn_digest::bytes_sha256(b"a pinned base that is not embedded");
         let mut request = request_pinning(&base);
         request.base_digests.insert(absent);
+        // A composition also contains the application's own part, which no package pins.
+        let own_part = component_bytes("");
+        let bytes = composed(&composed(&component_bytes(""), &base), &own_part);
 
-        let component =
-            validate_component_admission(&engine, &composed(&component_bytes(""), &base), request)
-                .expect("a composed pinned base admits");
+        let component = validate_component_admission(&engine, &bytes, request)
+            .expect("a composed pinned base admits");
 
         assert_eq!(
             component.embedded_bases,

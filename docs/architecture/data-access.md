@@ -25,6 +25,7 @@ An application can declare models that refer to base relations without defining 
 The base retains ownership of those tables.
 A base is composed if a component of the application contains it. The build composes only a base that the component imports, so a pin in `base_dependencies` alone does not count.
 Admission reads the component bytes and records the digests of the pinned bases in the published component descriptor. The bases of a composed base count too.
+A package published before admission recorded these digests looks like a package without composed bases. Publish it again so that deployment can check its bases.
 Deployment refuses a package whose SQL needs more than one schema, before it stops or changes anything. The error names the package, its composed bases and their schemas.
 The host uses the configured schema for unqualified SQL in the application's transactions.
 

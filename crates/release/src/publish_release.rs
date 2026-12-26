@@ -328,7 +328,7 @@ pub fn deploy_runtime_schema(
     let mut names = schemas.into_iter();
     match (names.next(), names.next()) {
         (Some(schema), None) => Ok(Some(schema.to_owned())),
-        (None, _) if manifest.declares_no_sql() => Ok(None),
+        (None, _) if manifest.declares_no_sql() || manifest.uses_only_base_sql() => Ok(None),
         (None, _) => anyhow::bail!("one runtime schema is required for package {package}"),
         (Some(_), Some(_)) => {
             let members = members
@@ -732,11 +732,22 @@ mod tests {
         schema_with_bases(&[("base_package", base_schema, embedded)])
     }
 
-    /// Resolve the schema of a package in `own_schema`. Each member pins the next base, given as
-    /// its package, its schema and the digests of the bases that the pinning component contains.
+    /// Resolve the schema of a package in `own_schema` with its `bases`.
     fn schema_with_bases(
         bases: &[(&str, &str, &[wamn_digest::Digest])],
     ) -> anyhow::Result<Option<String>> {
+        let (manifest, manifests) = package_with_bases(bases);
+        deploy_runtime_schema(&manifest, &manifests)
+    }
+
+    /// Build a package in `own_schema` and its bases. Each member pins the next base, given as
+    /// its package, its schema and the digests of the bases that the pinning component contains.
+    fn package_with_bases(
+        bases: &[(&str, &str, &[wamn_digest::Digest])],
+    ) -> (
+        wamn_component_policy::PackageManifest,
+        BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
+    ) {
         let mut source = source_manifest();
         source.custom_operations.clear();
         source.internal_relations.clear();
@@ -794,7 +805,7 @@ mod tests {
         let mut manifest = in_schema("own_schema");
         manifest.base_dependencies = dependencies;
         publish(&mut manifest, contained);
-        deploy_runtime_schema(&manifest, &manifests)
+        (manifest, manifests)
     }
 
     #[test]
@@ -844,5 +855,17 @@ mod tests {
     fn pinned_base_that_is_not_embedded_does_not_count() {
         let schema = schema_with_base("base_schema", &[]).unwrap();
         assert_eq!(schema.as_deref(), Some("own_schema"));
+    }
+
+    #[test]
+    fn package_without_its_own_sql_uses_the_schema_of_an_embedded_base_only() {
+        let embedded: &[_] = &[component_digest("base_package")];
+        for (embedded, expected) in [(&[][..], None), (embedded, Some("base_schema"))] {
+            let (mut manifest, manifests) =
+                package_with_bases(&[("base_package", "base_schema", embedded)]);
+            manifest.models.clear();
+            let schema = deploy_runtime_schema(&manifest, &manifests).unwrap();
+            assert_eq!(schema.as_deref(), expected);
+        }
     }
 }
