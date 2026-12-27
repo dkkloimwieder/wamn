@@ -151,7 +151,7 @@ Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of 
 
 Epic 8 covers the remaining work in W1 to W13, the workflow calls to the shared logger (decision 8, deliverable 5), durable integration state (decision 24.3), `wamn-6n6uf` and `wamn-gdex`.
 Decisions 17 and 18, including DES-21, merged on 2026-12-23.
-Decision 25 Part 1 merged on 2026-12-24: Data change handlers and the redelivery limit (`wamn-j9zch`). Part 2, Topic, merged on 2026-12-25 (`wamn-u2qhh`).
+Decision 25 Part 1 merged on 2026-12-24: Data change handlers and the redelivery limit (`wamn-j9zch`). Part 2, Topic, merged on 2026-12-25 (`wamn-u2qhh`). Edge step 3, topic messages from an edge device, merged on 2026-12-26 (`wamn-ycil1`).
 
 ### H. Cleanup and records
 
@@ -968,6 +968,8 @@ Wildcards are allowed only in the operation and the topic part.
 - With a transaction, the host sends after commit and retries for 30 seconds. After a rollback or an unknown commit it does not send. Without a transaction, it sends at once and waits at most five seconds.
 - `event-input` has the field `topic` for both types: the exact name without wildcards.
 - A stop between commit and send can lose the message. An app that cannot lose it uses Data change.
+
+**Edge step 3.** Topic messages from an edge device merged on 2026-12-26 (`wamn-ycil1`). [Edge architecture](../architecture/edge.md#topic-messages) describes them.
 
 ### 26. Operational configuration without a product build
 
