@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use wamn_package::manifest::{ManifestError, ManifestErrorType};
 use wamn_package::schema::FilterMatch;
 
-fn parse(sql: &[u8]) -> Result<pg_query::ParseResult, &'static str> {
+pub(crate) fn parse(sql: &[u8]) -> Result<pg_query::ParseResult, &'static str> {
     pg_query::parse(
         std::str::from_utf8(sql).map_err(|_| "SQL is not UTF-8")?,
         pg_query::ParserOptions::DEFAULT,
@@ -182,6 +182,7 @@ pub(crate) struct RelationAccess {
 #[derive(Debug, Default)]
 pub(crate) struct StatementAnalysis {
     pub relations: BTreeMap<String, RelationAccess>,
+    pub calls: BTreeSet<Vec<String>>,
     qualified_relation: bool,
     pub selects: usize,
     pub grouped: bool,
@@ -261,6 +262,26 @@ pub(crate) fn analyze_parsed(
         .map_err(|_| invalid("cannot read PostgreSQL parse tree"))?;
     let mut facts = StatementAnalysis::default();
     walk(&tree, false, &mut Vec::new(), &mut |node, _, ctes| {
+        for names in [
+            &node["funcname"],
+            &node["AExpr"]["name"],
+            &node["use_op"],
+            &node["oper_name"],
+        ] {
+            if let Some(parts) = names.as_array().filter(|parts| !parts.is_empty()) {
+                facts.calls.insert(
+                    parts
+                        .iter()
+                        .map(|part| {
+                            part["node"]["String"]["sval"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned()
+                        })
+                        .collect(),
+                );
+            }
+        }
         if node.get("MergeStmt").is_some() {
             return Err(invalid("MERGE effects are not supported"));
         }

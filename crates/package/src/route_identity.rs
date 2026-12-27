@@ -74,6 +74,9 @@ pub struct OperationContract {
     pub lists: Option<crate::manifest::ListDeclaration>,
     #[serde(default)]
     pub result: Option<crate::manifest::ResultClass>,
+    /// Physical tables reached by declared SQL. Absent when dependencies are incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_tables: Option<Vec<crate::changes::ChangesTable>>,
     #[serde(default)]
     pub relations:
         Vec<crate::manifest::StaticSqlRelationDeclaration<crate::canonical_name::CanonicalName>>,

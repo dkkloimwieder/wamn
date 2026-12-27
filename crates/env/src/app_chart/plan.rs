@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context as _, ensure};
 use serde_json::{Map, Value, json};
 use wamn_app::app_config::{
-    AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
+    AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType, ReadModel,
 };
 use wamn_component_policy::{ComponentDescriptor, PackageManifest};
 use wamn_oci_reference::{ComponentArtifactBase, ComponentArtifactReferenceError};
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::manifest::deploy::PublishedComponent;
 use wamn_package::{ComponentConnectionType, OperationType, PackageName};
+use wamn_package::{changes::ChangesTable, manifest::source_name::SourceName};
 use wamn_registry::configuration::Client;
 use wamn_registry::resource_names::INGRESS_COMPONENT;
 use wamn_routes::http_route_data::RouteDefinition;
@@ -88,6 +89,15 @@ pub fn roles(
             binding.mode.into(),
         ));
     }
+    let mut captured = BTreeMap::new();
+    for (package, manifest) in package_manifests {
+        for (name, model) in wamn_package::package_schema::captured_models(manifest) {
+            captured
+                .entry((model.schema.as_str(), model.table.as_str()))
+                .and_modify(|owner| *owner = None)
+                .or_insert(Some((package, name)));
+        }
+    }
     let mut typed_operations = BTreeSet::new();
     for (package_id, component) in published_components(package_manifests) {
         let name = component_name(package_id, &component.descriptor.component);
@@ -106,6 +116,10 @@ pub fn roles(
             manifest,
             publication.operations.get(package_id),
             &mut typed_operations,
+            &ReadSources {
+                captured: &captured,
+                bases: base_tables(package_manifests, manifest, &component.descriptor),
+            },
         )?;
         components.push(AppComponent {
             name,
@@ -306,12 +320,89 @@ fn app_connection(
     }
 }
 
+type CapturedModels<'a> = BTreeMap<(&'a str, &'a str), Option<(&'a PackageName, &'a SourceName)>>;
+
+struct ReadSources<'a> {
+    captured: &'a CapturedModels<'a>,
+    bases: Option<Vec<&'a ChangesTable>>,
+}
+
+impl ReadSources<'_> {
+    fn models(&self, operation: &wamn_package::OperationContract) -> Option<BTreeSet<ReadModel>> {
+        let mut models = BTreeSet::new();
+        for table in operation
+            .read_tables
+            .as_ref()?
+            .iter()
+            .chain(self.bases.as_ref()?.iter().copied())
+        {
+            if table.schema == "platform"
+                || wamn_package::manifest::CONTROL_OWNED_RELATION_TABLES
+                    .contains(&table.table.as_str())
+            {
+                continue;
+            }
+            let (package, model) = self
+                .captured
+                .get(&(table.schema.as_str(), table.table.as_str()))?
+                .as_ref()
+                .copied()?;
+            models.insert(ReadModel {
+                package: package.clone(),
+                model: model.clone(),
+            });
+        }
+        (!models.is_empty()).then_some(models)
+    }
+}
+
+// Composition connects imports by export name. The descriptor records members,
+// but cannot say which entry calls which export inside a member.
+fn base_tables<'a>(
+    packages: &'a BTreeMap<PackageName, PackageManifest>,
+    package: &'a PackageManifest,
+    component: &'a ComponentDescriptor,
+) -> Option<Vec<&'a ChangesTable>> {
+    let mut tables = Vec::new();
+    let mut pending = vec![(package, component)];
+    let mut seen = BTreeSet::new();
+    while let Some((member, descriptor)) = pending.pop() {
+        for digest in &descriptor.embedded_bases {
+            if !seen.insert(digest) {
+                continue;
+            }
+            let pin = member
+                .base_dependencies
+                .values()
+                .find(|pin| &pin.digest == digest)?;
+            let base = packages.get(&pin.package)?;
+            let component = &base
+                .deploy
+                .as_ref()?
+                .components
+                .values()
+                .find(|item| &item.descriptor.component_digest == digest)?
+                .descriptor;
+            for export in component.operations.keys() {
+                let description = base
+                    .compiled_operations
+                    .values()
+                    .find(|item| item.operation.operation.as_str() == export.as_str())?;
+                tables.extend(description.operation.read_tables.as_ref()?);
+            }
+            pending.push((base, component));
+        }
+    }
+    Some(tables)
+}
+
 fn component_operations<'a>(
     component: &'a ComponentDescriptor,
     name: &str,
     package: &PackageManifest,
     published_operations: Option<&BTreeMap<CanonicalName, PublishedOperation>>,
     typed_operations: &mut BTreeSet<&'a CanonicalName>,
+    reads: &ReadSources<'_>,
 ) -> anyhow::Result<BTreeMap<CanonicalName, AppOperation>> {
     let compiled: BTreeMap<_, _> = package
         .compiled_operations
@@ -355,12 +446,18 @@ fn component_operations<'a>(
                 "operation {operation_name} is declared by two components"
             );
         }
+        let public = operation.registered_operation.is_some();
         operations.insert(
             operation_name.clone(),
             AppOperation {
                 handler,
                 component: name.to_owned(),
-                public: operation.registered_operation.is_some(),
+                public,
+                read_models: if public && type_ == Some(AppOperationType::Read) {
+                    description.and_then(|(_, item)| reads.models(&item.operation))
+                } else {
+                    None
+                },
                 host_transaction: operation.host_transaction,
                 type_,
                 idempotency_key: route.filter(|route| !route.type_.is_read()).map(|route| {
@@ -664,7 +761,7 @@ mod tests {
                     },
                 )]),
             )]),
-            schemas: BTreeMap::from([(package, None)]),
+            schemas: packages.keys().map(|id| (id, None)).collect(),
         };
         roles(
             packages,
@@ -683,6 +780,85 @@ mod tests {
     fn sibling(packages: &BTreeMap<PackageName, PackageManifest>, component: &str) -> String {
         let (package, _) = packages.first_key_value().unwrap();
         super::component_name(package, &component.parse().unwrap())
+    }
+
+    #[test]
+    fn read_models_follow_composed_bases_and_require_capture() {
+        use serde_json::{Value, json};
+        let mut root = component("items", &[OPERATION], &[]);
+        root["descriptor"]["operations"][OPERATION]["registered-operation"] = json!(OPERATION);
+        let mut packages = packages(&[root]);
+        let read = |export: &str, tables: &[&str]| {
+            json!({"item.get": {"operation": {
+                "operation": export, "type": "get", "visibility": "public",
+                "read_tables": tables.iter().map(|table| json!({"schema":"shop","table":table})).collect::<Vec<_>>()
+            }}})
+        };
+        let config = |packages: &BTreeMap<PackageName, PackageManifest>| {
+            let role = render(packages, &[]).unwrap();
+            let app: Value = serde_json::from_str(
+                role.config[wamn_app::app_config::APP_CONFIG]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            app["components"][0]["operations"][OPERATION].clone()
+        };
+        let root = packages.get_mut("source_fixture").unwrap();
+        root.compiled_operations = serde_json::from_value(read(OPERATION, &[])).unwrap();
+        let empty = config(&packages);
+        assert!(empty.get("read-models").is_none());
+        serde_json::from_value::<super::AppOperation>(empty).unwrap();
+
+        for (parent, id, table) in [
+            ("source_fixture", "store_base", "items"),
+            ("store_base", "store_core", "prices"),
+        ] {
+            let package: PackageName = id.parse().unwrap();
+            let export = format!("{}:item/get@1.0.0", package.wit_name());
+            let member = component(id, &[&export], &[]);
+            let digest = wamn_digest::bytes_sha256(id.as_bytes());
+            let parent = packages.get_mut(parent).unwrap();
+            parent.base_dependencies = serde_json::from_value(json!({"base":{
+                "package":id, "version":"1.0.0", "digest":digest, "operations":["item.get"]
+            }}))
+            .unwrap();
+            parent
+                .deploy
+                .as_mut()
+                .unwrap()
+                .components
+                .values_mut()
+                .next()
+                .unwrap()
+                .descriptor
+                .embedded_bases
+                .insert(digest);
+            let base = serde_json::from_value(json!({
+                "package":{"id":id,"version":"1.0.0"}, "connections":{},
+                "models":{"item":{"schema":"shop","table":table,"owner":id,
+                    "default_sort":{"field":"id","direction":"ascending"},"operations":{}}},
+                "components":{(id):{}}, "deploy":{"routes":{},"components":{(id):member}},
+                "compiled_operations":read(&export, &[table])
+            }))
+            .unwrap();
+            packages.insert(package, base);
+        }
+        assert_eq!(
+            config(&packages)["read-models"],
+            json!([
+                {"package":"store_base","model":"item"},
+                {"package":"store_core","model":"item"}
+            ])
+        );
+        packages
+            .get_mut("store_core")
+            .unwrap()
+            .models
+            .get_mut("item")
+            .unwrap()
+            .cdc = Some(wamn_package::manifest::CdcDisposition::Excluded);
+        assert!(config(&packages).get("read-models").is_none());
     }
 
     #[test]

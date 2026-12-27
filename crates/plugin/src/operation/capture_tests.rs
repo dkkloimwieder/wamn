@@ -54,6 +54,7 @@ fn policy(type_: AppOperationType, host_transaction: bool) -> AppOperation {
         handler: None,
         component: "fixture".into(),
         public: false,
+        read_models: None,
         host_transaction,
         type_: Some(type_),
         idempotency_key: None,

@@ -505,6 +505,7 @@ async fn generate_live(
         let manifest = apply_statement_types(authored.clone(), &described)?;
         let catalog = introspect_with_manifest(url, &manifest, &sql).await?;
         let evidence = Evidence {
+            reads: crate::read_tables::ReadCatalog::load(url).await?,
             inputs: input,
             postgres,
             catalog,
@@ -591,8 +592,25 @@ async fn generate_from_evidence(
         .with_authored_wit(wit);
     let mut package = crate::generate::generate_described(&input, &manifest, &corpus)?;
     evidence.statements = verdicts.described;
-    manifest.compiled_operations = package.take_operations();
-    for (name, description) in &manifest.compiled_operations {
+    let mut operations = package.take_operations();
+    for (name, description) in &mut operations {
+        let custom = manifest.custom_operations.get(name);
+        let model = name
+            .as_str()
+            .split_once('.')
+            .and_then(|(group, _)| manifest.models.get(group));
+        if custom.is_none_or(|op| {
+            op.connection
+                .as_ref()
+                .is_none_or(|c| c.as_str() == "postgres")
+        }) {
+            description.operation.read_tables = evidence.reads.tables(
+                catalog,
+                &corpus,
+                description,
+                model.filter(|_| custom.is_none()),
+            );
+        }
         for relation in &description.operation.relations {
             if CONTROL_OWNED_RELATION_TABLES.contains(&relation.table.as_str()) {
                 eprintln!(
@@ -602,6 +620,7 @@ async fn generate_from_evidence(
             }
         }
     }
+    manifest.compiled_operations = operations;
     let mut generated = expected_files(&package)?;
     let routes = generated
         .remove(Path::new(ATTACHMENTS).strip_prefix("generated")?)

@@ -102,6 +102,11 @@ The two components use separate stores, so the application call does not re-ente
 Generated typed exports validate input before calling an application override.
 The host retains the WAL position with the read authority.
 
+For public reads, deploy lists captured package and model pairs in each operation’s optional `read-models` array in `wamn.app`.
+The list includes reads through composed bases and excludes platform tables.
+Deploy omits the list if any other table lacks capture, dependencies are unknown, or no captured table remains.
+The list covers declared SQL because the platform trusts package SQL.
+
 Platform endpoints use native ingress handlers under `/wamn_control/`.
 They keep their authentication, CSRF checks, operation grants and body limits.
 Control runs no HTTP guest.
