@@ -84,6 +84,13 @@ pub struct WebConfig {
     /// on a connection over the limit with 503 at once and closes it.
     #[serde(default = "default_max_connections")]
     pub max_connections: NonZeroUsize,
+    /// Maximum concurrent update streams in this process.
+    #[serde(default = "default_max_streams")]
+    pub max_streams: NonZeroUsize,
+}
+
+const fn default_max_streams() -> NonZeroUsize {
+    NonZeroUsize::new(512).unwrap()
 }
 
 const fn default_max_connections() -> NonZeroUsize {
@@ -363,15 +370,25 @@ fn platform_action(
     PlatformAction::Redirect(target)
 }
 
+fn native_path(tail: &str) -> bool {
+    at_path(tail, "files") || at_path(tail, "flow") || at_path(tail, "updates")
+}
+
 fn upstream_path(path: &str, app: &wamn_registry::AppName) -> Option<String> {
     if path == "/api/health" || path.starts_with(host_route_path_prefix()) {
         return Some(path.to_owned());
     }
     let tail = path.strip_prefix("/api/")?;
-    if at_path(tail, "files") || at_path(tail, "flow") {
+    if native_path(tail) {
         return Some(format!("/api/{app}/{tail}"));
     }
     Some(format!("/{tail}"))
+}
+
+fn app_api_path<'a>(path: &'a str, app: &wamn_registry::AppName) -> Option<&'a str> {
+    path.strip_prefix("/api/")?
+        .strip_prefix(app.as_str())?
+        .strip_prefix('/')
 }
 
 fn public_location(location: &str, row: &LiveRelease, mounted_control: bool) -> Option<String> {
@@ -390,11 +407,8 @@ fn public_location(location: &str, row: &LiveRelease, mounted_control: bool) -> 
     let mount = row.mount.as_ref()?;
     let app = row.release.app.as_ref()?;
     let mount = mount.trim_end_matches('/');
-    if let Some(tail) = path
-        .strip_prefix("/api/")
-        .and_then(|path| path.strip_prefix(app.as_str()))
-        && let Some(tail) = tail.strip_prefix('/')
-        && (at_path(tail, "files") || at_path(tail, "flow"))
+    if let Some(tail) = app_api_path(path, app)
+        && native_path(tail)
     {
         let suffix = &upstream_path[path.len()..];
         return Some(format!("{mount}/api/{tail}{suffix}"));
@@ -526,6 +540,13 @@ async fn proxy_upstream(
         .is_some_and(|path| path.starts_with(host_route_path_prefix()));
     let password_request = route.mount.is_none() && public_path.starts_with("/password/");
     let password_route = browser_session::password_route(&request);
+    let updates = request.method() == Method::GET
+        && route
+            .release
+            .app
+            .as_ref()
+            .and_then(|app| app_api_path(&upstream_path, app))
+            == Some("updates");
     if let Some(query) = request.uri().query() {
         upstream_path.push('?');
         upstream_path.push_str(query);
@@ -570,11 +591,22 @@ async fn proxy_upstream(
     } else {
         Destination::Control
     };
+    let permit = if updates {
+        let Ok(permit) = Arc::clone(&proxy.streams).try_acquire_owned() else {
+            return Ok(boxed(empty(StatusCode::SERVICE_UNAVAILABLE)));
+        };
+        Some(permit)
+    } else {
+        None
+    };
     let mut response =
         match tokio::time::timeout(PROXY_TIMEOUT, proxy.send(request, upstream)).await {
             Ok(response) => response?,
             Err(_) => return Ok(boxed(empty(StatusCode::GATEWAY_TIMEOUT))),
         };
+    if response.status() == StatusCode::OK {
+        response.body_mut().stream_permit = permit;
+    }
     remove_hop_headers(response.headers_mut());
     if password_request {
         return browser_session::respond(password_route, response).await;
@@ -604,7 +636,20 @@ fn response_headers(headers: &mut hyper::HeaderMap) {
     }
 }
 
+#[cfg(test)]
 fn proxy(ca: &[u8], renewal: Duration) -> anyhow::Result<Proxy> {
+    configured_proxy(ca, renewal, default_max_streams())
+}
+
+fn configured_proxy(
+    ca: &[u8],
+    renewal: Duration,
+    max_streams: NonZeroUsize,
+) -> anyhow::Result<Proxy> {
+    ensure!(
+        max_streams.get() <= Semaphore::MAX_PERMITS,
+        "max_streams exceeds the semaphore limit"
+    );
     let connector = HttpConnector::new();
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls::pki_types::CertificateDer::pem_slice_iter(ca) {
@@ -619,7 +664,7 @@ fn proxy(ca: &[u8], renewal: Duration) -> anyhow::Result<Proxy> {
     .with_no_client_auth();
     let connector =
         http_transport::tls_connector(tls, connector, Schemes::HttpAndHttps, Protocols::Http1);
-    Ok(Proxy::new(connector, renewal))
+    Ok(Proxy::new(connector, renewal, max_streams))
 }
 
 fn parse_bucket(setting: &str) -> anyhow::Result<Option<(&str, &str)>> {
@@ -660,9 +705,10 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
         config.identity_password_url.starts_with("https://"),
         "identity password URL must use HTTPS"
     );
-    let proxy = proxy(
+    let proxy = configured_proxy(
         &std::fs::read(IDENTITY_CA)?,
         Duration::from_secs(config.upstream_connection_renewal_seconds),
+        config.max_streams,
     )?;
     let listener = listen(SocketAddr::from(([0, 0, 0, 0], LISTEN_PORT)))?;
     let health = listen(SocketAddr::from(([0, 0, 0, 0], HEALTH_PORT)))?;
@@ -888,6 +934,12 @@ mod tests {
         });
         let defaults: WebConfig = serde_json::from_value(settings.clone()).unwrap();
         assert_eq!(defaults.upstream_connection_renewal_seconds, 3);
+        assert_eq!(defaults.max_streams.get(), 512);
+        settings["max_streams"] = 0.into();
+        assert!(serde_json::from_value::<WebConfig>(settings.clone()).is_err());
+        settings["max_streams"] = 12.into();
+        let config: WebConfig = serde_json::from_value(settings.clone()).unwrap();
+        assert_eq!(config.max_streams.get(), 12);
         for seconds in [1, 4] {
             settings["upstream_connection_renewal_seconds"] = seconds.into();
             let config: WebConfig = serde_json::from_value(settings.clone()).unwrap();
@@ -995,10 +1047,143 @@ mod tests {
         }
     }
 
+    async fn request_updates(
+        proxy: Arc<Proxy>,
+        address: SocketAddr,
+    ) -> (
+        Response<hyper::body::Incoming>,
+        tokio::task::JoinHandle<Result<(), hyper::Error>>,
+    ) {
+        let mut route = row('a');
+        route.upstream_host = address.to_string();
+        let (browser, web) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let service = service_fn(|request: hyper::Request<hyper::body::Incoming>| {
+                let path = upstream_path(request.uri().path(), route.release.app.as_ref().unwrap())
+                    .unwrap();
+                proxy_upstream(
+                    &route,
+                    request,
+                    &proxy,
+                    "dev.acme.example.test",
+                    (std::net::Ipv4Addr::LOCALHOST.into(), 0),
+                    path,
+                    "https://identity.example",
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(web), service)
+                .await;
+        });
+        let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(browser))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(connection);
+        let request = hyper::Request::builder()
+            .uri("/api/updates?query=a&query=b")
+            .header(HOST, "dev.acme.example.test")
+            .body(Full::<Bytes>::default())
+            .unwrap();
+        (client.send_request(request).await.unwrap(), driver)
+    }
+
+    async fn open_updates(
+        proxy: &Arc<Proxy>,
+        listener: &TcpListener,
+    ) -> (
+        hyper::body::Incoming,
+        tokio::task::JoinHandle<Result<(), hyper::Error>>,
+        tokio::net::TcpStream,
+    ) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let request = request_updates(Arc::clone(proxy), listener.local_addr().unwrap());
+        let upstream = async {
+            let (host, _) = listener.accept().await.unwrap();
+            let mut host = tokio::io::BufReader::new(host);
+            let mut line = String::new();
+            host.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /api/stock/updates?query=a&query=b "));
+            let mut host = host.into_inner();
+            host.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: first\n\n").await.unwrap();
+            host
+        };
+        let ((response, driver), host) = tokio::join!(request, upstream);
+        let mut body = response.into_body();
+        read_event(&mut body, b"data: first\n\n").await;
+        (body, driver, host)
+    }
+
+    async fn read_event(body: &mut hyper::body::Incoming, mut expected: &[u8]) {
+        while !expected.is_empty() {
+            let frame = body.frame().await.unwrap().unwrap();
+            expected = expected
+                .strip_prefix(frame.data_ref().unwrap().as_ref())
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn updates_arrive_before_completion_and_after_sixty_seconds() {
+        use tokio::io::AsyncWriteExt as _;
+
+        tokio::time::timeout(Duration::from_secs(90), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = Arc::new(
+                proxy(
+                    include_bytes!("fixtures/rollout-ca.pem"),
+                    Duration::from_secs(3),
+                )
+                .unwrap(),
+            );
+            let (mut browser, _driver, mut host) = open_updates(&proxy, &listener).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(61)).await;
+            tokio::time::resume();
+            host.write_all(b"data: later\n\n").await.unwrap();
+            read_event(&mut browser, b"data: later\n\n").await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_limit_releases_on_disconnect() {
+        use tokio::io::AsyncWriteExt as _;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = Arc::new(
+                configured_proxy(
+                    include_bytes!("fixtures/rollout-ca.pem"),
+                    Duration::from_secs(3),
+                    NonZeroUsize::MIN,
+                )
+                .unwrap(),
+            );
+            let (_body, driver, mut host) = open_updates(&proxy, &listener).await;
+            let request = request_updates(Arc::clone(&proxy), listener.local_addr().unwrap());
+            let (refused, _) = tokio::select! {
+                _ = listener.accept() => panic!("forwarded an excess stream"),
+                response = request => response,
+            };
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            driver.abort();
+            let _ = driver.await;
+            let _ = host.write_all(b":\n\n").await;
+            drop(proxy.streams.acquire().await.unwrap());
+            let _ = open_updates(&proxy, &listener).await;
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn mounted_native_paths_use_the_workload_paths_and_reverse_their_locations() {
         let row = row('a');
         for (public, native) in [
+            ("/api/updates", "/api/stock/updates"),
+            ("/api/updates-x", "/updates-x"),
             ("/api/files", "/api/stock/files"),
             ("/api/files/object", "/api/stock/files/object"),
             ("/api/flow/receive", "/api/stock/flow/receive"),

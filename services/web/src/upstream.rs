@@ -45,6 +45,7 @@ type Origin = (Scheme, Authority);
 type IdleConnections = Mutex<Vec<IdleConnection>>;
 
 pub(super) struct Proxy {
+    pub(super) streams: Arc<tokio::sync::Semaphore>,
     connector: TlsConnector,
     renewal: Duration,
     idle: Arc<IdleConnections>,
@@ -66,7 +67,11 @@ pub(super) struct Lease {
 }
 
 impl Proxy {
-    pub(super) fn new(connector: TlsConnector, renewal: Duration) -> Self {
+    pub(super) fn new(
+        connector: TlsConnector,
+        renewal: Duration,
+        max_streams: std::num::NonZeroUsize,
+    ) -> Self {
         let idle = Arc::new(IdleConnections::default());
         let cache = Arc::downgrade(&idle);
         tokio::spawn(async move {
@@ -82,6 +87,7 @@ impl Proxy {
             }
         });
         Self {
+            streams: Arc::new(tokio::sync::Semaphore::new(max_streams.get())),
             connector,
             renewal,
             idle,
