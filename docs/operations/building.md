@@ -263,7 +263,9 @@ A read operation cannot publish. Use [Data change](#add-a-data-change-handler) w
 4. Run [wamn build](#wamn-build). The guest crate supplies the WIT import, so `wamn.k` needs no entry for the topic.
 
 On the platform, if the operation has a transaction, the host sends the message after the commit.
-A command has a transaction by default, also without SQL. An event handler has one only if it declares SQL. To send at once and get the result, declare a command without SQL and set these values:
+Commands and event handlers have a transaction by default, even without SQL.
+To send at once and get the result in a handler that only calls outside systems, set `transaction = None`. A repeated delivery can run it again.
+For a command without SQL, set these values:
 
 ```kcl
 connection = None

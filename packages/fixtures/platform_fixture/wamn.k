@@ -168,6 +168,7 @@ manifest.Package {
             statements = {save = {fetch = "one", binds = ["message_id", "body"]}}
         }
         "events.observe" = manifest.EventHandler("events.observe") {
+            transaction = None
             topics = ["platform_fixture.wamn.cdc.counter.insert"]
             role = "admin"
         }

@@ -588,7 +588,7 @@ If each attempt fails at once, the host makes attempts at 0, 0.5, 1.5, 3.5, 7.5,
 JetStream remembers message IDs for 120 seconds, so these retries store one copy.
 The host drops the message 30 seconds after the commit. It then logs one `topic message lost` error with the app, topic, message ID and cause.
 
-In an operation without a transaction, `publish` sends once and waits for the acknowledgement. An event handler without SQL has no transaction.
+In an operation without a transaction, `publish` sends once and waits for the acknowledgement.
 It waits at most five seconds and never past the operation deadline. A failure returns `unavailable`.
 NATS can store a message although `publish` returned `unavailable`. A new call uses a new message ID and can store a second copy.
 If a command sent the message, got no answer and then returns an error, the host keeps the claim and answers `outcome-unknown`. A repeat with the same key does not publish again. See [unknown outcomes](execution.md#unknown-outcome).
@@ -628,7 +628,8 @@ Write `<package>.wamn.cdc.<model>.<op>`. Use `insert`, `update`, `delete` or `*`
 Name the source package and model exactly.
 One handler can list topics of both types. Topics within one handler must not overlap, wildcards included. Different handlers can listen to the same topic.
 The handler has no public route, workflow call, custom input, result value or declared errors.
-A package without SQL of its own can have a handler and needs no model. It can pin base packages.
+Handlers default to `transaction = "explicit_per_input"`, like commands. They declare neither `automatic_retry` nor `idempotent_by`.
+An overlay that only calls a base needs no model of its own. Without a base, a handler needs a model unless it sets `transaction = None`.
 
 ```wit
 interface observe {
@@ -661,10 +662,11 @@ The host limits the call to 30 seconds. The handler runs at the incoming depth p
 Its writes carry that depth. Depth 15 runs at 16. An event at depth 16 ends delivery immediately.
 The handler continues the trace that the message headers carry. If the trace headers are missing, repeated or invalid, it still runs, without that trace. A workflow run does not use these headers.
 
-With SQL, one host transaction claims the unversioned operation and message ID in `platform.write_log`, runs the SQL and commits.
+By default, the host claims the unversioned operation and message ID in `platform.write_log`, runs the handler and commits in one transaction.
+A base command uses that same transaction. The host sends queued topic messages only after commit.
 The service acknowledges after commit. A completed claim lets it acknowledge a repeat without running the handler again.
-Without SQL there is no claim or transaction. Make outside calls safe to repeat.
-A handler without SQL can publish a message twice. A repeated delivery runs it again, and each publish gets a new message ID, so JetStream stores both copies. For example, NATS can store a message without an acknowledgement, and the handler then returns an error.
+With `transaction = None`, the host skips the claim and transaction. Make outside calls safe to repeat.
+Such a handler can publish a message twice. A repeated delivery runs it again, and each publish gets a new message ID, so JetStream stores both copies. For example, NATS can store a message without an acknowledgement, and the handler then returns an error.
 Keep SQL and outside calls separate. As for commands, the host does not enforce this practice.
 
 ### Topic handlers

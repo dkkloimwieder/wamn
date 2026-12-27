@@ -252,27 +252,19 @@ impl CustomOperationDeclaration {
         self.component.as_ref()
     }
 
-    /// Whether a command has its own SQL and runs its export in the host transaction.
-    pub fn has_host_transaction(&self) -> bool {
-        self.type_ == OperationType::Command && !self.statements.is_empty()
+    /// Whether the host starts a transaction for this command or event handler.
+    pub fn begins_host_transaction(&self) -> bool {
+        self.transaction == Some(CommandTransaction::ExplicitPerInput)
     }
 
-    /// Whether the host begins the request element transaction of this operation: a
-    /// command that declares `transaction = explicit_per_input`, with or
-    /// without SQL of its own. A command without SQL works in it through the
-    /// members it calls.
-    pub fn begins_host_transaction(&self) -> bool {
-        self.type_ == OperationType::Command
-            && self.transaction == Some(CommandTransaction::ExplicitPerInput)
+    fn declares_local_sql(&self) -> bool {
+        self.connection.is_some() || !self.relations.is_empty() || !self.statements.is_empty()
     }
 
     /// Whether this operation declares no connection, relations, statements or host
     /// transaction.
     fn declares_no_sql(&self) -> bool {
-        self.connection.is_none()
-            && self.relations.is_empty()
-            && self.statements.is_empty()
-            && !self.begins_host_transaction()
+        !self.declares_local_sql() && !self.begins_host_transaction()
     }
 
     /// Whether this command claims its key in the write log.
@@ -299,7 +291,7 @@ impl CustomOperationDeclaration {
     }
 }
 
-/// Transaction boundary for custom commands.
+/// Transaction boundary for commands and event handlers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandTransaction {
@@ -695,7 +687,7 @@ pub enum StaticSqlFetch {
 
 impl<D> PackageManifest<D> {
     /// The local names of the operations whose request element transaction the host
-    /// begins: generated writes, commands with explicit transactions, and SQL event handlers.
+    /// begins: generated writes, commands and handlers that declare a transaction.
     pub fn host_transaction_operations(&self) -> Result<BTreeSet<LocalOperation>, ManifestError> {
         self.models
             .iter()
@@ -711,11 +703,7 @@ impl<D> PackageManifest<D> {
             .chain(
                 self.custom_operations
                     .iter()
-                    .filter(|(_, operation)| {
-                        operation.begins_host_transaction()
-                            || (operation.type_ == OperationType::EventHandler
-                                && !operation.statements.is_empty())
-                    })
+                    .filter(|(_, operation)| operation.begins_host_transaction())
                     .map(|(name, _)| Ok(name.clone())),
             )
             .collect::<Result<_, _>>()
@@ -838,17 +826,17 @@ impl<D> PackageManifest<D> {
             }
         }
 
+        validate_operation_vocabulary(manifest)?;
         if manifest.models.is_empty()
             && !manifest.declares_no_sql()
             && !manifest.uses_only_base_sql()
         {
             return Err(ManifestError::new(
                 ManifestErrorType::InvalidManifest,
-                "manifest must declare at least one model",
+                "manifest must declare at least one model for local SQL or a host transaction without a base",
             ));
         }
 
-        validate_operation_vocabulary(manifest)?;
         for (name, operation) in &manifest.custom_operations {
             validate_count_text(name, operation)?;
             validate_lists(manifest, name, operation)?;
@@ -908,12 +896,9 @@ impl<D> PackageManifest<D> {
             && self.models.is_empty()
             && self.internal_relations.is_empty()
             && self.custom_operations.values().all(|operation| {
-                if operation.type_ == OperationType::EventHandler {
-                    operation.declares_no_sql()
-                } else {
-                    operation.statements.is_empty()
-                        && operation.idempotent_by == Some(CommandIdempotence::Stateless)
-                }
+                !operation.declares_local_sql()
+                    && (operation.type_ == OperationType::EventHandler
+                        || operation.idempotent_by == Some(CommandIdempotence::Stateless))
             })
     }
 }
@@ -1369,17 +1354,6 @@ fn validate_signed_reads(
     Ok(())
 }
 
-fn custom_operation_uses_sql(
-    manifest: &PackageManifest<impl Sized>,
-    name: &LocalOperation,
-    operation: &CustomOperationDeclaration,
-) -> bool {
-    operation.connection.is_some()
-        || !operation.relations.is_empty()
-        || !operation.statements.is_empty()
-        || base_dependency_count(manifest, name) > 0
-}
-
 fn base_dependency_count(manifest: &PackageManifest<impl Sized>, name: &LocalOperation) -> usize {
     manifest
         .base_dependencies
@@ -1399,6 +1373,17 @@ fn validate_custom_operation_type(
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
             format!("{operation_name} declares topics or role outside an event handler"),
+        ));
+    }
+    if (operation.type_ == OperationType::EventHandler || operation.claims())
+        && !operation.begins_host_transaction()
+        && (operation.declares_local_sql() || base_dependency_count(manifest, operation_name) > 0)
+    {
+        return Err(ManifestError::new(
+            ManifestErrorType::InvalidOperation,
+            format!(
+                "{operation_name} must declare transaction = explicit_per_input because it declares SQL or shares its name with a pinned base operation"
+            ),
         ));
     }
     match operation.type_ {
@@ -1433,23 +1418,8 @@ fn validate_custom_operation_type(
                 ));
             }
             validate_command_idempotence(operation_name, operation)?;
-            let has_local_sql = operation.connection.is_some()
-                || !operation.relations.is_empty()
-                || !operation.statements.is_empty();
-            let has_sql = custom_operation_uses_sql(manifest, operation_name, operation);
-            if operation.claims()
-                && has_sql
-                && operation.transaction != Some(CommandTransaction::ExplicitPerInput)
-            {
-                return Err(ManifestError::new(
-                    ManifestErrorType::InvalidOperation,
-                    format!(
-                        "command {operation_name} is idempotent by claim; declare transaction: explicit_per_input and automatic_retry: false so the claim and its work commit together"
-                    ),
-                ));
-            }
             match (
-                has_local_sql,
+                operation.declares_local_sql(),
                 operation.transaction,
                 operation.automatic_retry,
             ) {
@@ -1552,10 +1522,7 @@ fn validate_command_idempotence(
     };
     match idempotent_by {
         CommandIdempotence::Stateless => {
-            if operation.connection.is_some()
-                || !operation.relations.is_empty()
-                || !operation.statements.is_empty()
-            {
+            if operation.declares_local_sql() {
                 return Err(ManifestError::new(
                     ManifestErrorType::InvalidOperation,
                     format!(
@@ -1658,13 +1625,18 @@ fn refuse_command_only_fields(
     operation_name: &LocalOperation,
     operation: &CustomOperationDeclaration,
 ) -> Result<(), ManifestError> {
-    if operation.transaction.is_some()
+    if (operation.type_ == OperationType::Projection && operation.transaction.is_some())
         || operation.automatic_retry.is_some()
         || operation.idempotent_by.is_some()
     {
+        let fields = if operation.type_ == OperationType::Projection {
+            "transaction, automatic_retry or idempotent_by"
+        } else {
+            "automatic_retry or idempotent_by"
+        };
         Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
-            format!("{operation_name} declares command-only transaction or idempotence"),
+            format!("{operation_name} cannot declare {fields}"),
         ))
     } else {
         Ok(())
@@ -1957,8 +1929,6 @@ fn validate_static_sql_declarations(
     operation_name: &LocalOperation,
     operation: &CustomOperationDeclaration,
 ) -> Result<(), ManifestError> {
-    let has_connection = operation.connection.is_some();
-    let has_relations = !operation.relations.is_empty();
     let has_statements = !operation.statements.is_empty();
     let matching_dependencies = base_dependency_count(manifest, operation_name);
     if matching_dependencies > 1 {
@@ -1969,7 +1939,7 @@ fn validate_static_sql_declarations(
             ),
         ));
     }
-    if !has_connection && !has_relations && !has_statements {
+    if !operation.declares_local_sql() {
         if operation.type_ == OperationType::EventHandler {
             return Ok(());
         }
@@ -2283,6 +2253,8 @@ mod tests {
             manifest
         );
         for (field, value) in [
+            ("automatic_retry", json!(false)),
+            ("idempotent_by", json!("claim")),
             ("role", json!(null)),
             ("role", json!("Reader")),
             ("topics", json!([])),
@@ -2319,6 +2291,8 @@ mod tests {
         handler["statements"] = json!({"change": {
             "path": "change.sql", "fetch": "one", "row": [{"name":"id","type":"uuid"}]
         }});
+        assert!(parse(&sql).is_err());
+        sql["custom_operations"]["file.changed"]["transaction"] = json!("explicit_per_input");
         parse(&sql).unwrap();
         document["models"]["document"]["cdc"] = json!("excluded");
         assert!(parse(&document).is_err());
@@ -2333,13 +2307,46 @@ mod tests {
     }
 
     #[test]
-    fn a_handler_without_sql_needs_no_model() {
+    fn same_name_base_operations_require_a_transaction_for_claims_and_handlers() {
+        use serde_json::json;
+        let claim = json!({
+            "type": "command", "visibility": "private", "idempotent_by": "claim",
+            "input": {"fields": [{"path": "idempotency_key", "type": "text", "nullable": false}],
+                "raw_body_maximum": 1024, "envelope": {"minimum": 1, "maximum": 10}},
+            "result": {"class": "one", "fields": [{"path":"id","type":"uuid","nullable":false}]},
+            "errors": ["invalid_input", "idempotency_conflict", "retry", "timeout", "internal_error"]
+        });
+        let handler = json!({
+            "type": "event_handler", "visibility": "private", "input": {"fields": []},
+            "role": "reader", "topics": ["files.shared.>"]
+        });
+        for operation in [claim, handler] {
+            let manifest: super::PackageManifest<()> = serde_json::from_value(json!({
+                "package": {"id": "files", "version": "1.0.0"},
+                "base_dependencies": {"base": {
+                    "package": "files_base", "version": "1.0.0",
+                    "digest": wamn_digest::bytes_sha256(b"base"), "operations": ["file.changed"]
+                }},
+                "models": {}, "connections": {}, "components": {"files": {}},
+                "custom_operations": {"file.changed": operation}
+            }))
+            .unwrap();
+            let error = super::validate_operation_vocabulary(&manifest).unwrap_err();
+            assert_eq!(
+                error.error_type(),
+                super::ManifestErrorType::InvalidOperation
+            );
+        }
+    }
+
+    #[test]
+    fn a_handler_without_a_model_needs_a_base_or_no_transaction() {
         use serde_json::json;
         let base = json!({"base": {
             "package": "files_base", "version": "1.0.0",
             "digest": wamn_digest::bytes_sha256(b"base"), "operations": ["document.read"]
         }});
-        for bases in [json!({}), base] {
+        for (bases, accepts_transaction) in [(json!({}), false), (base, true)] {
             let mut document = json!({
                 "package": {"id": "files", "version": "1.0.0"}, "base_dependencies": bases,
                 "models": {}, "connections": {}, "components": {"files": {}},
@@ -2352,6 +2359,9 @@ mod tests {
                 super::PackageManifest::<()>::from_authored_slice(&serde_json::to_vec(doc).unwrap())
             };
             parse(&document).unwrap();
+            document["custom_operations"]["file.changed"]["transaction"] =
+                json!("explicit_per_input");
+            assert_eq!(parse(&document).is_ok(), accepts_transaction);
             let handler = &mut document["custom_operations"]["file.changed"];
             handler["connection"] = json!("postgres");
             handler["statements"] = json!({"change": {

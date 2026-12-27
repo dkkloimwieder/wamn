@@ -186,8 +186,8 @@ pub struct AdmittedComponentOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_result_schema: Option<ComponentSchema>,
     /// Whether the host begins the request element transaction this export works in: the
-    /// package manifest's `transaction = explicit_per_input` on a command, or a
-    /// generated create, update or delete, or a SQL event handler. Bound from the manifest at
+    /// package manifest's `transaction = explicit_per_input` on a command or handler,
+    /// or a generated create, update or delete. Bound from the manifest at
     /// admission, never authored in a declaration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_transaction: bool,

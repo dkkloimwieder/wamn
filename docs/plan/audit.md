@@ -164,7 +164,8 @@ Part 1 of the screens that update from Data change and topics merged on 2026-12-
 Section 29 records what is built.
 Part 2, topics on screens, waits for the owner (`wamn-k42s9.7`).
 
-The next work is `wamn-ozpbp`: an event handler gets its transaction in the same way as a command.
+An event handler gets its transaction in the same way as a command. This merged on 2026-12-27 (`wamn-ozpbp`).
+Section 25 records the rule.
 
 ### H. Cleanup and records
 
@@ -982,6 +983,14 @@ Wildcards are allowed only in the operation and the topic part.
 - `event-input` has the field `topic` for both types: the exact name without wildcards.
 - A stop between commit and send can lose the message. An app that cannot lose it uses Data change.
 
+**Handler transactions.** Merged on 2026-12-27 (`wamn-ozpbp`). What starts application code makes no difference to how it calls operations.
+
+- A handler declares its transaction like a command. The default is `transaction = "explicit_per_input"`.
+- `transaction = None` is for a handler that only calls outside systems.
+- The build refuses `None` for a handler or claim command that declares SQL or has the same name as a pinned base operation. It does not look at other pinned operations.
+- If base code asks for a transaction that the operation did not declare, the call fails and the host logs one error with the operation and the setting.
+- An overlay whose only operation is a handler that calls a base needs no model of its own.
+
 **Edge step 3.** Topic messages from an edge device merged on 2026-12-26 (`wamn-ycil1`). [Edge architecture](../architecture/edge.md#topic-messages) describes them.
 
 ### 26. Operational configuration without a product build
@@ -1323,7 +1332,7 @@ Section 27 records the capture rulings as well as the no-ordering ruling. Implem
 | 22 | Small items | None. |
 | 23 | Added in the walk | A read of control and the web proxy for two pods. |
 | 24 | Integration structure/state and connection diagnostics | Shared logging replaces SQL logging. Preserve transactional state. The 24.6 platform-table list stands (owner, 2026-12-12). |
-| 25 | Decided 2026-12-23 | Data change handlers merged 2026-12-24 (`wamn-j9zch`). Topic merged 2026-12-25 (`wamn-u2qhh`). |
+| 25 | Decided 2026-12-23 | Data change handlers merged 2026-12-24 (`wamn-j9zch`). Topic merged 2026-12-25 (`wamn-u2qhh`). Handler transactions merged 2026-12-27 (`wamn-ozpbp`). |
 | 26 | Operational configuration independent of product builds | Initial scope: DB tuning/input, one consistent resolution, effective config hash and reliable retry. Revision/provenance machinery deferred. Remains outside the current PG19/CDC block. |
 | 27 | CDC ordering dropped; capture by listed tables in the publication, a fixed capture setting, capture for the project's life and PostgreSQL 19 first are settled | Group A of "Plan of work": the run, the owner's ruling on its faults, the capture window test, then the rest of DEP-02; stop and report. No PG18 publication work, new revision framework or workflow change. |
 

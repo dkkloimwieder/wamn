@@ -69,6 +69,26 @@ mod tests {
     use wamn_schema::ir::CatalogIr;
 
     #[test]
+    fn handler_transaction_reaches_the_manifest() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/fixtures");
+        for (package, handler, expected) in [
+            ("platform_fixture_overlay", "notice.forward", true),
+            ("edge_repeater", "reading.repeat", false),
+        ] {
+            let source = prepare_source(&fixtures.join(package)).unwrap();
+            let manifest = apply_statement_types(
+                source.manifest().clone(),
+                &std::collections::BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                manifest.custom_operations[handler].begins_host_transaction(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn authored_signed_reads_reach_the_generated_result() {
         let root = std::env::temp_dir().join(format!("wamn-signed-result-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();

@@ -148,7 +148,7 @@ async fn operations_publish_topic_messages() -> anyhow::Result<()> {
         .find(|sub| matches!(sub.topic.source, EventSource::Topic(_)))
         .context("notice subscription")?;
     let topics = stream.cached_info().config.name.clone();
-    wait_for_pulls(&broker, &topics, &receive.name).await?;
+    wait_for_pulls(&broker, &topics, &receive.name, 2).await?;
     let routes = host.routes;
 
     // Both applications have the package. The overlay calls the command of its base.

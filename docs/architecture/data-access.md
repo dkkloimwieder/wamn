@@ -348,9 +348,13 @@ The overlay build composes the overlay and its pinned base into one component, s
 The host requires the original caller to hold the overlay entry only. The base operation runs under the entry's authority.
 The generated contracts carry ordinary typed values. Application code owns the transaction sequence and conditional business rules.
 
-The host begins the item's transaction when the admitted operation declares one: a command with `transaction = explicit_per_input`, or a generated create, update or delete.
-A command without SQL of its own can declare `transaction = explicit_per_input`, so an overlay command that only calls a base command still runs in one host transaction.
+The host begins the item's transaction when the admitted operation declares one: a command or event handler with `transaction = explicit_per_input`, or a generated create, update or delete.
+Commands and handlers default to this setting even without SQL of their own. An overlay can call a base command in the same transaction.
+The build refuses `transaction = None` for a handler or claim command that declares SQL or has the same name as a pinned base operation.
+This check does not look at pinned base operations with other names, because the build cannot tell which export calls them.
 The base obtains its SQL handle through its own `operation-transaction()` import.
+If the operation has no transaction, this call fails with `permission-denied`.
+The host then logs one error. It names the operation that the host called and says to declare `transaction = "explicit_per_input"`.
 
 The host owns begin, commit, rollback, and connection cleanup.
 An error, trap, cancellation, or deadline destroys unfinished transaction state before another request can acquire the connection.
@@ -430,11 +434,12 @@ The key is the input field that the route's `idempotency` names: `idempotency_ke
 An update, a delete, and any other route without a key field key each item by its `request_id`.
 Every host pod of an environment claims keys in the same project database. So a repeated key that reaches another host pod gets the answer that the first pod gives: the stored result, or the state of the open claim.
 
-The concrete operation owner handles claims for each create, update, delete and command.
+A transactional event handler uses the message ID as its key.
+The concrete operation owner handles claims for creates, updates, deletes, commands and event handlers.
 The PostgreSQL owner serves HTTP calls and workflow nodes. The edge owns its SQLx SQLite claims.
 Generated application exports contain no claim implementation.
 The operation boundary invokes each new item alone and returns stored results for completed keys.
-For an operation with SQL, the host opens one transaction per item.
+For an operation that declares a transaction, the host opens one transaction per item.
 
 1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, the `wamn.transaction` message, and the claim insert through `platform.claim_write_log` in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
 2. If the insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
@@ -458,8 +463,8 @@ The delete result is `{"value":{"outcome":"deleted"}}`.
 A refusal still rolls back the work and the claim.
 
 The component calls `wamn_guest::postgres_statements::operation_transaction()` to borrow the host transaction through `wamn:postgres` 0.4.0.
-An operation without SQL claims in two steps on a host connection of its own: begin before the call, and finish after it.
-An external-only claim command omits `transaction: explicit_per_input`.
+An external-only claim command sets `transaction = None`. It claims in two steps on a host connection of its own. The host begins the claim before the call and finishes it afterwards.
+An event handler with `transaction = None` makes no claim.
 Keep external calls outside SQL transactions as a development practice. Split SQL work and external calls into separate operations.
 The host does not enforce this practice. Each operation receives the external connections declared by its component.
 A begun claim has a null `result` until it finishes.

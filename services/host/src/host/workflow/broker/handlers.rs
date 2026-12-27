@@ -373,6 +373,7 @@ pub(super) async fn wait_for_pulls(
     broker: &jetstream::Context,
     stream: &str,
     name: &str,
+    apps: usize,
 ) -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(40), async {
         let mut poll = tokio::time::interval(Duration::from_millis(100));
@@ -382,7 +383,7 @@ pub(super) async fn wait_for_pulls(
                 .get_consumer_from_stream::<jetstream::consumer::pull::Config, _, _>(name, stream)
                 .await
             {
-                Ok(c) if c.cached_info().num_waiting >= 2 => return anyhow::Ok(()),
+                Ok(c) if c.cached_info().num_waiting >= apps => return anyhow::Ok(()),
                 Ok(_) => {}
                 Err(error) if super::consumer_missing(&error) => {}
                 Err(error) => return Err(error.into()),
@@ -390,7 +391,7 @@ pub(super) async fn wait_for_pulls(
         }
     })
     .await
-    .context("waiting for both apps to pull from the same consumer")?
+    .with_context(|| format!("waiting for pending pulls on {name} (expected at least {apps})"))?
 }
 
 const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -607,7 +608,7 @@ async fn handler_delivery() -> anyhow::Result<()> {
     assert!(!attempt.reason.is_empty());
     assert!(logs.is_empty());
 
-    wait_for_pulls(&broker, &name, &track.name).await?;
+    wait_for_pulls(&broker, &name, &track.name, 2).await?;
     let observe = subscriptions(&app)
         .find(|sub| sub.handler.operation.as_str() == "events.observe")
         .context("observer subscription")?;
@@ -681,7 +682,7 @@ async fn handler_delivery() -> anyhow::Result<()> {
     assert_eq!(rows(&mut observer).await?, 2);
 
     stream.delete_consumer(&track.name).await?;
-    wait_for_pulls(&broker, &name, &track.name).await?;
+    wait_for_pulls(&broker, &name, &track.name, 2).await?;
     let next = publish(&broker, 5, "update", 0, "ok").await?;
     assert_eq!(settled(&consumer, next).await?, 1);
     assert_eq!(rows(&mut observer).await?, 3);
@@ -792,7 +793,7 @@ async fn handler_delivery() -> anyhow::Result<()> {
     let notice = subscriptions(&app)
         .find(|sub| matches!(sub.topic.source, EventSource::Topic(_)))
         .context("notice subscription")?;
-    wait_for_pulls(&broker, &topics, &notice.name).await?;
+    wait_for_pulls(&broker, &topics, &notice.name, 2).await?;
     let consumer: PullConsumer = broker
         .get_consumer_from_stream(&notice.name, &topics)
         .await?;
@@ -855,5 +856,98 @@ async fn handler_delivery() -> anyhow::Result<()> {
         .fetch_one(&mut observer)
         .await?;
     assert_eq!(stored, 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm, env:WAMN_WORKFLOW_SERVICE_COMPONENT, env:WAMN_INGRESS_COMPONENT, env:WAMN_ROLLBACK_FIXTURE_SOURCE"]
+async fn handler_commits_base_command_once() -> anyhow::Result<()> {
+    let base = input("WAMN_ROLLBACK_FIXTURE_SOURCE")?;
+    let overlay = base.with_file_name("platform_fixture_overlay");
+    let Fixture { app, request } = fixture("first", &[base, overlay], None)?;
+    let (db, mut admin) = project().await?;
+    let mut observer = database::observer(&db.postgres, &db.database).await?;
+    let user = identity::platform_principal_id(&mut admin, WORKFLOW_USER_NAME).await?;
+    // The handler refuses the first insert after the base returns. PostgreSQL
+    // refuses the second at commit. Only the third may send its queued message.
+    database::execute(
+        &mut admin,
+        "CREATE TABLE inventory.allowed_event (id bigint PRIMARY KEY);
+         INSERT INTO inventory.allowed_event VALUES (1), (3);
+         ALTER TABLE inventory.counter_event ADD CONSTRAINT allowed
+            FOREIGN KEY (id) REFERENCES inventory.allowed_event DEFERRABLE INITIALLY DEFERRED",
+    )
+    .await?;
+    let (server, broker) = nats().await?;
+    let target = wamn_registry::Triple::new(app.org.clone(), app.env.clone(), app.project.clone());
+    broker
+        .create_stream(wamn_broker::events::source_stream_config(
+            &target,
+            std::num::NonZeroU32::MIN,
+            None,
+        ))
+        .await?;
+    let mut stream = broker
+        .create_stream(jetstream::stream::Config {
+            duplicate_window: Duration::from_millis(100),
+            ..wamn_broker::events::topic_stream_config(&target, std::num::NonZeroU32::MIN, None)
+        })
+        .await?;
+    let topics = stream.cached_info().config.name.clone();
+    let host = host(&db, server.url(), &broker, &app, user, HELD_BYTES).await?;
+    host.start(request).await?;
+    let subscription = |name: &str| {
+        subscriptions(&app)
+            .find(|sub| {
+                sub.handler.operation.as_str() == name
+                    && sub.topic.package.as_str() == "platform_fixture"
+            })
+            .context("missing topic subscription")
+    };
+    let forward = subscription("notice.forward")?;
+    let receive = subscription("events.receive")?;
+    wait_for_pulls(&broker, &topics, &forward.name, 1).await?;
+    wait_for_pulls(&broker, &topics, &receive.name, 1).await?;
+    let incoming: PullConsumer = broker
+        .get_consumer_from_stream(&forward.name, &topics)
+        .await?;
+    let outgoing: PullConsumer = broker
+        .get_consumer_from_stream(&receive.name, &topics)
+        .await?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let send = async || {
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Msg-Id", id.as_str());
+        headers.insert("wamn-depth", "0");
+        let ack = broker
+            .publish_with_headers(
+                "topic.acme.dev.billing.first.platform_fixture.request.record",
+                headers,
+                NOTICE.into(),
+            )
+            .await?
+            .await?;
+        anyhow::Ok(ack.sequence)
+    };
+    let first = send().await?;
+    assert_eq!(settled(&incoming, first).await?, 3);
+    settled(&outgoing, first + 1).await?;
+    let duplicate = send().await?;
+    assert_eq!(duplicate, first + 2);
+    assert_eq!(settled(&incoming, duplicate).await?, 4);
+    assert_eq!(stream.info().await?.state.last_sequence, duplicate);
+    let stored: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, message_id FROM inventory.counter_event")
+            .fetch_all(&mut observer)
+            .await?;
+    assert_eq!(stored, [(3, id)]);
+    let published: Vec<(String, String)> =
+        sqlx::query_as("SELECT topic, body FROM inventory.topic_message")
+            .fetch_all(&mut observer)
+            .await?;
+    assert_eq!(
+        published,
+        [("platform_fixture.notice.forwarded".into(), NOTICE.into())]
+    );
     Ok(())
 }

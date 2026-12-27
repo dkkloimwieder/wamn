@@ -494,7 +494,7 @@ fn emit_custom_export(
     ));
     source.extend(emit_export_adapter(
         &name,
-        operation.has_host_transaction(),
+        operation.begins_host_transaction() && !operation.statements.is_empty(),
         generated_export,
     ));
     source
