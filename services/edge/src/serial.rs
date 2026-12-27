@@ -3,19 +3,23 @@
 //! The host opens the tty read-only, sets raw mode and the baud rate, and
 //! reads frames that end in a newline. It drops a trailing carriage return. It
 //! drops an empty frame, a frame that is not UTF-8, and a frame longer than
-//! `max_frame`, and counts each dropped frame, because drops show a
-//! misconfigured device. It logs the first drop only. The device operation
-//! receives the frame as text.
+//! `max_frame`, because these show a misconfigured device. The reader never
+//! waits for the device loop. Frames wait in a bounded queue, and the reader
+//! drops a new frame while the queue is full. It counts each dropped frame. It
+//! logs the first invalid frame and the first frame that a full queue drops.
+//! The device operation receives the frame as text.
 
 use std::fs::File;
 use std::io::Read;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
+use chrono::{DateTime, Utc};
 use rustix::fs::{Mode, OFlags};
 use rustix::termios::{ControlModes, OptionalActions, SpecialCodeIndex};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 
 use crate::config::SerialConfig;
 
@@ -23,23 +27,29 @@ use crate::config::SerialConfig;
 /// reader looks whether the loop still wants frames.
 const READ_WAIT_DECISECONDS: u8 = 1;
 
+/// The text of one frame, and the time when the reader read its newline.
+#[derive(Debug)]
+pub struct CapturedFrame {
+    pub text: String,
+    pub captured_at: DateTime<Utc>,
+}
+
 /// The frames of an open serial port, and the count of frames it dropped.
 #[derive(Debug)]
 pub struct SerialFrames {
-    pub frames: mpsc::Receiver<String>,
+    pub frames: mpsc::Receiver<CapturedFrame>,
     pub dropped: Arc<AtomicU64>,
 }
 
 /// Open the port of `config` and read its frames on a thread. The thread ends
 /// when the receiver closes or the port fails.
 ///
-/// The channel holds one frame, so frames that arrive during a call wait in
-/// the tty buffer.
-pub fn open(config: &SerialConfig) -> anyhow::Result<SerialFrames> {
+/// At most `max_waiting_frames` frames wait for the receiver.
+pub fn open(config: &SerialConfig, max_waiting_frames: NonZeroU16) -> anyhow::Result<SerialFrames> {
     let port = open_raw(config, OFlags::RDONLY)
         .with_context(|| format!("open the serial port {}", config.path.display()))?;
     rustix::fs::fcntl_setfl(&port, OFlags::empty()).context("clear the non-blocking flag")?;
-    let (frames, received) = mpsc::channel(1);
+    let (frames, received) = mpsc::channel(usize::from(max_waiting_frames.get()));
     let dropped = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&dropped);
     let max_frame = config.max_frame;
@@ -75,16 +85,18 @@ pub(crate) fn open_raw(config: &SerialConfig, access: OFlags) -> anyhow::Result<
 }
 
 /// Send each frame of `port` to `frames` until the receiver closes or a read
-/// fails, and count each dropped frame in `dropped`. A read that returns no
-/// byte is a read wait that ended.
+/// fails, and count each dropped frame in `dropped`. It never waits for the
+/// receiver. A read that returns no byte is a read wait that ended.
 fn read_frames(
     mut port: impl Read,
     max_frame: usize,
-    frames: &mpsc::Sender<String>,
+    frames: &mpsc::Sender<CapturedFrame>,
     dropped: &AtomicU64,
 ) {
     let mut frame = Vec::with_capacity(max_frame);
     let mut too_long = false;
+    let mut invalid_logged = false;
+    let mut full_logged = false;
     let mut buffer = [0; 256];
     while !frames.is_closed() {
         let read = match port.read(&mut buffer) {
@@ -110,12 +122,17 @@ fn read_frames(
                 frame_text(&frame)
             };
             match text {
-                Ok(text) => {
-                    if frames.blocking_send(text).is_err() {
-                        return;
+                Ok(text) => match frames.try_send(CapturedFrame {
+                    text,
+                    captured_at: Utc::now(),
+                }) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        drop_frame(dropped, &mut full_logged, "the queue is full");
                     }
-                }
-                Err(reason) => drop_frame(dropped, reason),
+                    Err(TrySendError::Closed(_)) => return,
+                },
+                Err(reason) => drop_frame(dropped, &mut invalid_logged, reason),
             }
             frame.clear();
             too_long = false;
@@ -134,13 +151,13 @@ fn frame_text(frame: &[u8]) -> Result<String, &'static str> {
         .map_err(|_| "not UTF-8")
 }
 
-/// Count one dropped frame, and log it when it is the first.
-fn drop_frame(dropped: &AtomicU64, reason: &'static str) {
-    if dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+/// Count one dropped frame, and log it unless `logged` is already true.
+fn drop_frame(dropped: &AtomicU64, logged: &mut bool, reason: &'static str) {
+    dropped.fetch_add(1, Ordering::Relaxed);
+    if !std::mem::replace(logged, true) {
         tracing::warn!(
             reason,
-            "the device sent a frame that the loop drops; the loop counts later drops and \
-             does not log them"
+            "the edge drops a device frame; it counts each drop and does not log each one"
         );
     }
 }
@@ -150,6 +167,7 @@ mod tests {
     use std::io::Read;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use chrono::{DateTime, Utc};
     use tokio::sync::mpsc;
 
     use super::read_frames;
@@ -183,7 +201,7 @@ mod tests {
         drop(sender);
         let mut frames = Vec::new();
         while let Some(frame) = receiver.blocking_recv() {
-            frames.push(frame);
+            frames.push(frame.text);
         }
         assert_eq!(frames, ["12.5 kg", "short", "7"]);
         assert_eq!(
@@ -191,5 +209,50 @@ mod tests {
             3,
             "the empty, long and non-UTF-8 frames"
         );
+    }
+
+    /// A port that notes when each read starts.
+    struct TimedPort {
+        port: Port,
+        reads: Vec<DateTime<Utc>>,
+    }
+
+    impl Read for TimedPort {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.push(Utc::now());
+            self.port.read(buffer)
+        }
+    }
+
+    /// The loop is in a slow call until the last read, so it takes no frame before that.
+    #[test]
+    fn frames_that_arrive_during_a_slow_call_keep_their_times_and_order() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        let mut port = TimedPort {
+            port: Port(vec![b"first\n", b"sec", b"ond\n", b"third\n"]),
+            reads: Vec::new(),
+        };
+        read_frames(&mut port, 8, &sender, &AtomicU64::new(0));
+        for (text, newline_read) in [("first", 0), ("second", 2), ("third", 3)] {
+            let frame = receiver.try_recv().expect("the frame waits in the queue");
+            assert_eq!(frame.text, text);
+            let arrival = port.reads[newline_read]..=port.reads[newline_read + 1];
+            assert!(
+                arrival.contains(&frame.captured_at),
+                "{text} has the time of its newline"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_queue_drops_and_counts_each_new_frame() {
+        let (sender, mut receiver) = mpsc::channel(2);
+        let dropped = AtomicU64::new(0);
+        read_frames(Port(vec![b"1\n2\n3\n", b"4\n5\n"]), 8, &sender, &dropped);
+        let waiting: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|frame| frame.text)
+            .collect();
+        assert_eq!(waiting, ["1", "2"]);
+        assert_eq!(dropped.load(Ordering::Relaxed), 3);
     }
 }

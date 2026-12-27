@@ -18,6 +18,7 @@ Reads run without claims. See [command retries](../operations/edge.md#retry-a-co
 
 The device loop opens the serial connection named by `device.connection` at startup.
 Each serial path belongs to one connection. The edge refuses a release that declares the loop connection in an application component.
+A serial reader records the time of each frame and puts the frame in a bounded queue in memory. It never waits for the device loop.
 The device loop calls one operation per frame with a fresh request ID and the configured principal.
 It checks for a matching result with a value. It makes no claim and stores no result.
 

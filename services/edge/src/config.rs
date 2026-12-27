@@ -92,6 +92,14 @@ pub struct DeviceConfig {
     pub role: String,
     /// The serial connection reserved for this loop.
     pub connection: String,
+    /// The most frames that wait for the loop. The reader drops a new frame
+    /// while the queue is full. Each `u16` is a valid capacity of a Tokio channel.
+    #[serde(default = "default_waiting_frames")]
+    pub(crate) max_waiting_frames: std::num::NonZeroU16,
+}
+
+fn default_waiting_frames() -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(1000).unwrap()
 }
 
 /// A serial device that sends one frame per line.
@@ -492,13 +500,17 @@ token_file = "/missing"
             let error = EdgeConfig::parse(text).unwrap_err();
             let message = format!("{error:#}");
             assert!(message.contains(setting), "{message}");
-            if setting != "max_bytes" {
+            if !["max_bytes", "max_waiting_frames"].contains(&setting) {
                 assert!(message.contains("connection.test"), "{message}");
             }
         };
         refused(
             &EXAMPLE.replace("max_bytes = 1073741824", "max_bytes = 0"),
             "max_bytes",
+        );
+        refused(
+            &EXAMPLE.replace("max_waiting_frames = 1000", "max_waiting_frames = 0"),
+            "max_waiting_frames",
         );
         refused(
             &format!("{EXAMPLE}{CONNECTION}store_and_forward='x'"),
