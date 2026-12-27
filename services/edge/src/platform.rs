@@ -429,7 +429,8 @@ mod tests {
         login::operator(file.as_file_mut()).unwrap();
         let settings = settings(file.path().into());
         let mut target = target();
-        assert!(settings.clone().prepare(&target).is_ok());
+        let connection = settings.clone().prepare(&target).unwrap();
+        assert_eq!(connection.device.device.as_str(), "scale");
         target.env = "staging".parse().unwrap();
         let error = settings.prepare(&target).err().unwrap().to_string();
         assert!(error.contains("edge") && error.contains("staging"));

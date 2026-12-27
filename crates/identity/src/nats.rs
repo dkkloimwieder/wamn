@@ -7,15 +7,15 @@ use std::{collections::BTreeMap, error, fmt, num::NonZeroU32};
 
 use nkeys::KeyPair;
 use serde::{Deserialize, Serialize};
-use wamn_registry::{EnvName, OrgId, name};
+use wamn_registry::{DeviceName, EnvName, OrgId, ProjectId, name};
 use zeroize::Zeroizing;
 
 use crate::session_token;
 
-pub(crate) use claims::ConnectionType;
 pub(crate) use claims::{AccountRevision, account_revision};
 pub use claims::{
-    Permissions, ResponsePermission, SubjectPermission, credentials, is_user_public_key,
+    ConnectionType, Permissions, ResponsePermission, SubjectPermission, credentials,
+    is_user_public_key,
 };
 pub(crate) use monitor::check_shrink;
 
@@ -120,7 +120,7 @@ pub(crate) struct EnvLimits {
 
 /// The adjustable limits in a signed NATS account revision.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct Limits {
+pub struct Limits {
     pub conn: i64,
     pub consumer: i64,
     pub subs: i64,
@@ -347,7 +347,7 @@ impl Authority {
     }
 
     /// Sign the current revision of an environment account.
-    pub(crate) fn env_account(
+    pub fn env_account(
         &self,
         org: &OrgId,
         env: &EnvName,
@@ -382,7 +382,8 @@ pub struct User<'a> {
     pub expires_at: Option<i64>,
 }
 
-pub(crate) fn sign_user(
+/// Sign a user of an account with the permissions that the caller gives.
+pub fn sign_user(
     connection: ConnectionType,
     account: &KeyPair,
     user: &User<'_>,
@@ -396,6 +397,38 @@ pub(crate) fn sign_user(
         (issued_at, user.expires_at),
         user.permissions,
     )
+}
+
+/// Sign the login of an edge device in its environment account.
+///
+/// The device receives its calls, answers each call once and publishes topic messages under its
+/// own name.
+pub fn device_user(
+    account: &KeyPair,
+    (org, project, env, device): (&OrgId, &ProjectId, &EnvName, &DeviceName),
+    public_key: &str,
+    (issued_at, expires_at): (i64, i64),
+) -> Result<String, Error> {
+    let permissions = Permissions {
+        resp: Some(ResponsePermission {
+            max: 1,
+            ttl: 60_000_000_000,
+        }),
+        ..permissions(
+            [&wamn_event::device_topic_filter(org, project, env, device)],
+            [
+                name::edge_device_subject(org, project, env, device.as_str()),
+                format!("{}.>", name::nats_user_inbox(public_key)),
+            ],
+        )
+    };
+    let user = User {
+        public_key,
+        name: device.as_str(),
+        permissions: &permissions,
+        expires_at: Some(expires_at),
+    };
+    sign_user(ConnectionType::WebSocket, account, &user, issued_at)
 }
 
 fn permissions<const P: usize, const S: usize>(
