@@ -16,6 +16,7 @@ use k8s_openapi::api::core::v1::ConfigMap;
 use kube::Api;
 use serde_json::{Value, json};
 use sqlx::{Connection as _, PgConnection};
+use tokio::time::timeout;
 use uuid::Uuid;
 use wamn_app::MAX_HOST_CALL_DURATION;
 use wamn_package::sealed_operation_reference;
@@ -190,7 +191,11 @@ common::journey! {
         grant_implementer(&env, &source, &implementer.to_string()).await?;
         let implementer_routes = Routes::for_app(&env, APP, token)?;
         let assignee = implementer.to_string();
-        revise(&implementer_routes, "edit", implementation, json!({"assignee_id": assignee})).await?;
+        let list = fixture_operation_tokens(&source)?("issue.list")?;
+        check_assignment_update(
+            &env, &routes, &implementer_routes, implementation, &assignee,
+            sealed_operation_reference(list.as_str()),
+        ).await?;
         status(&implementer_routes, implementation, &statuses["in_progress"]).await?;
         let started = read_value(&routes, "/issue/get", &json!({"id": implementation["id"]})).await?;
         assert_eq!(started["status_id"], statuses["in_progress"]);
@@ -627,6 +632,114 @@ fn file_route(operation: HostOperation) -> anyhow::Result<&'static wamn_routes::
         .find(|(_, attachment)| attachment.route.operation == operation)
         .map(|(_, attachment)| attachment)
         .with_context(|| format!("no application route {}", operation.name()))
+}
+
+async fn wait_for_capture(env: &Env) -> anyhow::Result<()> {
+    // The first updates subscription starts at new messages. Capture confirms
+    // keepalives only after pending publishes finish. Take one fixed WAL position
+    // so unrelated writes cannot move the target.
+    let mut db = env.observe().await?;
+    let target: String = sqlx::query_scalar("SELECT pg_current_wal_flush_lsn()::text")
+        .fetch_one(&mut db.connection)
+        .await?;
+    loop {
+        let caught_up: bool = sqlx::query_scalar(
+            "SELECT coalesce(confirmed_flush_lsn >= $1::text::pg_lsn, false)
+             FROM pg_replication_slots JOIN pg_publication ON pubname = slot_name
+             WHERE database = current_database() AND slot_type = 'logical'",
+        )
+        .bind(&target)
+        .fetch_one(&mut db.connection)
+        .await?;
+        if caught_up {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn check_assignment_update(
+    env: &Env,
+    routes: &Routes,
+    implementer: &Routes,
+    issue: &mut Value,
+    assignee: &str,
+    reference: &str,
+) -> anyhow::Result<()> {
+    timeout(Duration::from_secs(90), wait_for_capture(env))
+        .await
+        .context("capture earlier tracker writes within 90s, last event none")??;
+
+    let url = format!("{}/updates?query={reference}", routes.endpoint);
+    let mut response = timeout(Duration::from_secs(10), async {
+        let response = routes
+            .client
+            .request(Method::GET, url)
+            .header(header::HOST, &routes.host)
+            .bearer_auth(&routes.bearer)
+            .send()
+            .await?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            let body = response_body(response).await?;
+            anyhow::bail!(
+                "GET updates answered {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        anyhow::Ok(response)
+    })
+    .await
+    .context("open issue.list updates within 10s, last event none")??;
+
+    let mut buffer = Vec::new();
+    let mut expect = async |expected: &str| {
+        loop {
+            let Some(end) = buffer.windows(2).position(|pair| pair == b"\n\n") else {
+                let chunk = response.chunk().await?.context("updates stream ended")?;
+                buffer.extend_from_slice(&chunk);
+                continue;
+            };
+            let event = std::str::from_utf8(&buffer[..end])?;
+            if event.starts_with(':') {
+                buffer.drain(..end + 2);
+                continue;
+            }
+            let (name, data) = event
+                .strip_prefix("event: ")
+                .and_then(|event| event.split_once("\ndata: "))
+                .context("invalid updates event")?;
+            let queries: Vec<&str> = serde_json::from_str(data)?;
+            ensure!(
+                name == expected && queries.contains(&reference),
+                "expected {expected} for issue.list, got {event}"
+            );
+            buffer.drain(..end + 2);
+            return anyhow::Ok(());
+        }
+    };
+    timeout(Duration::from_secs(10), expect("ready"))
+        .await
+        .context("issue.list ready within 10s, last event none")??;
+    timeout(
+        Duration::from_secs(20),
+        revise(implementer, "edit", issue, json!({"assignee_id": assignee})),
+    )
+    .await
+    .context("assign issue within 20s, last event ready")??;
+    timeout(Duration::from_secs(10), expect("changed"))
+        .await
+        .context("issue.list changed within 10s, last event ready")??;
+    drop(response);
+    let rows = issue_list(routes, json!({"search": issue["number"]}))
+        .await
+        .context("read issue.list after changed")?;
+    let updated = rows
+        .iter()
+        .find(|row| row["id"] == issue["id"])
+        .context("assigned issue missing from issue.list after changed")?;
+    assert_eq!(updated["assignee_id"], assignee);
+    Ok(())
 }
 
 async fn grant_implementer(env: &Env, source: &Path, principal: &str) -> anyhow::Result<()> {
