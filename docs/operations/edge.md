@@ -323,7 +323,16 @@ With `[platform]`, check `platform.up` for the current NATS connection state.
 `platform.last_success` gives the time when the connection last came up.
 `platform.last_error` gives the latest cause of failure. The edge clears it when it connects.
 
-For stored topic messages, `platform.topics` gives `waiting`, `oldest`, `failed` and `lost`. They have the same meaning as for an HTTP connection.
+For stored topic messages, `platform.topics` gives the state of their sender. Its fields have the same meaning as for an HTTP connection.
+
+- `up` is false until JetStream accepts or refuses a message. It is false again after an attempt without an answer.
+- `waiting` counts the messages to send. `oldest` is the time when the edge saved the oldest one.
+- `failed` counts the messages that the edge no longer tries to send.
+- `lost` counts the messages deleted or refused because the store was full.
+- `last_success` is the time of the last message that JetStream accepted.
+- `last_error` is the latest cause of failure. It stays after a later success.
+
+If `platform.up` is true but `waiting` grows, read `platform.topics.last_error`. A missing topic stream shows there, not in `platform.last_error`.
 [Stored messages](../architecture/edge.md#stored-messages) explains which results count as attempts.
 
 For HTTP connections, check these fields.

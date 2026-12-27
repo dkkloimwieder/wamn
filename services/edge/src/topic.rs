@@ -361,7 +361,7 @@ impl HostPlugin for Topics {
 mod tests {
     use super::*;
     use crate::config::StoreAndForward;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::collections::HashMap;
     use wamn_test_infrastructure::containers;
 
@@ -373,6 +373,77 @@ mod tests {
             device: "scale".parse().unwrap(),
         };
         Topics::new(Publisher::new(client, device), None, Arc::default())
+    }
+
+    /// Start a server without a topic stream. `merge` adds to its configuration.
+    async fn start_nats(merge: Value) -> anyhow::Result<containers::Nats> {
+        let rendered = containers::render_platform_with(
+            json!({"nats":{"config":{
+                "cluster":{"enabled":false}, "resolver":{"enabled":false}, "merge":merge
+            }}}),
+            &[],
+        )?;
+        containers::start_nats(&rendered, "").await
+    }
+
+    /// Open an empty store for topic messages in `directory`.
+    async fn open_pending(directory: &tempfile::TempDir) -> anyhow::Result<Arc<Pending>> {
+        let path = directory.path().join("edge.db");
+        let store = crate::store::EdgeStore::open(&path).await?;
+        let config = toml::from_str(&format!("db='{}'", path.display()))?;
+        Pending::new(store, &config, &HashMap::new(), true).await
+    }
+
+    async fn save_message(
+        pending: &Arc<Pending>,
+        publisher: &Publisher,
+        size: usize,
+    ) -> anyhow::Result<()> {
+        let message = publisher.message(
+            uuid::Uuid::now_v7(),
+            "orders.done".parse()?,
+            0,
+            None,
+            None,
+            "b".repeat(size),
+        );
+        let execution = InvocationExecution::default();
+        assert!(
+            save(pending, message, &execution, &Writes::default())
+                .await
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    /// Send the stored messages until the topic status is `ready`, and give that status.
+    async fn send_until(
+        pending: &Pending,
+        publisher: Publisher,
+        ready: impl Fn(&Value) -> bool,
+    ) -> anyhow::Result<Value> {
+        let retry = StoreAndForward {
+            max_attempts: 1,
+            retry_wait_seconds: 1,
+            max_retry_wait_seconds: 1,
+            max_reconnect_wait_seconds: 1,
+            timeout_seconds: 5,
+        };
+        let (_sender, platform) = watch::channel(platform::State::default());
+        let stored = StoredTopics::new(publisher, platform);
+        let status = async {
+            loop {
+                let status = pending.topics_status().await?.expect("a topic sender");
+                if ready(&status) {
+                    return anyhow::Ok(status);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            () = pending.run(None, &stored, &retry) => unreachable!("the sender does not end"),
+            status = tokio::time::timeout(Duration::from_secs(30), status) => status?,
+        }
     }
 
     /// Publish once for a new claim. Give the result and whether the claim has a possible effect.
@@ -401,13 +472,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
     async fn only_a_publish_without_an_answer_is_a_possible_effect() -> anyhow::Result<()> {
-        let rendered = containers::render_platform_with(
-            json!({"nats":{"config":{
-                "cluster":{"enabled":false}, "resolver":{"enabled":false}
-            }}}),
-            &[],
-        )?;
-        let server = containers::start_nats(&rendered, "").await?;
+        let server = start_nats(json!({})).await?;
         let client = server.connect_options().connect(server.url()).await?;
         jetstream::new(client.clone())
             .create_stream(jetstream::stream::Config {
@@ -453,14 +518,7 @@ mod tests {
     #[ignore = "requires: docker, bin:helm"]
     async fn a_stored_message_that_can_never_leave_does_not_stop_the_later_ones()
     -> anyhow::Result<()> {
-        let rendered = containers::render_platform_with(
-            json!({"nats":{"config":{
-                "cluster":{"enabled":false}, "resolver":{"enabled":false},
-                "merge":{"max_payload":4_000}
-            }}}),
-            &[],
-        )?;
-        let server = containers::start_nats(&rendered, "").await?;
+        let server = start_nats(json!({"max_payload":4_000})).await?;
         let client = server.connect_options().connect(server.url()).await?;
         let mut stream = jetstream::new(client.clone())
             .create_stream(jetstream::stream::Config {
@@ -470,12 +528,8 @@ mod tests {
             })
             .await?;
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("edge.db");
-        let store = crate::store::EdgeStore::open(&path).await?;
-        let config = toml::from_str(&format!("db='{}'", path.display()))?;
-        let pending = Pending::new(store, &config, &HashMap::new(), true).await?;
+        let pending = open_pending(&directory).await?;
         let publisher = topics(client).publisher;
-        let (_sender, platform) = watch::channel(platform::State::default());
 
         let unreadable = pending.save(
             Writes::default(),
@@ -487,42 +541,30 @@ mod tests {
         );
         assert!(unreadable.await?);
         for size in [5_000, 1] {
-            let message = publisher.message(
-                uuid::Uuid::now_v7(),
-                "orders.done".parse()?,
-                0,
-                None,
-                None,
-                "b".repeat(size),
-            );
-            let execution = InvocationExecution::default();
-            assert!(
-                save(&pending, message, &execution, &Writes::default())
-                    .await
-                    .is_ok()
-            );
+            save_message(&pending, &publisher, size).await?;
         }
-        let retry = StoreAndForward {
-            max_attempts: 1,
-            retry_wait_seconds: 1,
-            max_retry_wait_seconds: 1,
-            max_reconnect_wait_seconds: 1,
-            timeout_seconds: 5,
-        };
-        let stored = StoredTopics::new(publisher, platform);
-        let sent = async {
-            while pending.topics_status().await?.expect("a topic sender")["waiting"] != 0 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            anyhow::Ok(())
-        };
-        tokio::select! {
-            () = pending.run(None, &stored, &retry) => unreachable!("the sender does not end"),
-            sent = tokio::time::timeout(Duration::from_secs(30), sent) => sent??,
-        }
-        let status = pending.topics_status().await?.expect("a topic sender");
+        let status = send_until(&pending, publisher, |status| status["waiting"] == 0).await?;
         assert_eq!(status["failed"], 2);
         assert_eq!(stream.info().await?.state.messages, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn the_status_shows_that_no_stream_takes_a_stored_message() -> anyhow::Result<()> {
+        let server = start_nats(json!({})).await?;
+        let client = server.connect_options().connect(server.url()).await?;
+        let directory = tempfile::tempdir()?;
+        let pending = open_pending(&directory).await?;
+        let publisher = topics(client).publisher;
+        save_message(&pending, &publisher, 1).await?;
+        let status = send_until(&pending, publisher, |status| {
+            !status["last_error"].is_null()
+        })
+        .await?;
+        assert_eq!(status["last_error"], SendFailure::NoStream.to_string());
+        assert_eq!(status["up"], false);
+        assert_eq!(status["waiting"], 1);
         Ok(())
     }
 }
