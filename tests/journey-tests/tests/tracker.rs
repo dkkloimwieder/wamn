@@ -642,20 +642,24 @@ async fn wait_for_capture(env: &Env) -> anyhow::Result<()> {
     let target: String = sqlx::query_scalar("SELECT pg_current_wal_flush_lsn()::text")
         .fetch_one(&mut db.connection)
         .await?;
-    loop {
-        let caught_up: bool = sqlx::query_scalar(
-            "SELECT coalesce(confirmed_flush_lsn >= $1::text::pg_lsn, false)
+    timeout(Duration::from_secs(90), async {
+        loop {
+            let caught_up: bool = sqlx::query_scalar(
+                "SELECT coalesce(confirmed_flush_lsn >= $1::text::pg_lsn, false)
              FROM pg_replication_slots JOIN pg_publication ON pubname = slot_name
              WHERE database = current_database() AND slot_type = 'logical'",
-        )
-        .bind(&target)
-        .fetch_one(&mut db.connection)
-        .await?;
-        if caught_up {
-            return Ok(());
+            )
+            .bind(&target)
+            .fetch_one(&mut db.connection)
+            .await?;
+            if caught_up {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    })
+    .await
+    .context("capture earlier tracker writes within 90s, last event none")?
 }
 
 async fn check_assignment_update(
@@ -666,9 +670,7 @@ async fn check_assignment_update(
     assignee: &str,
     reference: &str,
 ) -> anyhow::Result<()> {
-    timeout(Duration::from_secs(90), wait_for_capture(env))
-        .await
-        .context("capture earlier tracker writes within 90s, last event none")??;
+    wait_for_capture(env).await?;
 
     let url = format!("{}/updates?query={reference}", routes.endpoint);
     let mut response = timeout(Duration::from_secs(10), async {
