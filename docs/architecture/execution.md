@@ -857,13 +857,14 @@ Each authored workflow version is one row in `catalog.workflow`.
 The graph, graph hash, execution policy and trigger columns are immutable.
 One version can be enabled for each workflow.
 Enabled Request paths are unique per environment and application.
-For Data change, enable reads the source stream's last sequence before reading the PostgreSQL log sequence number.
-Enable stores the log sequence number in `enable_lsn` and commits before it creates the durable pull consumer.
-The consumer starts at the next stream sequence and filters events by package, model and operation.
-If consumer creation fails, the host disables the target version in a separate transaction.
-If enable replaced a different version, the host restores that version with its original log position.
-Between enable commit and compensation, the host can admit a run of the new version and refuse a run of the previous version.
-If an enabled Data change version has no consumer, enable reads the stream sequence again and creates the consumer after a new commit.
+For Data change, disable another enabled Data change version of the workflow first.
+The host creates a durable pull consumer for new messages with exact package, model and operation filters.
+It then records the PostgreSQL log position in `enable_lsn` and enables the version in one transaction.
+The workflow service lists only enabled workflows. Admission skips changes before the recorded position.
+If enable fails, the host removes the consumer it created.
+After an uncertain commit, it removes the consumer only if it can confirm the version is disabled.
+A retry keeps an enabled version with its consumer and replaces a leftover consumer for a disabled version.
+If the enabled version lacks a consumer, enable creates one and records a new log position.
 Disable opens any required NATS connection before the write transaction and removes the consumer after commit.
 The host retains the environment advisory lock through the broker calls.
 Author, enable and disable take the environment advisory lock in the project database. Apply and project deactivation take this lock after the system database lock.

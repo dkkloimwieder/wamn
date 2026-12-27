@@ -215,25 +215,24 @@ pub async fn previously_had_consumer(
     .await
 }
 
-/// Enable a version and return the number of any previously enabled version.
+/// Enable a version.
 pub async fn enable_version(
     connection: &mut PgConnection,
     app: &AppConfig,
     id: &CanonicalName,
     version: i32,
-) -> Result<Option<i32>, sqlx::Error> {
+) -> Result<(), sqlx::Error> {
     let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
         .fetch_one(&mut *connection)
         .await?;
-    let previous = sqlx::query_scalar(
+    sqlx::query(
         "UPDATE catalog.workflow SET enabled = false
-          WHERE env = $1 AND app = $2 AND workflow_id = $3 AND enabled
-          RETURNING version",
+          WHERE env = $1 AND app = $2 AND workflow_id = $3 AND enabled",
     )
     .bind(app.env.as_str())
     .bind(app.app.as_str())
     .bind(id.as_str())
-    .fetch_optional(&mut *connection)
+    .execute(&mut *connection)
     .await?;
     sqlx::query(
         "UPDATE catalog.workflow SET enabled = true, enable_lsn = $5::pg_lsn
@@ -244,31 +243,6 @@ pub async fn enable_version(
     .bind(id.as_str())
     .bind(version)
     .bind(lsn)
-    .execute(connection)
-    .await?;
-    Ok(previous)
-}
-
-/// Disable the failed version and restore a distinct predecessor at its original log position.
-pub async fn undo_enable(
-    connection: &mut PgConnection,
-    app: &AppConfig,
-    id: &CanonicalName,
-    version: i32,
-    previous: Option<i32>,
-) -> Result<(), sqlx::Error> {
-    disable_version(connection, app, id, version).await?;
-    let Some(previous) = previous.filter(|previous| *previous != version) else {
-        return Ok(());
-    };
-    sqlx::query(
-        "UPDATE catalog.workflow SET enabled = true
-          WHERE env = $1 AND app = $2 AND workflow_id = $3 AND version = $4",
-    )
-    .bind(app.env.as_str())
-    .bind(app.app.as_str())
-    .bind(id.as_str())
-    .bind(previous)
     .execute(connection)
     .await?;
     Ok(())

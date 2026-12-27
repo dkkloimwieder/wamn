@@ -51,15 +51,6 @@ pub(super) struct Consumer {
 }
 
 impl Consumer {
-    pub(super) async fn last_sequence(&self) -> anyhow::Result<u64> {
-        let source = self
-            .context
-            .get_stream(&self.stream)
-            .await
-            .with_context(|| format!("read workflow source stream {}", self.stream))?;
-        Ok(source.cached_info().state.last_sequence)
-    }
-
     pub(super) async fn exists(&self) -> anyhow::Result<bool> {
         match self
             .context
@@ -115,13 +106,9 @@ impl Consumer {
         })
     }
 
-    pub(super) async fn create(
-        &self,
-        filter_subjects: Vec<String>,
-        start_sequence: u64,
-    ) -> anyhow::Result<()> {
+    pub(super) async fn create(&self, filter_subjects: Vec<String>) -> anyhow::Result<()> {
         let config = jetstream::consumer::pull::Config {
-            deliver_policy: jetstream::consumer::DeliverPolicy::ByStartSequence { start_sequence },
+            deliver_policy: jetstream::consumer::DeliverPolicy::New,
             filter_subjects,
             ..self.config("")
         };
@@ -159,6 +146,15 @@ fn consumer_missing(error: &jetstream::stream::ConsumerError) -> bool {
 #[cfg(test)]
 mod devices;
 #[cfg(test)]
-mod handlers;
+pub(super) mod handlers;
 #[cfg(test)]
 mod topics;
+
+#[cfg(test)]
+pub(super) fn test_consumer(context: jetstream::Context, stream: String, name: String) -> Consumer {
+    Consumer {
+        context: Arc::new(context),
+        stream,
+        name,
+    }
+}
