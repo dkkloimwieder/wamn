@@ -1019,6 +1019,20 @@ fn overlay_manifest() -> Value {
     manifest
 }
 
+#[test]
+fn an_overlay_with_only_a_handler_without_sql_generates() {
+    let mut overlay = overlay_manifest();
+    overlay["models"] = json!({});
+    overlay["custom_operations"] = json!({"gadget.observe": {
+        "type": "event_handler", "visibility": "private", "input": {"fields": []},
+        "role": "admin", "topics": ["platform_gadget.wamn.cdc.gadget.update"]
+    }});
+    let schemas = crate::materialize::app_schemas(&parsed_manifest(&overlay)).unwrap();
+    assert!(schemas.is_empty());
+    let package = run(&CatalogIr::new(Vec::new()), &overlay, &[]).unwrap();
+    assert!(package.operations.contains_key("gadget.observe"));
+}
+
 /// One declared delete, in the shape the closed error-detail set requires.
 ///
 /// The fixture relation carries no inbound foreign key, so no constraint code

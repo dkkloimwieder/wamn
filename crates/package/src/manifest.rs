@@ -266,6 +266,15 @@ impl CustomOperationDeclaration {
             && self.transaction == Some(CommandTransaction::ExplicitPerInput)
     }
 
+    /// Whether this operation declares no connection, relations, statements or host
+    /// transaction.
+    fn declares_no_sql(&self) -> bool {
+        self.connection.is_none()
+            && self.relations.is_empty()
+            && self.statements.is_empty()
+            && !self.begins_host_transaction()
+    }
+
     /// Whether this command claims its key in the write log.
     pub const fn claims(&self) -> bool {
         matches!(self.idempotent_by, Some(CommandIdempotence::Claim))
@@ -887,22 +896,24 @@ impl<D> PackageManifest<D> {
                         operation.idempotent_by,
                         Some(CommandIdempotence::Stateless | CommandIdempotence::Claim)
                     ))
-                    && operation.connection.is_none()
-                    && operation.relations.is_empty()
-                    && operation.statements.is_empty()
-                    && !operation.begins_host_transaction()
+                    && operation.declares_no_sql()
             })
     }
 
-    /// Whether every SQL operation belongs to a base, with only stateless
-    /// wrappers declared here. Such a composition owns no application schema.
+    /// Whether every SQL operation belongs to a base. The package declares only
+    /// stateless commands without statements and event handlers without SQL.
+    /// Such a composition owns no application schema.
     pub fn uses_only_base_sql(&self) -> bool {
         !self.base_dependencies.is_empty()
             && self.models.is_empty()
             && self.internal_relations.is_empty()
             && self.custom_operations.values().all(|operation| {
-                operation.statements.is_empty()
-                    && operation.idempotent_by == Some(CommandIdempotence::Stateless)
+                if operation.type_ == OperationType::EventHandler {
+                    operation.declares_no_sql()
+                } else {
+                    operation.statements.is_empty()
+                        && operation.idempotent_by == Some(CommandIdempotence::Stateless)
+                }
             })
     }
 }
@@ -2324,27 +2335,33 @@ mod tests {
     #[test]
     fn a_handler_without_sql_needs_no_model() {
         use serde_json::json;
-        let mut document = json!({
-            "package": {"id": "files", "version": "1.0.0"},
-            "models": {}, "connections": {}, "components": {"files": {}},
-            "custom_operations": {"file.changed": {
-                "type": "event_handler", "visibility": "private", "input": {"fields": []},
-                "role": "reader", "topics": ["files.shared.>"]
-            }}
-        });
-        let parse = |doc: &serde_json::Value| {
-            super::PackageManifest::<()>::from_authored_slice(&serde_json::to_vec(doc).unwrap())
-        };
-        parse(&document).unwrap();
-        let handler = &mut document["custom_operations"]["file.changed"];
-        handler["connection"] = json!("postgres");
-        handler["statements"] = json!({"change": {
-            "path": "change.sql", "fetch": "one", "row": [{"name":"id","type":"uuid"}]
+        let base = json!({"base": {
+            "package": "files_base", "version": "1.0.0",
+            "digest": wamn_digest::bytes_sha256(b"base"), "operations": ["document.read"]
         }});
-        assert_eq!(
-            parse(&document).unwrap_err().error_type(),
-            super::ManifestErrorType::InvalidManifest
-        );
+        for bases in [json!({}), base] {
+            let mut document = json!({
+                "package": {"id": "files", "version": "1.0.0"}, "base_dependencies": bases,
+                "models": {}, "connections": {}, "components": {"files": {}},
+                "custom_operations": {"file.changed": {
+                    "type": "event_handler", "visibility": "private", "input": {"fields": []},
+                    "role": "reader", "topics": ["files.shared.>"]
+                }}
+            });
+            let parse = |doc: &serde_json::Value| {
+                super::PackageManifest::<()>::from_authored_slice(&serde_json::to_vec(doc).unwrap())
+            };
+            parse(&document).unwrap();
+            let handler = &mut document["custom_operations"]["file.changed"];
+            handler["connection"] = json!("postgres");
+            handler["statements"] = json!({"change": {
+                "path": "change.sql", "fetch": "one", "row": [{"name":"id","type":"uuid"}]
+            }});
+            assert_eq!(
+                parse(&document).unwrap_err().error_type(),
+                super::ManifestErrorType::InvalidManifest
+            );
+        }
     }
 
     #[test]

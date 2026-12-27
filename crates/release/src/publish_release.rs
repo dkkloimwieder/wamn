@@ -868,4 +868,16 @@ mod tests {
             assert_eq!(schema.as_deref(), expected);
         }
     }
+
+    #[test]
+    fn overlay_with_only_a_handler_without_sql_needs_no_schema() {
+        let (mut manifest, manifests) = package_with_bases(&[("base_package", "base_schema", &[])]);
+        manifest.models.clear();
+        manifest.custom_operations = serde_json::from_value(serde_json::json!({"item.observe": {
+            "type": "event_handler", "visibility": "private", "input": {"fields": []},
+            "role": "admin", "topics": ["base_package.wamn.cdc.item.insert"]
+        }}))
+        .unwrap();
+        assert_eq!(deploy_runtime_schema(&manifest, &manifests).unwrap(), None);
+    }
 }
