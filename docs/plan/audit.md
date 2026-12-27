@@ -1202,6 +1202,17 @@ Known limits (`wamn-3r37t.8`):
 - A refused schema move across packages must be repaired by hand before the next apply.
 - After a rename plus a new table with the old name, a rollback of a pending release removes the renamed table from the publication until the next submit.
 
+### 29. Stream retention and screen updates (`wamn-k42s9`)
+
+Owner decisions of 2026-12-26. Part 1 builds the retention setting and the screens that follow Data change. Part 2, topics on screens, waits for the owner.
+
+- The Data change stream and the topic stream of a project have a retention setting. The default for both is none. The audit is in the PostgreSQL record history, not in NATS.
+- With none, NATS keeps a message only until each interested consumer is done with it. The limits of 7 days and 256 MiB stay for messages that still wait. With a number of days, that number is the maximum age, and the same 256 MiB apply.
+- Environment apply changes an existing stream in place, in both directions. It never recreates a stream.
+- The browser hears about changes over server-sent events from the app host.
+- For Data change, the event says only which query changed. The browser reads the query again on its normal route, so joins and permissions stay on the server.
+- For topics (part 2), the event carries the message, and a screen gets only new messages. The app declares the topic in `wamn.k`, and roles get permission for it.
+
 ## What the workflow and edge work get from this audit
 
 - Decision 17: every Data change event has a `key`, and every model has a primary key.
