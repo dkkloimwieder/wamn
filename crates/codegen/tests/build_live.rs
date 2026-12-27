@@ -542,36 +542,44 @@ async fn read_tables_expand_views_and_omit_external_functions() -> anyhow::Resul
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn external_casts_and_domain_checks_omit_read_tables() -> anyhow::Result<()> {
+async fn read_tables_keep_history_names_and_omit_nested_external_operators() -> anyhow::Result<()> {
     let server = wamn_test_infrastructure::containers::start_postgres().await?;
-    let database = server.create_database("coercions").await?;
-    for sql in [
-        "CREATE TYPE inventory.label AS ENUM ('a');
-         CREATE FUNCTION inventory.label_number(inventory.label) RETURNS integer LANGUAGE sql AS 'SELECT 1';
-         CREATE CAST (inventory.label AS integer) WITH FUNCTION inventory.label_number(inventory.label) AS IMPLICIT;",
-        "CREATE FUNCTION inventory.valid_label(text) RETURNS boolean LANGUAGE sql AS 'SELECT true';
-         CREATE DOMAIN inventory.label AS text CHECK (inventory.valid_label(VALUE));",
+    let database = server.create_database("read_views").await?;
+    let workspace = projection_view_workspace("read-views");
+    let package = fixture_package(&workspace);
+    fs::write(
+        package.join("migrations/9999_views.sql"),
         "CREATE OPERATOR inventory.=== (FUNCTION = pg_catalog.texteq, LEFTARG = text, RIGHTARG = text);
-         CREATE DOMAIN inventory.label AS text CHECK (VALUE OPERATOR(inventory.===) 'a');",
-    ] {
-        let workspace = projection_view_workspace("coercions");
-        let package = fixture_package(&workspace);
-        let migration = package.join("migrations/0001_initial.sql");
-        let initial = fs::read_to_string(&migration)?;
-        fs::write(migration, format!("{initial}\n{sql}\n"))?;
-        let manifest = build(
-            &package,
-            &workspace.path().join("target/wamn"),
-            database.as_str(),
-        )
-        .await?;
-        let operations = manifest["compiled_operations"].as_object().unwrap();
-        assert!(operations.contains_key("widget.list"));
-        for operation in operations.values() {
-            let metadata = operation["operation"].as_object().unwrap();
-            assert!(!metadata.contains_key("read_tables"));
-        }
-    }
+         ALTER VIEW inventory.widget_screen RENAME TO widget_source;
+         CREATE VIEW inventory.filtered_widget AS SELECT * FROM inventory.widget_source
+             WHERE code OPERATOR(inventory.===) 'a';
+         CREATE VIEW inventory.widget_screen AS SELECT * FROM inventory.filtered_widget;",
+    )?;
+    fs::write(
+        package.join("query/widget_maker/list/list.sql"),
+        "SELECT id, name FROM widget_maker WHERE EXISTS (SELECT FROM widget_history) ORDER BY name;",
+    )?;
+    let manifest = build(
+        &package,
+        &workspace.path().join("target/wamn"),
+        database.as_str(),
+    )
+    .await?;
+    let operations = &manifest["compiled_operations"];
+    assert!(
+        operations["widget.list"]["operation"]
+            .as_object()
+            .unwrap()
+            .get("read_tables")
+            .is_none()
+    );
+    assert_eq!(
+        operations["widget_maker.list"]["operation"]["read_tables"],
+        serde_json::json!([
+            {"schema":"inventory","table":"widget_history"},
+            {"schema":"inventory","table":"widget_maker"}
+        ])
+    );
     Ok(())
 }
 

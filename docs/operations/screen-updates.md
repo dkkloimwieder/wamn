@@ -49,9 +49,13 @@ Its `read-models` array lists captured package and model pairs, including those 
 Platform tables do not count.
 A change to any listed model can trigger a read.
 
-Deploy omits the field if the query reads an uncaptured table, reads generated history or has no captured table.
-It also omits the field for a query with its own connection or a table protected by a row security policy.
-An unknown function or any other dependency that deploy cannot resolve has the same effect.
+The build knows only the SQL that the package declares.
+It follows views to their base tables.
+Deploy counts a history table as its logged model, even when a base package owns it.
+The same capture rules apply to queries with a `changes` part.
+
+Deploy omits `read-models` if a query reads an uncaptured application table or no captured table.
+It also omits the field if the query uses its own connection or a statement or view calls a function or operator outside `pg_catalog`.
 The runtime reads these queries every 10 seconds while the tab is visible.
 
 ## Check a screen that does not update

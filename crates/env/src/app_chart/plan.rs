@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, ensure};
@@ -9,6 +10,7 @@ use wamn_component_policy::{ComponentDescriptor, PackageManifest};
 use wamn_oci_reference::{ComponentArtifactBase, ComponentArtifactReferenceError};
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::manifest::deploy::PublishedComponent;
+use wamn_package::record_history::history_table_name;
 use wamn_package::{ComponentConnectionType, OperationType, PackageName};
 use wamn_package::{changes::ChangesTable, manifest::source_name::SourceName};
 use wamn_registry::configuration::Client;
@@ -92,10 +94,16 @@ pub fn roles(
     let mut captured = BTreeMap::new();
     for (package, manifest) in package_manifests {
         for (name, model) in wamn_package::package_schema::captured_models(manifest) {
-            captured
-                .entry((model.schema.as_str(), model.table.as_str()))
-                .and_modify(|owner| *owner = None)
-                .or_insert(Some((package, name)));
+            let table = model.table.as_str();
+            let history = model
+                .log_retention()
+                .map(|_| Cow::Owned(history_table_name(table)));
+            for name_in_db in std::iter::once(Cow::Borrowed(table)).chain(history) {
+                captured
+                    .entry((model.schema.as_str(), name_in_db))
+                    .and_modify(|owner| *owner = None)
+                    .or_insert(Some((package, name)));
+            }
         }
     }
     let mut typed_operations = BTreeSet::new();
@@ -320,7 +328,8 @@ fn app_connection(
     }
 }
 
-type CapturedModels<'a> = BTreeMap<(&'a str, &'a str), Option<(&'a PackageName, &'a SourceName)>>;
+type CapturedModels<'a> =
+    BTreeMap<(&'a str, Cow<'a, str>), Option<(&'a PackageName, &'a SourceName)>>;
 
 struct ReadSources<'a> {
     captured: &'a CapturedModels<'a>,
@@ -344,7 +353,7 @@ impl ReadSources<'_> {
             }
             let (package, model) = self
                 .captured
-                .get(&(table.schema.as_str(), table.table.as_str()))?
+                .get(&(table.schema.as_str(), Cow::Borrowed(table.table.as_str())))?
                 .as_ref()
                 .copied()?;
             models.insert(ReadModel {
@@ -837,6 +846,7 @@ mod tests {
             let base = serde_json::from_value(json!({
                 "package":{"id":id,"version":"1.0.0"}, "connections":{},
                 "models":{"item":{"schema":"shop","table":table,"owner":id,
+                    "audit_log":{"columns":[],"retention":"P30D"},
                     "default_sort":{"field":"id","direction":"ascending"},"operations":{}}},
                 "components":{(id):{}}, "deploy":{"routes":{},"components":{(id):member}},
                 "compiled_operations":read(&export, &[table])
@@ -844,21 +854,46 @@ mod tests {
             .unwrap();
             packages.insert(package, base);
         }
-        assert_eq!(
-            config(&packages)["read-models"],
-            json!([
-                {"package":"store_base","model":"item"},
-                {"package":"store_core","model":"item"}
-            ])
-        );
+        let expected = json!([
+            {"package":"store_base","model":"item"},
+            {"package":"store_core","model":"item"}
+        ]);
+        let check_capture = |packages: &mut BTreeMap<PackageName, PackageManifest>| {
+            for cdc in [None, Some(wamn_package::manifest::CdcDisposition::Excluded)] {
+                packages
+                    .get_mut("store_core")
+                    .unwrap()
+                    .models
+                    .get_mut("item")
+                    .unwrap()
+                    .cdc = cdc;
+                let operation = config(packages);
+                assert_eq!(
+                    operation.get("read-models"),
+                    cdc.is_none().then_some(&expected)
+                );
+            }
+        };
+        check_capture(&mut packages);
+
+        // The overlay reads one base's history. The other read comes through composition.
         packages
-            .get_mut("store_core")
+            .get_mut("source_fixture")
             .unwrap()
-            .models
-            .get_mut("item")
-            .unwrap()
-            .cdc = Some(wamn_package::manifest::CdcDisposition::Excluded);
-        assert!(config(&packages).get("read-models").is_none());
+            .compiled_operations =
+            serde_json::from_value(read(OPERATION, &["items_history"])).unwrap();
+        for (package, tables) in [
+            ("store_base", &[][..]),
+            ("store_core", &["prices_history"][..]),
+        ] {
+            let base = packages.get_mut(package).unwrap();
+            let export = base.compiled_operations["item.get"]
+                .operation
+                .operation
+                .as_str();
+            base.compiled_operations = serde_json::from_value(read(export, tables)).unwrap();
+        }
+        check_capture(&mut packages);
     }
 
     #[test]

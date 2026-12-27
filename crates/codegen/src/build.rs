@@ -505,7 +505,7 @@ async fn generate_live(
         let manifest = apply_statement_types(authored.clone(), &described)?;
         let catalog = introspect_with_manifest(url, &manifest, &sql).await?;
         let evidence = Evidence {
-            reads: crate::read_tables::ReadCatalog::load(url).await?,
+            reads: crate::read_tables::ReadCatalog::default(),
             inputs: input,
             postgres,
             catalog,
@@ -562,6 +562,7 @@ async fn generate_from_evidence(
     let input = GenerationInput::new(catalog, &authored_sql, &verdicts);
     let corpus = crate::generate::sql_corpus(&input, &manifest)?;
     if let Some(url) = live {
+        evidence.reads = crate::read_tables::ReadCatalog::load(url, &corpus).await?;
         let remaining = corpus
             .statements
             .iter()
@@ -606,8 +607,7 @@ async fn generate_from_evidence(
         }) {
             description.operation.read_tables = evidence.reads.tables(
                 catalog,
-                &corpus,
-                description,
+                &description.operation,
                 model.filter(|_| custom.is_none()),
             );
         }

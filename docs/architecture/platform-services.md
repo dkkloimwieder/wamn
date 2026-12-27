@@ -324,6 +324,15 @@ The [components page](components.md#shared-label-renderer) describes its composi
 
 ## Screen updates
 
+The build derives `read_tables` from declared SQL and resolves nested views to their base tables.
+It keeps physical table names, including history tables.
+The build omits `read_tables` for queries with their own connection.
+It also omits the field when a statement or any view it uses calls a function or operator outside `pg_catalog`.
+For unqualified calls, a matching name outside `pg_catalog` is enough to exclude a statement.
+Deploy matches each history table to its logged model across all packages, including bases.
+This also covers queries with `changes`.
+Deploy sets `read-models` only if capture covers every application table and at least one model.
+
 After a commit, PostgreSQL change capture publishes a Data change event to JetStream.
 The host matches the package and model in the event subject against each query's `read-models` in `wamn.app`.
 A match means the result may have changed, even if the changed row falls outside the screen's filters.
