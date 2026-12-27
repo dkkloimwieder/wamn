@@ -874,7 +874,7 @@ mod tests {
         let (mut manifest, manifests) = package_with_bases(&[("base_package", "base_schema", &[])]);
         manifest.models.clear();
         manifest.custom_operations = serde_json::from_value(serde_json::json!({"item.observe": {
-            "type": "event_handler", "visibility": "private", "input": {"fields": []},
+            "type": "event_handler", "transaction": "explicit_per_input", "visibility": "private", "input": {"fields": []},
             "role": "admin", "topics": ["base_package.wamn.cdc.item.insert"]
         }}))
         .unwrap();

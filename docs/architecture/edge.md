@@ -128,7 +128,7 @@ With store and forward, the edge commits each message to `pending_request` befor
 If the store is full or the commit fails, `publish` returns `unavailable`.
 One sender sends all topic messages. It selects them in the same order as the sender of an [HTTP connection](#http-connections).
 Each attempt has the same message ID, depth and trace. The edge deletes the message only after the acknowledgement.
-If an acknowledgement is lost, the topic stream can store the message twice. A [handler with SQL](platform-services.md#data-change-handlers) commits once for each message ID.
+If an acknowledgement is lost, the topic stream can store the message twice. A [handler with a transaction](platform-services.md#data-change-handlers) commits once for each message ID.
 
 A stored message can arrive late and out of order, so the app puts the capture time in the body.
 

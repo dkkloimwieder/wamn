@@ -122,6 +122,7 @@ schema Projection[name: str](CustomOperation):
 
 schema EventHandler[name: str](CustomOperation):
     type = "event_handler"
+    transaction = "explicit_per_input"
     visibility = "private"
     permission = None
     connection = "postgres" if statements else None

@@ -139,7 +139,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handlers_use_a_host_transaction_only_with_sql() {
+    fn handlers_use_the_declared_transaction() {
         let mut manifest = overlay_manifest();
         let selected = expected_operation_contracts(&manifest)
             .unwrap()
@@ -153,6 +153,17 @@ mod tests {
         handler.statements.clear();
         handler.relations.clear();
         handler.connection = None;
+        assert!(
+            host_transaction_exports(&manifest, &selected)
+                .unwrap()
+                .contains(&export)
+        );
+        manifest
+            .custom_operations
+            .values_mut()
+            .next()
+            .unwrap()
+            .transaction = None;
         assert!(
             !host_transaction_exports(&manifest, &selected)
                 .unwrap()

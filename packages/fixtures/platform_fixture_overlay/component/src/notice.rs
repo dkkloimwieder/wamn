@@ -61,3 +61,49 @@ impl contract::Guest for crate::Component {
         .await)
     }
 }
+
+impl crate::exports::platform_fixture_overlay::notice::forward::Guest for crate::Component {
+    async fn run(input: crate::wamn::event::event::EventInput) -> Result<(), NodeError> {
+        let context = NodeContext {
+            graph_id: String::new(),
+            graph_version: 0,
+            node_id: input.topic,
+            delivery_id: input.message_id.clone(),
+            input_port: None,
+            occurrence: 0,
+            traceparent: None,
+            tracestate: None,
+            deadline_ms: None,
+            config: "{}".into(),
+        };
+        let item = base::RecordItem {
+            request_id: input.message_id.clone(),
+            input: Ok(base::RecordRequest {
+                idempotency_key: input.message_id,
+                topic: "platform_fixture.notice.forwarded".into(),
+                body: input.body,
+                copies: 1,
+            }),
+        };
+        let rows = base::run(context, vec![item]).await?;
+        let [
+            base::RecordOutcome {
+                outcome: Ok(row), ..
+            },
+        ] = rows.as_slice()
+        else {
+            return Err(NodeError::Terminal(ErrorDetail {
+                message: "base command failed".into(),
+                code: None,
+            }));
+        };
+        // The identity sequence advances even on rollback. Refuse the first attempt.
+        if row.id == 1 {
+            return Err(NodeError::Terminal(ErrorDetail {
+                message: "refused after the base write".into(),
+                code: None,
+            }));
+        }
+        Ok(())
+    }
+}

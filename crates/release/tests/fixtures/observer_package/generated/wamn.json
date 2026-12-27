@@ -25,6 +25,7 @@
   "custom_operations": {
     "audit.observe": {
       "type": "event_handler",
+      "transaction": "explicit_per_input",
       "visibility": "private",
       "connection": "postgres",
       "topics": ["source_fixture.wamn.cdc.item.insert"],

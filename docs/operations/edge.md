@@ -372,7 +372,7 @@ Delete permanently removes one waiting or failed request.
 
 The platform remembers a request key for 30 days.
 If the platform stored a write but its answer was lost, delivery after 30 days offline can store the write twice.
-The same limit applies to the message ID of a topic message in a handler with SQL.
+The same limit applies to the message ID of a topic message in a handler with a transaction.
 
 ## Serve the cluster web edge
 

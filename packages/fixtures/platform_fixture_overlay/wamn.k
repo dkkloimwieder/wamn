@@ -38,6 +38,10 @@ manifest.Package {
     }
     # This command calls the base command, which publishes from the composed component.
     custom_operations = {
+        "notice.forward" = manifest.EventHandler("notice.forward") {
+            topics = ["platform_fixture.request.record"]
+            role = "admin"
+        }
         "notice.record" = manifest.Command("notice.record") {
             connection = None
             idempotent_by = "claim"
