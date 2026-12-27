@@ -120,14 +120,7 @@ async fn run(
     loop {
         let frame = tokio::select! {
             biased;
-            _ = stopped.wait_for(|stopped| *stopped) => {
-                frames.close();
-                let waiting = frames.len();
-                if waiting > 0 {
-                    tracing::warn!(%attachment, waiting, "the stop loses the waiting frames");
-                }
-                return;
-            }
+            _ = stopped.wait_for(|stopped| *stopped) => break,
             frame = frames.recv() => frame,
         };
         let Some(frame) = frame else {
@@ -149,5 +142,14 @@ async fn run(
             failed.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(%request_id, %error, "device call failed");
         }
+    }
+
+    frames.close();
+    let mut waiting = 0usize;
+    while frames.recv().await.is_some() {
+        waiting += 1;
+    }
+    if waiting > 0 {
+        tracing::warn!(%attachment, waiting, "the stop loses the waiting frames");
     }
 }

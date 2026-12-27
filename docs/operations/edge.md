@@ -297,6 +297,7 @@ The body is JSON with the trimmed `frame` and `captured_at`.
 
 The edge keeps reading the serial port while a call runs. New frames wait in a queue in memory, and the loop calls the operation for each frame in order.
 The queue holds at most `device.max_waiting_frames` frames.
+A full queue can use about `max_waiting_frames` times `max_frame` bytes of memory. Choose both limits to fit the memory available on the device.
 
 The edge drops these frames and counts each one in `dropped_frames`:
 

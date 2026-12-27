@@ -27,7 +27,7 @@ use crate::config::SerialConfig;
 /// reader looks whether the loop still wants frames.
 const READ_WAIT_DECISECONDS: u8 = 1;
 
-/// The text of one frame, and the time when the reader read its newline.
+/// The frame text and the time the read containing its newline finished.
 #[derive(Debug)]
 pub struct CapturedFrame {
     pub text: String,
@@ -107,6 +107,7 @@ fn read_frames(
                 return;
             }
         };
+        let captured_at = Utc::now();
         for &byte in &buffer[..read] {
             if byte != b'\n' {
                 if frame.len() == max_frame {
@@ -122,10 +123,7 @@ fn read_frames(
                 frame_text(&frame)
             };
             match text {
-                Ok(text) => match frames.try_send(CapturedFrame {
-                    text,
-                    captured_at: Utc::now(),
-                }) {
+                Ok(text) => match frames.try_send(CapturedFrame { text, captured_at }) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => {
                         drop_frame(dropped, &mut full_logged, "the queue is full");
