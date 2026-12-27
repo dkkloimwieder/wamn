@@ -1612,6 +1612,7 @@ The edge reads `s3://wamn-web` with the keys from `hosts/wamn-object-store`.
 
 The app HTTP Service carries native files, workflows, and other application calls.
 Web translates `/<project>/<app>/api/files` and `/<project>/<app>/api/flow` to the host paths `/api/<app>/files` and `/api/<app>/flow`.
+Web forwards [screen updates](screen-updates.md) from `/<project>/<app>/api/updates` to `/api/<app>/updates`.
 Web forwards `HEAD /<project>/<app>/api/health` to `/api/health` on the app Service.
 Use `https://<host>/<project>/<app>/api` as the base URL for the app OpenAPI paths.
 The browser app loads its assets and configuration from the mount.

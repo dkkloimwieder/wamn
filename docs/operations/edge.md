@@ -415,6 +415,17 @@ A connection keeps its place in the limit while it is open, idle keep-alive time
 The reason for the default is memory. One idle connection measured 18 KiB, and a proxied request adds its upstream connection. 1024 connections take about 40 MiB of the 128 MiB edge memory limit. The rest holds the route table and the short-lived refused connections of a burst.
 If you raise the limit, raise `edge.resources.limits.memory` by about 40 KiB for each added connection.
 
+Each web process allows 512 concurrent [screen update streams](screen-updates.md) by default.
+Set `edge.maxStreams` to a positive integer to change the limit.
+The chart writes `max_streams` to `web.json` only when configured.
+Excess requests receive HTTP 503 before reaching the host.
+Streams also count toward the connection limit.
+The 60-second proxy deadline covers response headers.
+Web forwards events as they arrive without buffering or a response body deadline.
+A load balancer in front of web can end a stream earlier.
+Google's default timeout is 30 seconds (`wamn-vz7sy`).
+The browser runtime then opens a new stream.
+
 Set `edge.replicas` in the platform Helm values to change the edge pod count. The default is 1.
 The chart spreads the edge pods evenly over the nodes that they can use, with a skew of at most one pod. The spread does not count tainted database and host nodes. When the pod count equals the node count, each node holds one edge pod.
 With more than one pod, a rollout removes one old pod before it adds a new pod, so the new pod goes to the free node. With one pod, a rollout adds the new pod first.

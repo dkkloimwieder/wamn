@@ -322,6 +322,44 @@ Repeated delivery overwrites that same object and does not invent another key.
 Its asynchronous import requires the asynchronous node export.
 The [components page](components.md#shared-label-renderer) describes its composition with label rendering.
 
+## Screen updates
+
+After a commit, PostgreSQL change capture publishes a Data change event to JetStream.
+The host matches the package and model in the event subject against each query's `read-models` in `wamn.app`.
+A match means the result may have changed, even if the changed row falls outside the screen's filters.
+The host sends only query references.
+The browser reads those queries again on their normal routes, where the server applies joins and permissions.
+
+The native route is `GET /api/<app>/updates?query=<reference>&query=<reference>`.
+Applications cannot register routes under this prefix.
+The host accepts up to 64 public read references and an encoded query string of at most 8 KiB.
+It checks sign-in as for native file requests and returns HTTP 403 if the caller lacks permission for any requested query.
+It repeats both checks every 30 seconds using the [sign-in cache](execution.md#auth-memory).
+A revoked grant can still pass a check until its cached entry expires.
+
+The host sends server-sent events with JSON arrays of operation references.
+
+- `ready` lists the queries the host can follow once the subscription is active.
+  An empty list needs no subscription.
+- `changed` lists queries that read a changed model.
+  The host reports each query at most once per second.
+  It combines changes during that second and keeps the last change pending until it can report it.
+- A comment line starting with `:` keeps the connection active every 15 seconds.
+
+All apps on a host pod share one JetStream consumer per project with followed queries.
+Each such pod uses one more consumer against the default limit of 2,000 on the project's Data change stream.
+The host uses its workflow login and requests only headers from new messages, without acknowledgements.
+This works with either retention setting.
+The first subscription creates the consumer and the host requests deletion after the last subscription ends.
+JetStream expires the consumer after 30 seconds of inactivity if the pod dies.
+
+A change can trigger more than one notification.
+If the host cannot deliver a pending notification, it ends the affected stream.
+This includes a slow reader, a failed consumer, a gap in delivery or a lost NATS connection.
+A failed sign-in or permission check and removal of the app binding also end the stream.
+A host stop ends streams immediately without waiting for browsers.
+On every `ready`, the [browser runtime](../operations/screen-updates.md) reads all registered queries again to catch changes during a disconnect.
+
 ## Events
 
 PostgreSQL change capture publishes the [event contract](../../crates/event/src/lib.rs).

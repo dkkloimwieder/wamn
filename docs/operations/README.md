@@ -3,6 +3,7 @@
 These pages contain current commands and their prerequisites. Start with the development loop for an edit, then select building, tests, or deployment. Architecture owns behavior, and testing owns the meaning of results.
 
 - [development-loop.md](development-loop.md): watch source, publish artifacts, and deploy on `kind`.
+- [Follow a query from a screen](screen-updates.md) and check why a screen has stopped updating.
 - [building.md](building.md): pinned toolchains, native programs, guests, and artifact comparisons.
 - [running-tests.md](running-tests.md): test selection, database isolation, generation, results, and cleanup.
 - Test how the queue recovers after a host stops. [Deployed queue recovery on wamn-dev](running-tests.md#deployed-queue-recovery-on-wamn-dev)
