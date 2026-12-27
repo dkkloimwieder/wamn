@@ -188,6 +188,7 @@ fn provided(import: &str) -> bool {
             interface,
             "wamn:node/types"
                 | "wamn:log/logging"
+                | "wamn:topic/publisher"
                 | "wasi:logging/logging"
                 | "wasi:io/error"
                 | "wasi:io/poll"
@@ -251,12 +252,4 @@ fn permissions(manifest: &PackageManifest, path: &Path) -> Result<EdgeGrants> {
         grants.roles.insert(role, permissions);
     }
     Ok(grants)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_edge_does_not_provide_topics() {
-        assert!(!super::provided("wamn:topic/publisher@0.1.0"));
-    }
 }

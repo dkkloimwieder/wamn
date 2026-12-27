@@ -431,6 +431,8 @@ impl Drop for ActiveScope<'_> {
 pub struct EventInput {
     pub message_id: String,
     pub app: Option<String>,
+    /// The edge device that published a topic message, in place of `app`.
+    pub device: Option<String>,
     pub subject: String,
     pub body: String,
     /// The full name of the received topic, without wildcards.
@@ -506,6 +508,10 @@ impl GuestCall for HandlerInvocation {
                 (
                     "app".into(),
                     Val::Option(input.app.map(|app| Box::new(Val::String(app)))),
+                ),
+                (
+                    "device".into(),
+                    Val::Option(input.device.map(|device| Box::new(Val::String(device)))),
                 ),
                 ("subject".into(), Val::String(input.subject)),
                 ("body".into(), Val::String(input.body)),

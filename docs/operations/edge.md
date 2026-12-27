@@ -22,20 +22,13 @@ operator:
 A package declares no roles, so the command accepts every canonical role name. It cannot know which role the device configuration uses.
 If the bundle does not have the role of `platform.role`, the edge logs one error at start. If it does not have the role of `device.role`, the edge refuses the operation of the serial loop.
 Use canonical role names and local operation names. The command writes the full versioned references to `grants.json`.
-It builds and checks the package offline without a registry or database. The edge cannot run SQL, base packages or components that import interfaces it does not provide.
+It builds and checks the package offline without a registry or database. It refuses SQL, base packages, event handlers, `edge_connections` and imports that the edge does not provide.
 Choose a new directory under an existing parent. The command prints the directory on the first line and the SHA-256 digest of `edge-release.json` on the second.
 
 Copy the whole directory to the device, including `manifest.json`, `grants.json`, `edge-release.json` and every `.wasm` file.
 Set `release.dir` to the installed directory and `release.digest` to the second line, including `sha256:`. Restart the edge to load the bundle.
 
 ## Serve
-
-The edge accepts [bundle format 4](../architecture/components.md#edge-bundle) and SQLite schema 4. Neither has an in-place upgrade.
-
-1. Stop new work. Use the old binary to [drain stored requests](#manage-stored-requests). Resolve failed requests and check outstanding commands.
-2. Stop the old binary. Keep the old store for reference and choose a new, unused `store.db` path. A fresh store has no record of earlier commands.
-3. Install a format 4 bundle. Set `release.dir` and pin the SHA-256 digest of its `edge-release.json` in `release.digest`.
-4. Remove the entire `[http]` section. Configure [platform calls](#call-a-device) if needed. Start the new binary and [check status](#read-the-status-of-a-running-edge).
 
 Copy [edge.example.toml](../../services/edge/edge.example.toml) and set the release, device and platform addresses.
 Run the edge with a configuration file.
@@ -49,6 +42,23 @@ The edge derives `project_env_key` as `<org>--<env>--<project>`.
 Send SIGINT or SIGTERM to stop the edge. It lets active calls finish.
 It answers waiting calls with 503 `device-busy` if their deadlines have not passed.
 
+## Upgrade
+
+The edge accepts [bundle format 4](../architecture/components.md#edge-bundle) and SQLite schema 5. Neither has an in-place upgrade.
+The edge refuses to start with a store of an older schema. The `requests` commands refuse it too.
+Follow this order. The platform comes first for these reasons:
+
+- An older identity service signs only logins that the new edge refuses.
+- An older host sends no depth, so the new edge answers its calls with 400 `invalid-header`.
+- An older host cannot read a message that names a device, so it ends the delivery of that message.
+
+1. [Upgrade the platform](queued-automation.md#upgrade-data-change-workflows), with the identity service and the hosts. Then build and deploy each package with a handler again.
+2. On the device, stop new work. Use the old binary to send the [stored requests](#manage-stored-requests), because the new binary cannot send them. Resolve failed requests and outstanding commands.
+3. Stop the old binary. Keep the old store for reference and choose a new, unused `store.db` path. A new store has no record of earlier commands.
+4. If you use `[platform]`, [create the device login again](#connect-to-the-platform) and install both files.
+5. If the bundle has an older format, install a format 4 bundle. Set `release.dir` and pin the SHA-256 digest of its `edge-release.json` in `release.digest`.
+6. If the configuration has an `[http]` section, remove it. Configure [platform calls](#call-a-device) if needed. Start the new binary and [read its status](#read-the-status-of-a-running-edge).
+
 ## Settings
 
 Omit `[device]` to run without the serial loop.
@@ -57,6 +67,7 @@ The edge opens this port at startup. Keep the loop connection out of `wamn.k` an
 Add one `[connection.<name>]` section per connection declared in `wamn.k`.
 Connection names must match `^[a-z][a-z0-9-]{0,62}$`.
 Keep settings for a removed connection until its requests drain.
+Keep `platform.store_and_forward` on until the stored topic messages drain. Without it, they stay in the store and the edge does not send them.
 The edge refuses to start if a declaration lacks settings.
 
 | Setting | Default | Meaning |
@@ -66,8 +77,8 @@ The edge refuses to start if a declaration lacks settings.
 | `target.env` | Required | Environment name |
 | `release.dir` | Required | Directory of the release bundle |
 | `release.digest` | Required | Pinned SHA-256 digest of `edge-release.json` |
-| `store.db` | Required | SQLite file for command claims and outgoing writes |
-| `store.max_bytes` | `1073741824` | Maximum bytes in SQLite pages in use after saving a request |
+| `store.db` | Required | SQLite file for command claims, outgoing writes and topic messages |
+| `store.max_bytes` | `1073741824` | Maximum bytes in SQLite pages in use after saving a request or topic message |
 | `store.when_full` | `"refuse_new"` | Refuse the write or use `"delete_oldest"` |
 | `device.attachment` | Required with device | Write attachment without an idempotency key field |
 | `device.principal` | Required with device | Local caller ID |
@@ -77,7 +88,12 @@ The edge refuses to start if a declaration lacks settings.
 | `platform.url` | Required with platform | `wss://wamn-nats.<platform domain>:443`. Use only `wss`, a host and an optional port |
 | `platform.creds_file` | Required with platform | NATS credentials file. Only its owner can have access: mode `0400` or `0600` |
 | `platform.ca_file` | System roots only | Optional PEM file of additional trusted certificates |
-| `platform.max_reconnect_wait_seconds` | `60` | Maximum delay between attempts to connect to NATS. Use a positive number |
+| `platform.max_reconnect_wait_seconds` | `60` | Longest delay between attempts to connect to NATS, and before the next attempt to send stored messages while the platform does not answer |
+| `platform.store_and_forward` | `false` | Save each topic message and send it in the background |
+| `platform.max_attempts` | `20` | Counted attempts before a topic message fails |
+| `platform.retry_wait_seconds` | `5` | First delay before the next attempt |
+| `platform.max_retry_wait_seconds` | `900` | Longest delay for one topic message after a refusal |
+| `platform.timeout_seconds` | `5` | Time allowed for one attempt to send a stored message |
 | `connection.<name>.type` | Required | `"http"`, `"tcp"` or `"serial"`. The loop requires `"serial"` |
 | `connection.<name>.address` | Required for TCP | Host name or IP address and nonzero port. Enclose IPv6 addresses in brackets |
 | `connection.<name>.path` | Required for serial | Serial device path |
@@ -93,9 +109,9 @@ The edge refuses to start if a declaration lacks settings.
 | `connection.<name>.max_reconnect_wait_seconds` | `60` | Longest delay while the connection is down |
 | `connection.<name>.timeout_seconds` | `70` | Time allowed for one background send |
 
-Use the last five settings only with `store_and_forward = true`.
-They and `max_bytes` must be positive. Neither maximum wait can be shorter than the first delay.
-Keep `timeout_seconds` above 60. The platform allows 30 seconds for a call and its web service answers within 60 seconds.
+Use `max_attempts` and the settings that end in `_seconds` only with `store_and_forward = true` in the same section. The exception is `platform.max_reconnect_wait_seconds`, which always applies.
+These settings and `max_bytes` must be positive. With store and forward, neither maximum wait can be shorter than the first delay.
+Keep `timeout_seconds` of an HTTP connection above 60. The platform allows 30 seconds for a call and its web service answers within 60 seconds.
 A shorter wait can make a slow request look like a lost connection, blocking other requests on that connection.
 
 For a local container, set `url` to its address, for example `http://127.0.0.1:9000/api`.
@@ -131,6 +147,10 @@ Before they expire, run `create` again with the same name and a new output direc
 A second successful `create` invalidates the previous token and key.
 Install both new files and restart the edge. The edge reads the credentials file only at startup.
 
+The edge refuses to start if the login belongs to another organization, environment or project than `[target]`.
+It also refuses a login from an earlier version. The error tells you to run `wamn edge-device create` again.
+Stored topic messages go out under the device name of the current login. Before you give the device the login of another device, let the [stored messages](#manage-stored-requests) drain.
+
 To grant or remove access without rotating credentials, run the appropriate command as a project admin.
 The change applies on the next call without a deploy. Remove grants before reusing an app name.
 
@@ -154,7 +174,7 @@ NATS disconnects an old key at once.
 
 ### NATS connection
 
-Omit `[platform]` to run without a NATS connection.
+If no component publishes topic messages, you can omit `[platform]` to run without a NATS connection.
 The `[connection.platform]` section in the example configures HTTP separately.
 The edge uses the first address that DNS returns for the host name.
 The edge tries to connect to NATS immediately. After a failure it waits one second.
@@ -184,7 +204,6 @@ Three permissions control a call.
 | May this app use this device? | Project admin | [Allow the app](#connect-to-the-platform) with `wamn edge-device allow-app` in the same project and environment. |
 | May the platform run this operation on the device? | Device operator | Set `platform.role` to a role that grants the operation in the bundle's `grants.json`. Restart the edge. Without this setting the edge receives no calls. |
 
-With `platform.role` set, the edge refuses to start unless the credentials match the organization, environment and project in `[target]`.
 If the role is missing from `grants.json`, the edge logs one error naming the role, starts and continues to send readings.
 
 The roles passed to `create --role` govern the service user's access to the platform.
@@ -213,7 +232,7 @@ Only one machine receives each call, but two machines with the same login have s
 A repeat on another machine or after expiry can run the command again.
 
 If the command fails before sending or saving anything, the edge releases the key. Fix the cause and retry with the same key.
-If it fails after writing any device byte or sending or saving an HTTP request other than GET, HEAD or OPTIONS, the edge stores `outcome-unknown`.
+If it fails after writing any device byte, sending or saving an HTTP request other than GET, HEAD or OPTIONS, or [publishing a topic message](../architecture/edge.md#topic-messages), the edge stores `outcome-unknown`.
 Repeating that key in the same store returns the error without running the command.
 An interrupted command can also return `in-progress` for 30 seconds and then `outcome-unknown`.
 
@@ -260,6 +279,19 @@ Use paths relative to the base URL, starting with one slash. Leave authorization
 Read-only connections allow GET, HEAD and OPTIONS. These methods always run directly.
 Store and forward saves POST, PUT, PATCH and DELETE. Each body must be a nonempty JSON list with a nonempty string `request_id` per element. Request IDs must be unique within the list.
 
+## Publish a reading
+
+The command `reading.publish` of the [device application](../../packages/fixtures/edge_device/README.md) publishes each frame as a [topic message](../architecture/edge.md#topic-messages).
+
+1. [Connect to the platform](#connect-to-the-platform) and configure `[platform]`.
+2. Set `device.attachment` to `reading-publish-http`.
+   Make sure that the role in `device.role` has `reading.publish` in the [grants file](#build-and-install-a-bundle) of the bundle.
+3. To keep messages while the platform is not available, set `store_and_forward = true` in `[platform]`.
+4. In a package of the project, add a [topic handler](../architecture/platform-services.md#topic-handlers) for `edge_device.reading.captured`.
+
+The body is JSON with the trimmed `frame` and `captured_at`.
+`captured_at` is the time when the device loop takes the frame, after the call for the previous frame ends. If a call is slow, this time is later than the arrival of the frame at the port.
+
 ## Read the status of a running edge
 
 ```bash
@@ -275,6 +307,9 @@ With `[platform]`, check `platform.up` for the current NATS connection state.
 `platform.last_success` gives the time when the connection last came up.
 `platform.last_error` gives the latest cause of failure. The edge clears it when it connects.
 
+For stored topic messages, `platform.topics` gives `waiting`, `oldest`, `failed` and `lost`. They have the same meaning as for an HTTP connection.
+[Stored messages](../architecture/edge.md#stored-messages) explains which results count as attempts.
+
 For HTTP connections, check these fields.
 
 - **Down**. The connection down warning and `last_error` include the cause, up to 1 KiB. Check the network, URL, CA and token permissions. Replace an expired token without restarting.
@@ -286,7 +321,7 @@ For HTTP connections, check these fields.
   A 2xx response must contain a value for every request ID. Other complete answers except HTTP 401 count as attempts.
   The delay for that request doubles up to the retry limit.
 - **Failed**. Inspect failed requests below. Correct the cause before retrying. If a connection has no sender, restore its settings and restart.
-- **Lost**. `lost` counts requests deleted or refused because the store was full. The edge logs the first deletion and first refusal for each connection. Increase `max_bytes` or restore connectivity. Recover lost readings from the source if possible.
+- **Lost**. `lost` counts requests deleted or refused because the store was full. The edge logs the first deletion and first refusal for each connection and for the topic messages. Increase `max_bytes` or restore connectivity. Recover lost readings from the source if possible.
 
 After inserting a request, the edge multiplies the number of used SQLite pages by the page size to check the limit.
 With `refuse_new`, the application gets an error. With `delete_oldest`, the edge deletes failed requests first, oldest first, then other requests in age order.
@@ -305,11 +340,13 @@ wamn-edge requests delete 42
 ```
 
 Use the row ID from the list. The columns show ID, connection, method, path, creation time, attempts, next attempt and last error.
+For a topic message, the connection is empty, the method is `publish` and the path is the topic. The list never shows a body.
 Retry resets the attempt count for one failed request or all failed requests. Restart the edge to send them.
 Delete permanently removes one waiting or failed request.
 
 The platform remembers a request key for 30 days.
 If the platform stored a write but its answer was lost, delivery after 30 days offline can store the write twice.
+The same limit applies to the message ID of a topic message in a handler with SQL.
 
 ## Serve the cluster web edge
 

@@ -35,7 +35,7 @@ async fn execute(args: &[String], store: &EdgeStore) -> anyhow::Result<String> {
                 _ => bail!(USAGE),
             };
             let rows = sqlx::query(
-                "SELECT id,connection,method,path,created_at,attempts,next_attempt_at,
+                "SELECT id,coalesce(connection,''),method,path,created_at,attempts,next_attempt_at,
                         coalesce(last_error,'')
                  FROM pending_request WHERE failed=1 OR NOT ? ORDER BY id",
             )

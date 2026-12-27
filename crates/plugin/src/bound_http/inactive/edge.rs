@@ -154,6 +154,8 @@ async fn device_permission_and_delivery() -> anyhow::Result<()> {
         );
         Ok(())
     };
+    http.scopes
+        .update::<crate::scope_registry::Authority, _>("scope", |record| record.depth = 3);
     let call = || request("7-printer");
     let mut calls = device.subscribe(subject).await?;
     device.flush().await?;
@@ -192,6 +194,11 @@ async fn device_permission_and_delivery() -> anyhow::Result<()> {
                         .as_str()
                         .parse::<u64>()?
                         > 0
+                );
+                ensure!(
+                    headers
+                        .get(wamn_event::DEPTH_HEADER)
+                        .is_some_and(|v| v.as_str() == "3")
                 );
                 ensure!(headers.get("x-guest").is_none());
                 assert!(msg.payload == "private-input");

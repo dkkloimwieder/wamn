@@ -874,17 +874,20 @@ impl<D> PackageManifest<D> {
     }
 
     /// Whether the package declares no SQL, owned relations or base dependencies.
-    /// Commands can be stateless or use external claims. The package needs no
-    /// application schema, and an edge device can run its component.
+    /// Commands can be stateless or use external claims. Event handlers declare
+    /// no idempotence. The package needs no application schema. If it has no event
+    /// handlers, an edge device can run its component.
     pub fn declares_no_sql(&self) -> bool {
         self.models.is_empty()
             && self.internal_relations.is_empty()
             && self.base_dependencies.is_empty()
             && self.custom_operations.values().all(|operation| {
-                matches!(
-                    operation.idempotent_by,
-                    Some(CommandIdempotence::Stateless | CommandIdempotence::Claim)
-                ) && operation.connection.is_none()
+                (operation.type_ == OperationType::EventHandler
+                    || matches!(
+                        operation.idempotent_by,
+                        Some(CommandIdempotence::Stateless | CommandIdempotence::Claim)
+                    ))
+                    && operation.connection.is_none()
                     && operation.relations.is_empty()
                     && operation.statements.is_empty()
                     && !operation.begins_host_transaction()
@@ -2315,6 +2318,32 @@ mod tests {
         assert_eq!(
             parse(&document).unwrap_err().error_type(),
             super::ManifestErrorType::InvalidOperation
+        );
+    }
+
+    #[test]
+    fn a_handler_without_sql_needs_no_model() {
+        use serde_json::json;
+        let mut document = json!({
+            "package": {"id": "files", "version": "1.0.0"},
+            "models": {}, "connections": {}, "components": {"files": {}},
+            "custom_operations": {"file.changed": {
+                "type": "event_handler", "visibility": "private", "input": {"fields": []},
+                "role": "reader", "topics": ["files.shared.>"]
+            }}
+        });
+        let parse = |doc: &serde_json::Value| {
+            super::PackageManifest::<()>::from_authored_slice(&serde_json::to_vec(doc).unwrap())
+        };
+        parse(&document).unwrap();
+        let handler = &mut document["custom_operations"]["file.changed"];
+        handler["connection"] = json!("postgres");
+        handler["statements"] = json!({"change": {
+            "path": "change.sql", "fetch": "one", "row": [{"name":"id","type":"uuid"}]
+        }});
+        assert_eq!(
+            parse(&document).unwrap_err().error_type(),
+            super::ManifestErrorType::InvalidManifest
         );
     }
 

@@ -28,6 +28,7 @@ impl EdgeApp {
         release: &mut EdgeRelease,
         logger: Arc<wamn_plugin::log::Logger>,
         connections: Arc<crate::connection::Connections>,
+        topics: Option<Arc<crate::topic::Topics>>,
     ) -> anyhow::Result<Self> {
         let policy = Arc::new(EdgePolicy::new(release.components())?);
         let world = policy.world();
@@ -37,14 +38,18 @@ impl EdgeApp {
             .chain(world.exports)
             .chain(logger.world().imports)
             .chain(connections.world().imports)
+            .chain(topics.iter().flat_map(|topics| topics.world().imports))
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> = HashMap::from([
+        let mut plugins: HashMap<&'static str, Arc<dyn HostPlugin>> = HashMap::from([
             (EDGE_POLICY_ID, Arc::clone(&policy) as Arc<dyn HostPlugin>),
             (connections.id(), connections as Arc<dyn HostPlugin>),
             (logger.id(), logger as Arc<dyn HostPlugin>),
         ]);
+        if let Some(topics) = topics {
+            plugins.insert(topics.id(), topics);
+        }
         let target = release.release().target();
         let app = load_native_app(
             engine,

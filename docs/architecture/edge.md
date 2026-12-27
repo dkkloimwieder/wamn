@@ -63,13 +63,14 @@ See [device operations](../operations/edge.md) for retry limits and recovery.
 ## Platform connection
 
 With `[platform]`, the edge opens a secure WebSocket to NATS at startup.
-Startup, HTTPS requests and the device loop do not wait for NATS.
+Startup and HTTPS requests do not wait for NATS. The device loop waits for it only in a [direct publish](#direct-publish).
 The edge uses only the configured address and sends a ping every 20 seconds.
 It logs one warning with the cause when the connection goes down.
 It keeps trying to connect and logs each successful connection.
 
-The device login permits a subscription only to `edge.<org>.<env>.<project>.<device>`.
-It permits one reply within 60 seconds of each call and no other publication.
+The device login permits a subscription to `edge.<org>.<env>.<project>.<device>` and to replies under its own key-based inbox prefix.
+It permits one reply within 60 seconds of each call. Apart from replies, the device can publish only to `topic.<org>.<env>.<project>.edge_<device>.>`.
+The edge takes its device name from the login. With or without `platform.role`, the login must match `[target]`.
 With `platform.role`, the edge joins the `wamn-edge` queue group on that subject.
 If two machines use the same login, only one receives each request. A later request can reach either machine.
 Each edge runs four platform calls at once and can hold four more. A full queue returns 503 `device-busy`.
@@ -77,7 +78,7 @@ A call that expires while waiting never starts.
 
 ### Call results
 
-The host sends one NATS request. Headers carry the method, path and query, user ID, trace context and remaining time.
+The host sends one NATS request. Headers carry the method, path and query, user ID, trace context, remaining time and [depth](execution.md#workflows) of the caller.
 The payload holds the raw body. The host uses the caller ID or, if absent, the connection's service user ID.
 The edge matches the method and path in the release and checks the configured role against `grants.json`.
 It calls the operation directly with the same input checks and JSON response format as the platform routes.
@@ -95,6 +96,49 @@ The host logs the call and the reason for a refusal without recording the body.
 The host neither retries nor stores calls for an absent device.
 A request already queued in the NATS client can still leave after reconnect.
 
+## Topic messages
+
+A component publishes with [the same call](platform-services.md#publish-a-topic-message) as on the platform.
+The edge differs from the host in these points:
+
+- The message names the device and not an app.
+- A component can publish only under the name of its own package.
+- The edge has no transactions. An error that the operation returns later does not take the message back.
+- A call from the platform gives its depth to the message. A message from the device loop has depth zero.
+- If a component imports the interface and `[platform]` is missing, the edge refuses to start.
+
+The edge logs one warning with the topic and the reason for each failed `publish`. It never logs the body.
+`platform.store_and_forward` selects how the edge sends all topic messages of the device.
+
+### Direct publish
+
+By default, `publish` sends once and waits for the JetStream acknowledgement.
+It waits at most five seconds and never past the operation deadline.
+If the edge knows that NATS is disconnected, `publish` returns `unavailable` at once, and the edge does not send the message later.
+If the link stops without a close, the edge needs up to about 60 seconds to detect it.
+Until then, each publish waits up to five seconds and returns `unavailable`, but the message can still arrive later.
+
+For a [command claim](#operation-storage), a message with an acknowledgement or without an answer counts as a possible effect.
+A message that JetStream refused does not.
+
+### Stored messages
+
+With store and forward, the edge commits each message to `pending_request` before `publish` returns success. This needs no connection.
+If the store is full or the commit fails, `publish` returns `unavailable`.
+One sender sends all topic messages. It selects them in the same order as the sender of an [HTTP connection](#http-connections).
+Each attempt has the same message ID, depth and trace. The edge deletes the message only after the acknowledgement.
+If an acknowledgement is lost, the topic stream can store the message twice. A [handler with SQL](platform-services.md#data-change-handlers) commits once for each message ID.
+
+A stored message can arrive late and out of order, so the app puts the capture time in the body.
+
+| Result of an attempt | What the edge does |
+| --- | --- |
+| Disconnected, no acknowledgement or no topic stream | It counts no attempt and delays all messages. The delay ends early when NATS connects again. |
+| JetStream refuses the message | It counts one attempt and delays only this message. Later messages go first. This delay does not end early. |
+| The message is over the size limit of the server | The same as a refusal. This occurs if the edge saved the message before it knew the limit. |
+
+After `max_attempts`, the message stays in the store as failed.
+
 ## Status
 
 The edge serves `GET /status` on `status.sock` beside the database.
@@ -103,9 +147,10 @@ It sets mode `0600` before listening. It removes the socket on shutdown.
 The socket uses its own accept loop and has no TCP port.
 
 The JSON answer contains `started_at`, `device`, `platform` and `connections`.
-Without `[platform]`, `platform` is null. Otherwise it contains `up`, `last_success` and `last_error`.
+With `[platform]`, `platform` contains `up`, `last_success` and `last_error`. If the edge saves topic messages, or its store held some at start, it also contains `topics` with `waiting`, `oldest`, `failed` and `lost`.
+Without `[platform]`, `platform` contains only `topics` if the store held topic messages at start. Otherwise it is null.
 Without a device, `device` is null. Otherwise it contains `dropped_frames` and `failed_calls`.
 Each connection entry reports `up`, `waiting`, `oldest`, `failed`, `lost`, `last_success` and `last_error`.
-A full store adds each deletion and refusal to `lost` for the affected connection.
+A full store adds each deletion and refusal to `lost` for the affected connection or for the topic messages.
 The connection down warning and `last_error` include the cause, limited to 1 KiB.
 Device counts and `lost` start at zero at `started_at`. Waiting and failed counts come from SQLite.

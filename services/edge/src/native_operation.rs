@@ -26,6 +26,7 @@ pub struct OperationCall<'a> {
     /// The facts of this call that only the policy reads.
     pub facts: EdgeFacts,
     pub writes: crate::writes::Writes,
+    pub publish: crate::topic::Caller,
 }
 
 impl fmt::Debug for OperationCall<'_> {
@@ -60,6 +61,7 @@ pub async fn invoke_operation(
             input: json,
             facts: call.facts,
             writes: call.writes,
+            publish: call.publish,
             app: Arc::clone(app),
         },
     )

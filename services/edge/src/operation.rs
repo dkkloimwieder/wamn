@@ -40,6 +40,9 @@ struct AuthorizedCall {
     component: usize,
     envelope_maximum: u32,
     operation: CanonicalName,
+    read: bool,
+    /// The depth of the operation that made this call.
+    depth: u32,
     caller: Option<AuthenticatedCaller>,
 }
 
@@ -79,6 +82,7 @@ impl EdgeOperation {
         caller: Option<AuthenticatedCaller>,
         route: &ServingRoute,
         platform: bool,
+        depth: u32,
     ) -> Result<AuthorizedCall, Refusal> {
         let operation = &route.operation;
         let (component, fact) = self
@@ -107,6 +111,8 @@ impl EdgeOperation {
                 .and_then(|maximum| u32::try_from(maximum).ok())
                 .unwrap_or(wamn_package::manifest::ENVELOPE.maximum),
             operation: operation.clone(),
+            read: route.type_.is_read(),
+            depth,
             caller,
         })
     }
@@ -121,6 +127,13 @@ impl EdgeOperation {
         let deadline =
             Instant::now() + Duration::from_millis(bounded_node_deadline_ms(context.deadline_ms));
         let component = &self.release.components()[authorized.component];
+        let publish = crate::topic::Caller {
+            package: component.target.package_id.clone(),
+            read: authorized.read,
+            depth: authorized.depth,
+            traceparent: context.traceparent.clone(),
+            tracestate: context.tracestate.clone(),
+        };
         invoke_operation(
             &self.app.native,
             OperationCall {
@@ -129,6 +142,7 @@ impl EdgeOperation {
                 context,
                 input,
                 writes,
+                publish,
                 facts: EdgeFacts::entry(authorized.caller),
             },
             deadline,
@@ -147,7 +161,7 @@ impl EdgeOperation {
             .route(caller.attachment_id())
             .map_err(|error| anyhow::anyhow!("device attachment refused: {error:?}"))?;
         let authorized = self
-            .authorize(Some(caller), route, false)
+            .authorize(Some(caller), route, false, 0)
             .map_err(|error| anyhow::anyhow!("device admission refused: {error:?}"))?;
         let context = node_types::NodeContext {
             graph_id: String::new(),
@@ -243,7 +257,7 @@ impl EdgeOperation {
             Some(role.into()),
         );
         let authorized = self
-            .authorize(Some(caller), route, true)
+            .authorize(Some(caller), route, true, request.depth)
             .map_err(|_| denied())?;
         let limit = body_limit(definition);
         if request.body.len() > limit {

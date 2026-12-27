@@ -160,6 +160,15 @@ impl Sources {
     }
 }
 
+/// The event interface at the version that the host passes to a handler.
+fn event_interface() -> String {
+    let row = wamn_component_policy::PLATFORM_IMPORT_REGISTRY
+        .iter()
+        .find(|row| row.package == "wamn:event")
+        .expect("wamn:event is a platform import");
+    format!("{}/event@{}", row.package, row.version)
+}
+
 fn event_input(world: &Resolve, interface: &Interface) -> Option<Type> {
     let run = interface.functions.get("run")?;
     let [input] = run.params.as_slice() else {
@@ -183,7 +192,7 @@ fn event_input(world: &Resolve, interface: &Interface) -> Option<Type> {
     (interface.functions.len() == 1
         && matches!(run.kind, wit_parser::FunctionKind::AsyncFreestanding)
         && input.name == "input"
-        && platform(input.ty, "wamn:event/event@0.1.0", "event-input")
+        && platform(input.ty, &event_interface(), "event-input")
         && result.ok.is_none()
         && platform(result.err?, "wamn:node/types@0.2.0", "node-error"))
     .then_some(input.ty)
@@ -196,9 +205,12 @@ fn read_operation(
     operation: &mut AuthoredOperation,
 ) -> Result<Vec<String>> {
     if operation.type_ == OperationType::EventHandler {
-        let input = event_input(world, interface).context(
-            "expected run: async func(input: wamn:event/event@0.1.0.event-input) -> result<_, wamn:node/types@0.2.0.node-error>",
-        )?;
+        let input = event_input(world, interface).with_context(|| {
+            format!(
+                "expected run: async func(input: {}.event-input) -> result<_, wamn:node/types@0.2.0.node-error>",
+                event_interface()
+            )
+        })?;
         ensure!(
             operation.result.is_none() && operation.error_text.is_empty(),
             "event handlers have no result policy or business errors"
@@ -694,15 +706,18 @@ fn handler_requires_platform_types_through_aliases() {
         )
         .is_some()
     };
-    let source = r"package sample:events;
-        interface changed {
-            use wamn:event/event@0.1.0.{event-input};
-            use wamn:node/types@0.2.0.{node-error};
+    let source = format!(
+        "package sample:events;
+        interface changed {{
+            use {}.{{event-input}};
+            use wamn:node/types@0.2.0.{{node-error}};
             type message = event-input;
             type error = node-error;
             run: async func(input: message) -> result<_, error>;
-        }";
-    assert!(accepts(source));
+        }}",
+        event_interface()
+    );
+    assert!(accepts(&source));
     for (from, to) in [
         (
             "type message = event-input;",

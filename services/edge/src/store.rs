@@ -12,7 +12,7 @@ use sqlx::sqlite::{
 };
 use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const SCHEMA: &str = "
 CREATE TABLE claim (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -25,8 +25,9 @@ CREATE TABLE claim (
     UNIQUE (partition, operation, idempotency_key)
 ) STRICT;
 CREATE INDEX claim_begun_at ON claim(begun_at);
+-- A topic message has no connection. Its path is the topic.
 CREATE TABLE pending_request (
-    id INTEGER PRIMARY KEY, connection TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL,
+    id INTEGER PRIMARY KEY, connection TEXT, method TEXT NOT NULL, path TEXT NOT NULL,
     headers TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL, last_error TEXT,
     failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1))
@@ -366,6 +367,23 @@ mod tests {
         drop(reopened);
         closed.wait().await.unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_store_with_an_older_schema_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("edge.db");
+        let store = EdgeStore::open(&path).await.unwrap();
+        let older = SCHEMA_VERSION - 1;
+        sqlx::query(AssertSqlSafe(format!("PRAGMA user_version = {older}")))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let closed = store.closed();
+        drop(store);
+        closed.wait().await.unwrap();
+        let error = EdgeStore::open(&path).await.unwrap_err().to_string();
+        assert!(error.contains(&older.to_string()), "{error}");
     }
 
     #[tokio::test]

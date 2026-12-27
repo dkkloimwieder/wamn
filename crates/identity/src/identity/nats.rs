@@ -10,7 +10,7 @@ use nkeys::KeyPairType;
 use sqlx::PgConnection;
 use wamn_envelope::encryption::Envelope;
 use wamn_identity_protocol::nats::{RevokeDevice, SignDevice, SignUser, UserPurpose};
-use wamn_registry::{EnvName, OrgId};
+use wamn_registry::{DeviceName, EnvName, OrgId, name};
 
 use crate::{session_token, workload_identity};
 
@@ -221,9 +221,7 @@ where
         ),
         DeviceChange::Revoke(request) => (request.env, request.project, request.device, None),
     };
-    if !wamn_registry::identifiers::api_service_name_is_valid(&device) {
-        return Err(Error::scope_refused());
-    }
+    let device: DeviceName = device.try_into().map_err(|_| Error::scope_refused())?;
     nats_store::with_env_lock(client, issuer, (org, &env), async |client| {
         let (jwt, replacement) = if let Some((public_key, expires_at)) = &login {
             let Some(key) = nats_store::env_key(client, envelope, issuer, org, &env).await? else {
@@ -236,13 +234,16 @@ where
             }
             let permissions = nats::Permissions {
                 pub_: nats::SubjectPermission {
-                    allow: vec![],
-                    deny: vec![">".into()],
-                },
-                sub: nats::SubjectPermission {
-                    allow: vec![wamn_registry::name::edge_device_subject(
+                    allow: vec![wamn_event::device_topic_filter(
                         org, &project, &env, &device,
                     )],
+                    deny: vec![],
+                },
+                sub: nats::SubjectPermission {
+                    allow: vec![
+                        name::edge_device_subject(org, &project, &env, device.as_str()),
+                        format!("{}.>", name::nats_user_inbox(public_key)),
+                    ],
                     deny: vec![],
                 },
                 resp: Some(nats::ResponsePermission {
@@ -252,7 +253,7 @@ where
             };
             let user = User {
                 public_key,
-                name: &device,
+                name: device.as_str(),
                 permissions: &permissions,
                 expires_at: Some(*expires_at),
             };
@@ -261,8 +262,14 @@ where
         } else {
             (None, None)
         };
-        nats_store::stage_device(client, issuer, (org, &env, &project), &device, replacement)
-            .await?;
+        nats_store::stage_device(
+            client,
+            issuer,
+            (org, &env, &project),
+            device.as_str(),
+            replacement,
+        )
+        .await?;
         publish_locked(
             authority,
             client,

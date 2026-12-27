@@ -77,8 +77,12 @@ pub(super) async fn check(
                     .get(&topic.package)
                     .or_else(|| installed.get(&topic.package).copied())
                 else {
+                    let hint = match topic.source {
+                        EventSource::DataChange { .. } => "",
+                        EventSource::Topic(_) => ". The source can also be an edge device",
+                    };
                     let warning = format!(
-                        "handler {package}.{name} subscribes to {topic} but its source package is absent"
+                        "handler {package}.{name} subscribes to {topic} but its source package is absent{hint}"
                     );
                     tracing::warn!("{warning}");
                     warnings.0.push(warning);

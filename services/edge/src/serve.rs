@@ -28,6 +28,8 @@ use crate::status::{self, Facts};
 pub struct EdgeHost {
     stopping: tokio::sync::watch::Sender<bool>,
     device: Option<DeviceLoop>,
+    /// Tells the platform client that the device loop publishes no more.
+    device_ended: tokio::sync::oneshot::Sender<()>,
     senders: Vec<tokio::task::JoinHandle<()>>,
     /// The status socket's accept loop, and the socket file.
     status: tokio::task::JoinHandle<()>,
@@ -43,6 +45,7 @@ impl EdgeHost {
         let Self {
             stopping,
             device,
+            device_ended,
             senders,
             status,
             status_socket,
@@ -58,6 +61,8 @@ impl EdgeHost {
         if let Some(device) = device {
             device.join().await;
         }
+        // Without [platform], nothing waits for this.
+        let _ = device_ended.send(());
         for sender in senders {
             sender.await?;
         }
@@ -107,6 +112,9 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     )
     .await
     .context("load the release bundle")?;
+    if platform.is_none() {
+        crate::topic::require_platform(release.components())?;
+    }
     if let Some(role) = platform
         .as_ref()
         .and_then(crate::platform::Connection::role)
@@ -129,7 +137,16 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     } else {
         None
     };
-    let pending = Pending::new(store.clone(), &config.store, &config.connection).await?;
+    let save_topics = platform
+        .as_ref()
+        .is_some_and(|platform| platform.store_and_forward().is_some());
+    let pending = Pending::new(
+        store.clone(),
+        &config.store,
+        &config.connection,
+        save_topics,
+    )
+    .await?;
     let connections = Arc::new(crate::connection::Connections::new(
         release.release(),
         config.connection,
@@ -143,6 +160,20 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let status_socket = status::socket_path(&config.store.db)?;
     let status_listener = status::bind(&status_socket)?;
+    let platform = match platform {
+        Some(connection) => Some(connection.connect().await?),
+        None => None,
+    };
+    let topics = platform
+        .as_ref()
+        .map(crate::platform::Connected::publisher)
+        .map(|publisher| {
+            Arc::new(crate::topic::Topics::new(
+                publisher,
+                save_topics.then(|| Arc::clone(&pending)),
+                Arc::clone(&scopes),
+            ))
+        });
     let logger = Arc::new(wamn_plugin::log::Logger::edge(
         Arc::clone(&scopes),
         release.release().target().project_env_key.triple(),
@@ -152,6 +183,7 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         &mut release,
         logger,
         Arc::clone(&connections),
+        topics,
     )
     .await
     .context("load the release application")?;
@@ -181,8 +213,9 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         None => None,
     };
     let mut senders = connections.start(&stopped);
+    let (device_ended, ended) = tokio::sync::oneshot::channel();
     let platform = platform.map(|connection| {
-        let (state, task) = connection.start(stopped, operation);
+        let (state, task) = connection.start(stopped, ended, operation, Arc::clone(&pending));
         senders.push(task);
         state
     });
@@ -205,6 +238,7 @@ pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     Ok(EdgeHost {
         stopping,
         device,
+        device_ended,
         senders,
         status,
         status_socket,

@@ -213,3 +213,45 @@ async fn the_prepared_device_bundle_loads() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_component_that_publishes_needs_the_platform() {
+    let import = "wamn:topic/publisher@0.1.0".to_owned();
+    let mut fact = fact();
+    fact.imports_fingerprint = wamn_digest::canonical_json_sha256(&json!([import]));
+    fact.effects = vec![wamn_component_policy::AdmittedComponentEffect {
+        package: "wamn:topic".parse().unwrap(),
+        interfaces: vec![import.clone()],
+    }];
+    fact.imports = vec![import];
+    let mut manifest = manifest();
+    manifest.components = BTreeSet::from([ServingComponent {
+        package_id: PACKAGE.parse().unwrap(),
+        descriptor: ComponentDescriptor::new(fact, Vec::new()),
+    }]);
+    let bundle = Bundle {
+        manifest: manifest.canonical_bytes(),
+        ..Bundle::valid()
+    };
+    let (directory, digest) = bundle.write();
+    let config = toml::from_str(&format!(
+        r#"
+[target]
+org = "t1"
+project = "{PACKAGE}"
+env = "edge"
+[release]
+dir = "{directory}"
+digest = "{digest}"
+[store]
+db = "{directory}/edge.db"
+"#,
+        directory = directory.path().display()
+    ))
+    .unwrap();
+    let error = crate::serve(config).await.unwrap_err().to_string();
+    assert!(
+        error.contains(COMPONENT) && error.contains("[platform]"),
+        "{error}"
+    );
+}

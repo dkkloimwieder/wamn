@@ -11,6 +11,7 @@ Start with the [documentation index](docs/README.md) or the [architecture overvi
 | Path | Owner |
 | --- | --- |
 | [packages/fixtures/edge_device](packages/fixtures/edge_device/README.md) | The application that processes each device frame on the edge without SQL |
+| [packages/fixtures/edge_repeater](packages/fixtures/edge_repeater/) | A handler that publishes a reading again through its device |
 | [packages/integrations/https](packages/integrations/https/README.md) | One HTTPS request through a bound connection with an API key |
 | [packages/integrations/netsuite](packages/integrations/netsuite/README.md) | NetSuite component with record, SuiteQL, RESTlet, and sync operations |
 | [web/platform_ui](web/platform_ui/README.md) | The Solid 2 org console |

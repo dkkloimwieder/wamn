@@ -1,7 +1,7 @@
 //! Device and internal logins on the two listeners of one NATS server.
 
 use anyhow::{Context as _, Result, ensure};
-use async_nats::{Client, ConnectOptions, Event};
+use async_nats::{Client, ConnectOptions, Event, jetstream};
 use futures_util::StreamExt as _;
 use nkeys::KeyPair;
 use serde_json::Value;
@@ -12,13 +12,15 @@ use testcontainers::{
     runners::AsyncRunner as _,
 };
 use tokio::{sync::mpsc, time::timeout};
+use wamn_broker::events::topic_stream_config;
+use wamn_event::{TopicSource, topic_subject};
 use wamn_identity::{nats, session_token};
 use wamn_identity_protocol::nats::{RevokeDevice, SignDevice};
-use wamn_registry::name;
+use wamn_registry::{Triple, name};
 use wamn_test_infrastructure::containers;
 
 use super::{
-    Bootstrap, ORG, Platform, WAIT, connect_identity,
+    Bootstrap, ORG, Platform, WAIT, connect_identity, create_source_stream,
     key_store::{self, DeviceChange},
     next_payload, platform_with_server, register_projects,
 };
@@ -130,9 +132,7 @@ impl Platform<Listeners> {
 }
 
 fn options(creds: &str) -> Result<ConnectOptions> {
-    Ok(ConnectOptions::new()
-        .ignore_discovered_servers()
-        .credentials(creds)?)
+    wamn_broker::nats::user_options(ConnectOptions::new().ignore_discovered_servers(), creds)
 }
 
 async fn refused(creds: &str, url: &str) -> Result<()> {
@@ -235,6 +235,60 @@ async fn device_can_only_receive_its_calls_and_reply_once() -> Result<()> {
     disconnected(&mut events).await?;
     refused(&second, ws).await?;
     platform.revoke().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn device_publishes_topics_only_under_its_own_name() -> Result<()> {
+    let platform = platform_with_server(false, listeners).await?;
+    register_projects(&platform).await?;
+    platform.publish("dev", Some(2)).await?;
+    let target = Triple::new(ORG.parse()?, "dev".parse()?, "billing".parse()?);
+    let (_, internal) = platform.env_user("dev").await?;
+    let internal = options(&internal)?.connect(&platform.nats.standard).await?;
+    let stream = create_source_stream(
+        &jetstream::new(internal),
+        &topic_stream_config(&target, platform.bootstrap.authority.nats_members()),
+        false,
+    )
+    .await?;
+
+    let creds = platform.sign(&KeyPair::new_user()).await?;
+    let (client, mut events) = device(&platform.nats.websocket, &creds).await?;
+    let Triple { org, project, env } = &target;
+    let printer = TopicSource::Device("printer".parse()?);
+    let topic = "scale.weight.read".parse()?;
+    let own = topic_subject(org, project, env, &printer, &topic);
+    // The acknowledgement arrives on the inbox of the device key.
+    jetstream::new(client.clone())
+        .publish(own, "reading".into())
+        .await?
+        .await?;
+
+    let scanner = TopicSource::Device("scanner".parse()?);
+    let app = TopicSource::App("printer".parse()?);
+    for subject in [
+        topic_subject(org, project, env, &scanner, &topic),
+        topic_subject(org, project, env, &app, &topic),
+        topic_subject(org, &"inventory".parse()?, env, &printer, &topic),
+        topic_subject(org, project, &"prod".parse()?, &printer, &topic),
+        name::event_subject(org, project, env, "scale.weight.insert"),
+        format!("$JS.API.STREAM.INFO.{}", stream.cached_info().config.name),
+    ] {
+        client.publish(subject, "denied".into()).await?;
+        ensure!(matches!(
+            timeout(WAIT, events.recv()).await?,
+            Some(Event::ServerError(_))
+        ));
+    }
+    let other = name::nats_user_inbox(&KeyPair::new_user().public_key());
+    let _denied = client.subscribe(format!("{other}.>")).await?;
+    ensure!(matches!(
+        timeout(WAIT, events.recv()).await?,
+        Some(Event::ServerError(_))
+    ));
+    ensure!(stream.get_info().await?.state.messages == 1);
     Ok(())
 }
 

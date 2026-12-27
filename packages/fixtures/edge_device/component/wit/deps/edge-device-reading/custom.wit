@@ -38,3 +38,45 @@ interface send {
 
   run: async func(ctx: node-context, input: list<send-item>) -> result<list<send-outcome>, node-error>;
 }
+
+interface publish {
+  use wamn:node/types@0.2.0.{node-context, node-error, json-value};
+
+  type timestamp = string;
+
+  record publish-request {
+    captured-at: timestamp,
+    frame: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant publish-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    unavailable,
+  }
+
+  record publish-item {
+    request-id: string,
+    input: result<publish-request, invalid-input-detail>,
+  }
+
+  record publish-result {
+    published: bool,
+  }
+
+  record publish-outcome {
+    request-id: string,
+    outcome: result<publish-result, publish-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<publish-item>) -> result<list<publish-outcome>, node-error>;
+}

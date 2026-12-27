@@ -47,7 +47,10 @@ pub use operation::{EventHandler, HandlerFailure, HandlerFailureType, WorkflowNo
 pub use operation_transaction::{OperationTransaction, PgCommitFailure};
 pub use resources::PgStatementTransaction;
 pub use status::{FailType, RunStatus};
-pub use topic_sender::{HELD_BYTES, TopicSender};
+pub use topic::{TopicRefusal, check_topic};
+pub use topic_sender::{
+    ATTEMPT_LIMIT, HELD_BYTES, SendFailure, TopicMessage, TopicSender, acknowledged,
+};
 pub use write_log::WriteLogStore;
 
 mod bindings {

@@ -519,7 +519,7 @@ mod tests {
             "events.wit",
             r"package sample:events@1.0.0;
             interface track {
-                use wamn:event/event@0.1.0.{event-input};
+                use wamn:event/event@0.2.0.{event-input};
                 use wamn:node/types@0.2.0.{node-error};
                 run: async func(input: event-input) -> result<_, node-error>;
             }",

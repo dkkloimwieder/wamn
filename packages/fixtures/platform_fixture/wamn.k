@@ -172,9 +172,9 @@ manifest.Package {
             role = "admin"
         }
         "events.receive" = manifest.EventHandler("events.receive") {
-            topics = ["platform_fixture.notice.*"]
+            topics = ["platform_fixture.notice.*", "edge_device.reading.captured"]
             role = "admin"
-            statements = {save = {fetch = "one", binds = ["message_id", "app", "topic", "body"]}}
+            statements = {save = {fetch = "one", binds = ["message_id", "app", "device", "topic", "body"]}}
         }
         # Store one row and publish the body `copies` times in its transaction.
         "notice.record" = manifest.Command("notice.record") {

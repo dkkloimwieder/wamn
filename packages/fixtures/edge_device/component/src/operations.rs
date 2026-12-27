@@ -1,9 +1,12 @@
-use crate::exports::edge_device::{counter::ask, label::print, reading::send, weight::read};
+use crate::exports::edge_device::{
+    counter::ask, label::print, reading::publish, reading::send, weight::read,
+};
 use crate::wamn::connection::http::{self, Header, Request};
 use crate::wamn::device::bytes::{self, DeviceError};
 use crate::wamn::node::types::{ErrorDetail, NodeContext, NodeError};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
+use wamn_guest::topic;
 
 mod reading_send {
     use super::send as contract;
@@ -71,6 +74,47 @@ async fn post(request_id: &str, frame: &str) -> Result<send::SendResult, send::S
         status: response.status.into(),
     })
 }
+
+mod reading_publish {
+    use super::publish as contract;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../target/wamn/edge_device/wit/reading_publish_operation.rs"
+    ));
+}
+
+async fn publish_reading(
+    (): &mut (),
+    request: publish::PublishRequest,
+) -> Result<publish::PublishResult, publish::PublishError> {
+    let frame = request.frame.trim();
+    if frame.is_empty() {
+        return Err(publish::PublishError::InvalidInput(
+            publish::InvalidInputDetail {
+                field: "value.frame".into(),
+            },
+        ));
+    }
+    let body = json!({"frame": frame, "captured_at": request.captured_at}).to_string();
+    topic::publish("edge_device.reading.captured", body)
+        .await
+        .map_err(|error| match error {
+            topic::PublishError::Unavailable => publish::PublishError::Unavailable,
+            topic::PublishError::InvalidTopic(_)
+            | topic::PublishError::TooLarge
+            | topic::PublishError::ReadOperation => publish::PublishError::InternalError,
+        })?;
+    Ok(publish::PublishResult { published: true })
+}
+
+reading_publish::export_operation!(
+    crate::Component,
+    publish,
+    crate::wamn::node::types,
+    (),
+    publish_reading,
+    reading_publish
+);
 
 mod counter_ask {
     use super::ask as contract;

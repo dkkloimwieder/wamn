@@ -5,6 +5,7 @@ use tokio::time::{Duration, Instant};
 use tracing::Instrument as _;
 use wamn_app::app_config::{AppComponent, AppConfig, AppHandler};
 use wamn_engine::{invocation_trace::message_span, operation::EventInput};
+use wamn_event::TopicSource;
 use wamn_package::{
     canonical_name::CanonicalName,
     event_topic::{EventSource, EventTopic},
@@ -98,9 +99,15 @@ impl Workflow {
         let deadline = Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
         let app = &workload.app;
         let event = delivery::verify_event(app, subscription.topic, &body, subject, headers)?;
+        let (source_app, device) = match event.source {
+            Some(TopicSource::App(app)) => (Some(app.into()), None),
+            Some(TopicSource::Device(device)) => (None, Some(device.into())),
+            None => (None, None),
+        };
         let input = EventInput {
             message_id: event.message_id,
-            app: event.app.map(String::from),
+            app: source_app,
+            device,
             subject: subject.into(),
             body: String::from_utf8(body)
                 .map_err(|_| Refusal::InvalidInput("invalid event text".into()))?,

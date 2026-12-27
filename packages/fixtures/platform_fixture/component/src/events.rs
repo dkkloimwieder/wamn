@@ -54,6 +54,7 @@ impl receive::Guest for crate::Component {
             &mut transaction,
             input.message_id,
             input.app,
+            input.device,
             input.topic,
             input.body,
         )

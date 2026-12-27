@@ -2,6 +2,8 @@
 
 mod bundle;
 pub use bundle::copy_bundle;
+pub mod login;
+mod offline;
 mod pty;
 pub use pty::pseudo_terminal;
 use std::path::{Path, PathBuf};
@@ -121,6 +123,7 @@ impl Drop for Edge {
     }
 }
 
+/// Write the edge configuration. Without `[platform]` in `connections`, the edge stays offline.
 pub fn write_config(
     directory: &Path,
     digest: wamn_digest::Digest,
@@ -129,6 +132,11 @@ pub fn write_config(
     connections: &str,
 ) -> PathBuf {
     let config = directory.join("edge.toml");
+    let platform = if connections.contains("[platform]") {
+        String::new()
+    } else {
+        offline::platform(directory)
+    };
     std::fs::write(
         &config,
         format!(
@@ -158,6 +166,7 @@ baud = 9600
 max_frame = 16
 {devices}
 {connections}
+{platform}
 "#,
             dir = directory.display(),
             db = directory.join("edge.db").display(),

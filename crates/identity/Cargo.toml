@@ -23,6 +23,7 @@ uuid = { workspace = true, features = ["v4"] }
 wamn-authentication.workspace = true
 wamn-digest.workspace = true
 wamn-envelope.workspace = true
+wamn-event.workspace = true
 wamn-identity-protocol.workspace = true
 wamn-postgres.workspace = true
 wamn-principal.workspace = true
@@ -44,7 +45,6 @@ tracing-subscriber.workspace = true
 wamn-broker.workspace = true
 wamn-cdc-reader = { path = "../../services/cdc-reader" }
 wamn-env.workspace = true
-wamn-event.workspace = true
 wamn-http-client.workspace = true
 wamn-key.workspace = true
 wamn-test-infrastructure.workspace = true

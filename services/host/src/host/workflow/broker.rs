@@ -157,6 +157,8 @@ fn consumer_missing(error: &jetstream::stream::ConsumerError) -> bool {
 }
 
 #[cfg(test)]
+mod devices;
+#[cfg(test)]
 mod handlers;
 #[cfg(test)]
 mod topics;

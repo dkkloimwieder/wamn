@@ -53,6 +53,33 @@ fn queued(sender: &TopicSender) -> (TopicQueue, [String; 2]) {
 }
 
 #[test]
+fn a_saved_message_keeps_its_id_depth_and_trace() {
+    let sent = message(10);
+    let id = sent.id;
+    let saved: Vec<(String, String)> = sent
+        .headers()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    let restore = |saved: &[(String, String)]| {
+        TopicMessage::from_headers(
+            sent.subject.clone(),
+            sent.topic.clone(),
+            saved,
+            "b".repeat(10),
+        )
+    };
+    let restored = restore(&saved).unwrap();
+    assert_eq!(restored.id, id);
+    assert_eq!(restored.headers, sent.headers);
+    assert_eq!(restored.body, sent.body);
+    for missing in [NATS_MESSAGE_ID.as_ref(), wamn_event::DEPTH_HEADER] {
+        let mut saved = saved.clone();
+        saved.retain(|(name, _)| name != missing);
+        assert!(restore(&saved).is_none(), "{missing}");
+    }
+}
+
+#[test]
 fn queue_refuses_messages_over_its_limits() {
     let sender = unconnected(HELD_BYTES);
     let queue = TopicQueue::default();

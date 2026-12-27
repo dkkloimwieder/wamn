@@ -12,7 +12,7 @@ dir = "/var/lib/wamn-edge/release"
 digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 [store]
-# The SQLite file of operation claims and pending requests. One edge process holds it.
+# The SQLite file of operation claims, pending requests and topic messages. One edge process holds it.
 db = "/var/lib/wamn-edge/edge.db"
 max_bytes = 1073741824
 when_full = "refuse_new"
@@ -71,10 +71,19 @@ path = "/dev/ttyUSB1"
 baud = 9600
 max_frame = 256
 
-# Optional outbound connection. Restart the edge after replacing the credentials.
+# Outbound connection. A component that publishes topic messages needs it.
+# Restart the edge after replacing the credentials.
 # [platform]
 # role = "operator" # Omit to receive no calls.
 # url = "wss://wamn-nats.example.org"
 # creds_file = "/etc/wamn-edge/device.creds" # only the owner has access: mode 0400 or 0600
 # ca_file = "/etc/wamn-edge/platform-ca.pem" # optional, in addition to system roots
 # max_reconnect_wait_seconds = 60
+# Save each topic message in [store] and send it when the platform answers.
+# Without it, a publish while the platform is down returns an error.
+# store_and_forward = true
+# These settings require store_and_forward. No maximum wait can be below retry_wait_seconds.
+# max_attempts = 20
+# retry_wait_seconds = 5
+# max_retry_wait_seconds = 900
+# timeout_seconds = 5

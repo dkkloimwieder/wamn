@@ -3,7 +3,7 @@
 import manifest
 
 manifest.Package {
-    package = {id = "edge_device", version = "4.0.0"}
+    package = {id = "edge_device", version = "5.0.0"}
     models = {}
     custom_operations = {
         "reading.send" = manifest.Command("reading.send") {
@@ -13,6 +13,21 @@ manifest.Package {
             idempotent_by = "stateless"
             label = "Send a reading"
             description = "Post the trimmed frame as a counter label."
+            input: {
+                request_id = "request_id"
+                labels = {
+                    "frame" = {"label" = "Frame", "description" = "The frame that the device sent, without its line ending."}
+                    "captured_at" = {"label" = "Captured at", "description" = "When the edge device read the frame."}
+                }
+            }
+        }
+        "reading.publish" = manifest.Command("reading.publish") {
+            connection = None
+            transaction = None
+            automatic_retry = None
+            idempotent_by = "stateless"
+            label = "Publish a reading"
+            description = "Publish the trimmed frame as a topic message."
             input: {
                 request_id = "request_id"
                 labels = {
@@ -61,6 +76,7 @@ manifest.Package {
             "weight.read" = {id = "weight-read-http", path = "/weight/read"}
             "label.print" = {id = "label-print-http", path = "/label/print"}
             "reading.send" = {id = "reading-send-http", path = "/reading/send"}
+            "reading.publish" = {id = "reading-publish-http", path = "/reading/publish"}
             "counter.ask" = {id = "counter-ask-http", path = "/counter/ask"}
         }
     }

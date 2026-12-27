@@ -28,6 +28,7 @@ pub struct NativeInvocation {
     /// The facts of this call that only the policy reads.
     pub facts: EdgeFacts,
     pub writes: crate::writes::Writes,
+    pub publish: crate::topic::Caller,
     pub app: Arc<NativeApp>,
 }
 
@@ -114,6 +115,7 @@ impl GuestCall for NativeCall {
                             [
                                 Box::new(call) as Box<dyn std::any::Any + Send + Sync>,
                                 Box::new(request.writes),
+                                Box::new(Arc::new(request.publish)),
                             ],
                             InvocationTrace::capture(),
                         )?;
