@@ -74,7 +74,11 @@ impl Platform {
     async fn topic_stream(&self) -> Result<Stream> {
         self.env("dev").await?;
         let (admin, _) = self.connect_as(UserPurpose::StreamAdmin).await?;
-        let config = topic_stream_config(&target()?, self.bootstrap.authority.nats_members());
+        let config = topic_stream_config(
+            &target()?,
+            self.bootstrap.authority.nats_members(),
+            Some(std::time::Duration::from_hours(168)),
+        );
         create_source_stream(&jetstream::new(admin), &config, false).await
     }
 }
@@ -103,8 +107,8 @@ async fn one_project_holds_both_event_streams_until_its_data_is_deleted() -> Res
     let members = platform.bootstrap.authority.nats_members();
     let mut created = Vec::new();
     for config in [
-        source_stream_config(&target, members),
-        topic_stream_config(&target, members),
+        source_stream_config(&target, members, None),
+        topic_stream_config(&target, members, None),
     ] {
         let stream = create_source_stream(&js, &config, true).await?;
         assert!(stream_config_matches(&config, &stream.cached_info().config));

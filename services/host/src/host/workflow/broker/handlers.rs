@@ -353,7 +353,7 @@ pub(super) async fn project() -> anyhow::Result<(database::Project, sqlx::PgConn
 }
 
 /// Start NATS without TLS and accounts.
-pub(super) async fn nats() -> anyhow::Result<(containers::Nats, jetstream::Context)> {
+pub(in super::super) async fn nats() -> anyhow::Result<(containers::Nats, jetstream::Context)> {
     let rendered = containers::render_platform_with(
         json!({"nats":{"config":{
             "cluster":{"enabled":false},"resolver":{"enabled":false},"nats":{"tls":{"enabled":false}}
@@ -547,22 +547,18 @@ async fn handler_delivery() -> anyhow::Result<()> {
 
     let (server, broker) = nats().await?;
     let name = wamn_registry::name::stream_name(&app.org, &app.project, &app.env);
+    let target = wamn_registry::Triple::new(app.org.clone(), app.env.clone(), app.project.clone());
     let stream = broker
         .create_stream(jetstream::stream::Config {
-            name: name.clone(),
-            subjects: vec!["evt.>".into()],
             duplicate_window: Duration::from_millis(100),
-            ..Default::default()
+            ..wamn_broker::events::source_stream_config(&target, std::num::NonZeroU32::MIN, None)
         })
         .await?;
     let topics = wamn_registry::name::topic_stream_name(&app.org, &app.project, &app.env);
     broker
         .create_stream(jetstream::stream::Config {
             duplicate_window: Duration::from_millis(100),
-            ..wamn_broker::events::topic_stream_config(
-                &wamn_registry::Triple::new(app.org.clone(), app.env.clone(), app.project.clone()),
-                std::num::NonZeroU32::MIN,
-            )
+            ..wamn_broker::events::topic_stream_config(&target, std::num::NonZeroU32::MIN, None)
         })
         .await?;
     let host = host(&db, server.url(), &broker, &app, user, HELD_BYTES).await?;
@@ -580,6 +576,7 @@ async fn handler_delivery() -> anyhow::Result<()> {
     let consumer: PullConsumer = broker.get_consumer_from_stream(&track.name, &name).await?;
     // Advance the delivery count without waiting through the retry delays.
     let last = publish(&broker, 1, "update", 0, "fail-handler").await?;
+    assert_eq!(stream.get_info().await?.state.messages, 1);
     for _ in 1..32 {
         let message = consumer
             .batch()
@@ -621,6 +618,13 @@ async fn handler_delivery() -> anyhow::Result<()> {
     let first = publish(&broker, 2, "insert", 15, "ok").await?;
     assert_eq!(settled(&other, first).await?, 1);
     assert_eq!(settled(&consumer, first).await?, 33);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while stream.get_info().await?.state.messages != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
     assert_eq!(rows(&mut observer).await?, 1);
     let messages = transaction_messages(&mut admin).await?;
     let [metadata] = messages.as_slice() else {

@@ -53,6 +53,59 @@ pub struct EnvFile {
     pub projects: Vec<Project>,
 }
 
+/// Retention for the two streams of a project.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventRetention {
+    #[schemars(with = "String", regex(pattern = "^(none|[1-9][0-9]*d)$"))]
+    pub data_change: Retention,
+    #[schemars(with = "String", regex(pattern = "^(none|[1-9][0-9]*d)$"))]
+    pub topic: Retention,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub enum Retention {
+    #[default]
+    None,
+    Days(std::num::NonZeroU32),
+}
+
+impl TryFrom<String> for Retention {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value == "none" {
+            return Ok(Self::None);
+        }
+        let days = value
+            .strip_suffix('d')
+            .filter(|n| !n.starts_with(['0', '+']))
+            .and_then(|n| n.parse::<std::num::NonZeroU32>().ok())
+            .filter(|n| n.get() <= 106_751)
+            .ok_or("event retention must be none or 1d through 106751d")?;
+        Ok(Self::Days(days))
+    }
+}
+
+impl From<Retention> for String {
+    fn from(value: Retention) -> Self {
+        match value {
+            Retention::None => "none".into(),
+            Retention::Days(days) => format!("{days}d"),
+        }
+    }
+}
+
+impl Retention {
+    pub(crate) fn age(self) -> Option<std::time::Duration> {
+        match self {
+            Self::None => None,
+            Self::Days(days) => Some(std::time::Duration::from_hours(u64::from(days.get()) * 24)),
+        }
+    }
+}
+
 /// Database sizing for one project in this environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +143,8 @@ pub struct Project {
     #[schemars(with = "String")]
     pub name: ProjectId,
     pub database: Database,
+    #[serde(default)]
+    pub event_retention: EventRetention,
     #[serde(default)]
     pub schema: Schema,
     #[schemars(with = "BTreeMap<String, AppSelection>")]
@@ -215,6 +270,7 @@ impl EnvFile {
                 drain_bound_seconds: self.drain_bound_seconds,
                 revocation_seconds: self.revocation_seconds,
                 guest_pool_size: self.guest_pool_size,
+                event_retention: project.event_retention,
                 database: Some(project.database),
                 apps: project.apps,
             })
@@ -234,6 +290,7 @@ impl EnvFile {
             drain_bound_seconds: self.drain_bound_seconds,
             revocation_seconds: self.revocation_seconds,
             guest_pool_size: self.guest_pool_size,
+            event_retention: project.event_retention,
             database: Some(project.database),
             apps: project.apps,
         }

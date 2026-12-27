@@ -3,7 +3,7 @@
 mod file;
 pub(super) mod plan;
 
-pub use file::{Database, EnvFile, Project, schema_json};
+pub use file::{Database, EnvFile, EventRetention, Project, schema_json};
 
 use crate::env_sql_effects;
 use crate::registry::{
@@ -70,6 +70,10 @@ impl EnvDocument {
             drain_bound_seconds: configuration.drain_bound_seconds,
             revocation_seconds: configuration.revocation_seconds,
             guest_pool_size: configuration.guest_pool_size,
+            event_retention: configuration
+                .applied
+                .as_ref()
+                .map_or_else(EventRetention::default, |p| p.event_retention),
             database: configuration.applied.map(|applied| applied.database),
             apps: configuration
                 .apps
@@ -204,6 +208,36 @@ projects:
         )?;
 
         assert!(EnvFile::decode(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn project_event_retention() -> anyhow::Result<()> {
+        let project = |settings: &str| -> anyhow::Result<Project> {
+            Ok(serde_saphyr::from_str(&format!(
+                "name: billing\ndatabase: {{instances: 1, storage: 2Gi, cpu: 100m, memory: 256Mi}}\napps: {{}}\n{settings}"
+            ))?)
+        };
+        assert_eq!(project("")?.event_retention, EventRetention::default());
+        for days in [1, 7, 106_751] {
+            let settings = format!("event_retention: {{topic: {days}d}}");
+            let parsed = project(&settings)?.event_retention;
+            assert_eq!(parsed.data_change.age(), None);
+            assert_eq!(
+                parsed.topic.age(),
+                Some(std::time::Duration::from_hours(days * 24))
+            );
+            assert_eq!(
+                serde_json::from_value::<EventRetention>(serde_json::to_value(parsed)?)?,
+                parsed
+            );
+        }
+        for invalid in [
+            "0d", "01d", "+1d", "-1d", "1.5d", "1w", "106752d", "1", "null",
+        ] {
+            assert!(project(&format!("event_retention: {{data_change: {invalid}}}")).is_err());
+        }
+        assert!(project("event_retention: {other: none}").is_err());
         Ok(())
     }
 

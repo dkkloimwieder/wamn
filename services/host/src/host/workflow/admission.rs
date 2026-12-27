@@ -775,6 +775,144 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn first_change_after_enable_reaches_the_workflow() -> anyhow::Result<()> {
+        use super::super::{broker, lifecycle};
+        use anyhow::Context as _;
+        use futures_util::StreamExt as _;
+        use wamn_event::reader::EventPublisher as _;
+        use wamn_routes::host_wire::WorkflowDisableRequest;
+
+        let database = database::project().await?;
+        let app = event_app()?;
+        let pools = admission_pool(&database, &app.project)?;
+        let actor = enable_workflow(&pools, &app.project).await?;
+        let version = WorkflowDisableRequest {
+            workflow_id: "orders".parse()?,
+            version: 1,
+        };
+        let enable = wamn_routes::HostOperation::WorkflowEnable;
+        let (_, attachment) = enable
+            .set()
+            .attachments()
+            .find(|(_, attachment)| attachment.route.operation == enable)
+            .context("missing workflow enable route")?;
+        let (mut session, identity) = wamn_plugin::operation_sql::prepare_administration(
+            &pools,
+            &app.project,
+            &actor,
+            &attachment.operation.clone().into(),
+        )
+        .await?;
+        let connection = session.connection();
+        wamn_plugin::operation_sql::run_administration_transaction(
+            connection,
+            &identity,
+            async |connection| {
+                wamn_plugin::workflow::disable_version(connection, &app, &version.workflow_id, 1)
+                    .await
+            },
+        )
+        .await??;
+        let (_server, js) = broker::handlers::nats().await?;
+        let target =
+            wamn_registry::Triple::new(app.org.clone(), app.env.clone(), app.project.clone());
+        let stream = js
+            .create_stream(wamn_broker::events::source_stream_config(
+                &target,
+                std::num::NonZeroU32::MIN,
+                None,
+            ))
+            .await?;
+        let name =
+            wamn_registry::resource_names::workflow_event_consumer(&app.app, &version.workflow_id);
+        let consumer = broker::test_consumer(
+            js.clone(),
+            stream.cached_info().config.name.clone(),
+            name.clone(),
+        );
+        let subject = "evt.acme.dev.billing.shop.orders.insert";
+        let mut admin = database.admin().await?;
+        sqlx::query("CREATE TABLE orders(id integer)")
+            .execute(&mut admin)
+            .await?;
+        assert!(
+            lifecycle::commit_enable(
+                connection,
+                &identity,
+                &app,
+                &version,
+                Some((consumer, vec![subject.into()]))
+            )
+            .await?
+            .is_ok()
+        );
+        let row: Value =
+            sqlx::query_scalar("INSERT INTO orders VALUES (7) RETURNING to_jsonb(orders)")
+                .fetch_one(&mut admin)
+                .await?;
+        let lsn: i64 = sqlx::query_scalar("SELECT (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint")
+            .fetch_one(&mut admin)
+            .await?;
+        session.repool();
+        let position = wamn_event::CdcIdentity {
+            system_id: 1,
+            timeline: 1,
+            commit_lsn: lsn.try_into()?,
+            row_ordinal: 0,
+        };
+        let event = serde_json::json!({
+            "type":"cdc", "op":"insert", "key":row, "new":row,
+            "package_id":"shop", "entity":"orders", "table":"orders",
+            "identity":position, "txid":7, "commit_ts":"2026-08-15T12:00:00Z", "actor":actor, "depth":0
+        });
+        wamn_broker::publisher::JetStreamPublisher::new(js.client())
+            .publish(
+                subject,
+                &wamn_event::msg_id(&app.project, &app.env, &position),
+                &[],
+                &serde_json::to_vec(&event)?.into(),
+            )
+            .await?;
+        let pull: async_nats::jetstream::consumer::PullConsumer = stream
+            .get_consumer(&name)
+            .await
+            .map_err(anyhow::Error::from_boxed)?;
+        let message = pull
+            .fetch()
+            .max_messages(1)
+            .messages()
+            .await?
+            .next()
+            .await
+            .context("missing change after enable")?
+            .map_err(anyhow::Error::from_boxed)?;
+        let delivery = wit_run::DataChange {
+            workflow_id: "orders".into(),
+            subject: message.subject.to_string(),
+            message_ids: vec![
+                message
+                    .headers
+                    .as_ref()
+                    .and_then(|h| h.get("Nats-Msg-Id"))
+                    .context("missing message ID")?
+                    .to_string(),
+            ],
+            stream_sequence: message
+                .info()
+                .map_err(anyhow::Error::from_boxed)?
+                .stream_sequence,
+            body: message.payload.to_vec(),
+            delivery_count: 1,
+        };
+        assert!(matches!(
+            data_change(&pools, &WorkloadDrain::default(), &app, "pod", &delivery).await,
+            Ok(Some(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn permanent_refusals_precede_storage_access() -> anyhow::Result<()> {
         let app = event_app()?;
         let unavailable =

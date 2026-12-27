@@ -249,7 +249,11 @@ async fn device_publishes_topics_only_under_its_own_name() -> Result<()> {
     let internal = options(&internal)?.connect(&platform.nats.standard).await?;
     let stream = create_source_stream(
         &jetstream::new(internal),
-        &topic_stream_config(&target, platform.bootstrap.authority.nats_members()),
+        &topic_stream_config(
+            &target,
+            platform.bootstrap.authority.nats_members(),
+            Some(std::time::Duration::from_hours(168)),
+        ),
         false,
     )
     .await?;

@@ -123,6 +123,7 @@ pub async fn read_document(
         .map(|project| Project {
             name: project.project,
             database: project.applied.database,
+            event_retention: project.applied.event_retention,
             schema: Schema { mode: project.schema_mode },
             apps: project.apps,
         })

@@ -322,6 +322,7 @@ pub(super) async fn read_projects<'a>(
             triple,
             instance,
             apply: ProjectApply {
+                event_retention: applied.event_retention,
                 pending_capacity: applied.pending_capacity,
                 database: applied.database,
                 postgres: settings,
@@ -428,6 +429,7 @@ impl HostSizing {
 }
 
 pub(super) struct ProjectApply<'a> {
+    pub event_retention: super::document::EventRetention,
     pub pending_capacity: Option<HostCapacity>,
     pub database: Database,
     pub postgres: &'a PostgresSettings,
@@ -439,6 +441,7 @@ pub(super) struct ProjectApply<'a> {
 impl ProjectApply<'_> {
     pub(super) fn with_reader_key(self, nats_public_key: String) -> AppliedProjectSettings {
         AppliedProjectSettings {
+            event_retention: self.event_retention,
             pending_capacity: Some(self.sizing.requested),
             database: self.database,
             postgres: self.postgres.clone(),
@@ -557,7 +560,7 @@ async fn apply_project<'a>(
                 )
                 .await?;
             }
-            resources::ensure_stream(platform, triple).await?;
+            resources::ensure_stream(platform, triple, applied.event_retention).await?;
             if !paused {
                 platform.cluster.wait_reader_ready(triple).await?;
             }

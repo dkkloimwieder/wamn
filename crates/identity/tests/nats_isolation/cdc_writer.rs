@@ -27,7 +27,11 @@ impl Capture {
         let target = Triple::new(ORG.parse()?, "dev".parse()?, "billing".parse()?);
         let (_, admin) = platform.env_user("dev").await?;
         let js = jetstream::new(platform.connect(&admin).await?);
-        let mut config = source_stream_config(&target, platform.bootstrap.authority.nats_members());
+        let mut config = source_stream_config(
+            &target,
+            platform.bootstrap.authority.nats_members(),
+            Some(std::time::Duration::from_hours(168)),
+        );
         // Expire IDs before the replacement connects so that replay is observable.
         config.duplicate_window = Duration::from_secs(1);
         let stream = create_source_stream(&js, &config, cluster).await?;

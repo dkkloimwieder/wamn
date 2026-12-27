@@ -180,6 +180,7 @@ pub(super) async fn read_project<'a>(
             (applied.schemas, applied.tables, applied.pending_capacity)
         });
     Ok(ProjectApply {
+        event_retention: document.event_retention,
         pending_capacity,
         database: document
             .database

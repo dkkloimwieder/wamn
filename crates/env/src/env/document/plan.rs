@@ -20,6 +20,8 @@ pub struct EnvDocument {
     pub revocation_seconds: u32,
     #[serde(default = "wamn_postgres::default_guest_pool_size")]
     pub guest_pool_size: i32,
+    #[serde(default)]
+    pub event_retention: super::EventRetention,
     /// Sizing from the project declaration or its applied chart settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<Database>,
