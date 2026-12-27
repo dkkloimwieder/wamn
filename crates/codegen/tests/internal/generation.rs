@@ -1033,6 +1033,29 @@ fn an_overlay_with_only_a_handler_without_sql_generates() {
     assert!(package.operations.contains_key("gadget.observe"));
 }
 
+#[test]
+fn outside_calls_generate_without_transactions_alongside_a_pinned_sql_read() {
+    let mut overlay = overlay_manifest();
+    overlay["custom_operations"] = json!({
+        "gadget.notify": {
+            "type": "command", "visibility": "private", "idempotent_by": "claim",
+            "input": {"fields": [{"path": "idempotency_key", "type": "text", "nullable": false}],
+                "raw_body_maximum": 1024, "envelope": {"minimum": 1, "maximum": 10}},
+            "result": {"class": "one", "fields": [{"path":"id","type":"uuid","nullable":false}]},
+            "errors": ["invalid_input", "idempotency_conflict", "retry", "timeout", "internal_error"]
+        },
+        "gadget.observe": {
+            "type": "event_handler", "visibility": "private", "input": {"fields": []},
+            "role": "admin", "topics": ["platform_gadget.wamn.cdc.gadget.update"]
+        }
+    });
+    // The compiled platform_gadget base supplies the generated gadget.get SQL read.
+    let package = run(&catalog(false), &overlay, &QUERY_SOURCES).unwrap();
+    for name in overlay["custom_operations"].as_object().unwrap().keys() {
+        assert!(package.operations.contains_key(name.as_str()));
+    }
+}
+
 /// One declared delete, in the shape the closed error-detail set requires.
 ///
 /// The fixture relation carries no inbound foreign key, so no constraint code

@@ -183,53 +183,6 @@ impl GeneratedPackage {
     }
 }
 
-/// Pins belong to the package. A component can call an import from any export.
-fn validate_base_transactions(
-    manifest: &PackageManifest,
-    bases: &[PackageManifest],
-) -> Result<(), GenerateError> {
-    let Some((name, _)) = manifest
-        .custom_operations
-        .iter()
-        .find(|(_, op)| op.requires_transaction_for_sql() && !op.begins_host_transaction())
-    else {
-        return Ok(());
-    };
-    let invalid = |detail| GenerateError::new(GenerateErrorType::InvalidOperation, detail);
-    for pin in manifest.base_dependencies.values() {
-        let base = bases
-            .iter()
-            .find(|base| base.package.id == pin.package && base.package.version == pin.version)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "{name} needs the compiled manifest of {} at {}",
-                    pin.package, pin.version
-                ))
-            })?;
-        let declared = wamn_package::manifest::validate_operation_vocabulary(base)?;
-        for local in &pin.operations {
-            if !declared.contains(local) {
-                return Err(invalid(format!(
-                    "{} does not declare pinned operation {local}",
-                    pin.package
-                )));
-            }
-            // Generated operations always use SQL, including reads.
-            if base
-                .custom_operations
-                .get(local)
-                .is_none_or(|op| !op.declares_no_sql())
-            {
-                return Err(invalid(format!(
-                    "{name} must declare transaction = explicit_per_input because pinned operation {}.{local} uses SQL or a host transaction",
-                    pin.package
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Resolve the inherited and derived facts that the compiled manifest carries.
 pub(crate) fn derive_model(
     catalog: &CatalogIr,
@@ -239,7 +192,6 @@ pub(crate) fn derive_model(
 ) -> Result<(), GenerateError> {
     manifest.refuse_authored_stamps()?;
     wamn_package::manifest::validate_operation_vocabulary(manifest)?;
-    validate_base_transactions(manifest, bases)?;
     crate::inheritance::inherit_model_fields(manifest, bases)?;
     validation::validate_authored_sources(manifest, authored_sql)?;
     let mut relations = BTreeMap::new();
@@ -1172,56 +1124,6 @@ mod tests {
                 accepted,
                 "{expression}"
             );
-        }
-    }
-
-    #[test]
-    fn handler_without_transaction_checks_only_pinned_operations() {
-        use serde_json::json;
-        use wamn_component_policy::PackageManifest;
-
-        let base: PackageManifest = serde_json::from_value(json!({
-            "package": {"id": "base", "version": "1.0.0"},
-            "models": {"record": {
-                "schema": "records", "table": "record", "owner": "base",
-                "default_sort": {"field": "id", "direction": "ascending"},
-                "audit_log": {"columns": [], "retention": "none"},
-                "operations": {"get": {"permission": "record.get", "result": "one"}}
-            }},
-            "custom_operations": {"notice.send": {
-                "type": "command", "visibility": "private", "input": {"fields": []},
-                "idempotent_by": "stateless", "errors": ["invalid_input", "internal_error"],
-                "result": {"class": "one", "fields": [{"path":"id","type":"uuid","nullable":false}]}
-            }},
-            "connections": {}, "components": {"data": {}}
-        }))
-        .unwrap();
-        let mut overlay: PackageManifest = serde_json::from_value(json!({
-            "package": {"id": "overlay", "version": "1.0.0"},
-            "base_dependencies": {"base": {
-                "package": "base", "version": "1.0.0", "digest": wamn_digest::bytes_sha256(b"base"),
-                "operations": ["notice.send"]
-            }},
-            "custom_operations": {"events.receive": {
-                "type": "event_handler", "visibility": "private", "input": {"fields": []},
-                "topics": ["base.notice.sent"], "role": "admin"
-            }},
-            "models": {}, "connections": {}, "components": {"data": {}}
-        }))
-        .unwrap();
-        let catalog = CatalogIr::new(Vec::new());
-        let mut bases = [base];
-        derive_model(&catalog, &mut overlay, &[], &bases).unwrap();
-        let command = bases[0].custom_operations.get_mut("notice.send").unwrap();
-        command.transaction = Some(wamn_package::manifest::CommandTransaction::ExplicitPerInput);
-        command.automatic_retry = Some(false);
-        for pinned in ["notice.send", "record.get"] {
-            overlay
-                .base_dependencies
-                .get_mut("base")
-                .unwrap()
-                .operations = vec![pinned.parse().unwrap()];
-            assert!(derive_model(&catalog, &mut overlay, &[], &bases).is_err());
         }
     }
 

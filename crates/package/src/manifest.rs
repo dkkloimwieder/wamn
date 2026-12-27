@@ -257,18 +257,13 @@ impl CustomOperationDeclaration {
         self.transaction == Some(CommandTransaction::ExplicitPerInput)
     }
 
-    /// Whether this operation needs a host transaction when it runs SQL directly or through a base.
-    pub fn requires_transaction_for_sql(&self) -> bool {
-        self.type_ == OperationType::EventHandler || self.claims()
-    }
-
     fn declares_local_sql(&self) -> bool {
         self.connection.is_some() || !self.relations.is_empty() || !self.statements.is_empty()
     }
 
     /// Whether this operation declares no connection, relations, statements or host
     /// transaction.
-    pub fn declares_no_sql(&self) -> bool {
+    fn declares_no_sql(&self) -> bool {
         !self.declares_local_sql() && !self.begins_host_transaction()
     }
 
@@ -1380,13 +1375,15 @@ fn validate_custom_operation_type(
             format!("{operation_name} declares topics or role outside an event handler"),
         ));
     }
-    if operation.requires_transaction_for_sql()
-        && operation.declares_local_sql()
+    if (operation.type_ == OperationType::EventHandler || operation.claims())
         && !operation.begins_host_transaction()
+        && (operation.declares_local_sql() || base_dependency_count(manifest, operation_name) > 0)
     {
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
-            format!("{operation_name} uses SQL and must declare transaction = explicit_per_input"),
+            format!(
+                "{operation_name} must declare transaction = explicit_per_input because it declares SQL or shares its name with a pinned base operation"
+            ),
         ));
     }
     match operation.type_ {
@@ -2307,6 +2304,39 @@ mod tests {
             parse(&document).unwrap_err().error_type(),
             super::ManifestErrorType::InvalidOperation
         );
+    }
+
+    #[test]
+    fn same_name_base_operations_require_a_transaction_for_claims_and_handlers() {
+        use serde_json::json;
+        let claim = json!({
+            "type": "command", "visibility": "private", "idempotent_by": "claim",
+            "input": {"fields": [{"path": "idempotency_key", "type": "text", "nullable": false}],
+                "raw_body_maximum": 1024, "envelope": {"minimum": 1, "maximum": 10}},
+            "result": {"class": "one", "fields": [{"path":"id","type":"uuid","nullable":false}]},
+            "errors": ["invalid_input", "idempotency_conflict", "retry", "timeout", "internal_error"]
+        });
+        let handler = json!({
+            "type": "event_handler", "visibility": "private", "input": {"fields": []},
+            "role": "reader", "topics": ["files.shared.>"]
+        });
+        for operation in [claim, handler] {
+            let manifest: super::PackageManifest<()> = serde_json::from_value(json!({
+                "package": {"id": "files", "version": "1.0.0"},
+                "base_dependencies": {"base": {
+                    "package": "files_base", "version": "1.0.0",
+                    "digest": wamn_digest::bytes_sha256(b"base"), "operations": ["file.changed"]
+                }},
+                "models": {}, "connections": {}, "components": {"files": {}},
+                "custom_operations": {"file.changed": operation}
+            }))
+            .unwrap();
+            let error = super::validate_operation_vocabulary(&manifest).unwrap_err();
+            assert_eq!(
+                error.error_type(),
+                super::ManifestErrorType::InvalidOperation
+            );
+        }
     }
 
     #[test]

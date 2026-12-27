@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 use wamn_authority::effect_span::{
     EffectIdentity, EffectRun, effect_span, record_effect_ms, record_graph,
 };
+use wamn_engine::invocation_scope::InvocationScopes;
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx};
 use wash_runtime::wasmtime::component::{Accessor, Resource};
 
@@ -128,28 +129,45 @@ impl statement_wit::HostTransaction for ActiveCtx<'_> {
 fn lend_operation_transaction<T: 'static>(
     accessor: &Accessor<T, SharedCtx>,
 ) -> wash_runtime::wasmtime::Result<Result<Resource<PgStatementTransaction>, PgError>> {
-    let (transaction, component_id) = accessor.with(|mut access| {
+    accessor.with(|mut access| {
         let ctx = access.get();
         let plugin = plugin_of(&ctx)?;
-        let component_id = ctx.component_id.to_string();
-        Ok::<_, wash_runtime::wasmtime::Error>((
-            scope_registry::operation_transaction_for(&plugin.scopes, &component_id),
-            component_id,
-        ))
-    })?;
-    let Some(transaction) = transaction else {
-        return Ok(Err(PgError::PermissionDenied));
-    };
-    accessor.with(|mut access| {
-        access
-            .get()
-            .table
-            .push(PgStatementTransaction {
-                transaction: Arc::downgrade(&transaction.session),
-                owner_scope: component_id,
+        let handle = match operation_transaction_handle(&plugin.scopes, &ctx.component_id) {
+            Ok(handle) => handle,
+            Err(error) => return Ok(Err(error)),
+        };
+        ctx.table.push(handle).map(Ok).map_err(Into::into)
+    })
+}
+
+fn operation_transaction_handle(
+    scopes: &InvocationScopes,
+    scope: &str,
+) -> Result<PgStatementTransaction, PgError> {
+    let Some(transaction) = scope_registry::operation_transaction_for(scopes, scope) else {
+        // Reads and operations that declared a transaction can lose their binding on revocation.
+        if let Some(operation) = scopes
+            .read::<scope_registry::Authority, _>(scope, |record| {
+                let name = record.identity.operation.as_ref()?;
+                let app = record.app.as_ref()?;
+                let policy = app
+                    .components
+                    .iter()
+                    .find_map(|component| component.operations.get(name))?;
+                (!record.read && !policy.host_transaction).then(|| name.clone())
             })
-            .map(Ok)
-            .map_err(Into::into)
+            .flatten()
+        {
+            tracing::error!(
+                operation = operation.as_str(),
+                "No operation transaction is bound. Declare transaction = \"explicit_per_input\""
+            );
+        }
+        return Err(PgError::PermissionDenied);
+    };
+    Ok(PgStatementTransaction {
+        transaction: Arc::downgrade(&transaction.session),
+        owner_scope: scope.to_owned(),
     })
 }
 
@@ -194,4 +212,53 @@ impl super::bindings::named_imports::wamn::postgres::statements::HostTransaction
         drop(self.table.delete(rep)?);
         Ok(())
     }
+}
+
+#[test]
+fn missing_transaction_reports_the_admitted_operation_once() {
+    use crate::bound_http::tests::{capture_calls, fields};
+
+    let scopes = InvocationScopes::default();
+    let operation = "orders:order/send@1.0.0";
+    let transacted = "orders:order/record@1.0.0";
+    let app = serde_json::from_value(serde_json::json!({
+        "org": "acme", "project": "shop", "env": "dev", "app": "sales",
+        "grant-cache-seconds": 0, "components": [{
+            "name": "orders", "package": "orders", "connections": [],
+            "digest": wamn_digest::bytes_sha256(b"orders"),
+            "operations": {
+                (operation): {"component": "orders", "public": false, "host-transaction": false},
+                (transacted): {"component": "orders", "public": false, "host-transaction": true}
+            }
+        }]
+    }))
+    .unwrap();
+    scopes.update::<scope_registry::Authority, _>("call", |record| {
+        record.app = Some(Arc::new(app));
+        record.identity.operation = Some(operation.parse().unwrap());
+    });
+    let (_guard, events) = capture_calls(true);
+    let denied = || {
+        assert!(matches!(
+            operation_transaction_handle(&scopes, "call"),
+            Err(PgError::PermissionDenied)
+        ));
+    };
+    denied();
+    let event = events.try_recv().unwrap();
+    assert_eq!(event["severity"], "error");
+    assert_eq!(fields(&event)["operation"], operation);
+    assert!(
+        event["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"transaction = "explicit_per_input""#)
+    );
+    scopes.update::<scope_registry::Authority, _>("call", |record| {
+        record.identity.operation = Some(transacted.parse().unwrap());
+    });
+    denied();
+    scopes.revoke("call");
+    denied();
+    assert!(events.try_recv().is_err());
 }

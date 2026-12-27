@@ -350,10 +350,11 @@ The generated contracts carry ordinary typed values. Application code owns the t
 
 The host begins the item's transaction when the admitted operation declares one: a command or event handler with `transaction = explicit_per_input`, or a generated create, update or delete.
 Commands and handlers default to this setting even without SQL of their own. An overlay can call a base command in the same transaction.
-A handler or claim command cannot set `transaction = None` if it declares SQL or any operation pinned by the package uses SQL or starts a host transaction.
-The build checks only the operations the package pins directly and skips the pins of its bases.
-The build knows the package imports but cannot tell which export calls them.
+The build refuses `transaction = None` for a handler or claim command that declares SQL or has the same name as a pinned base operation.
+This check does not look at pinned base operations with other names, because the build cannot tell which export calls them.
 The base obtains its SQL handle through its own `operation-transaction()` import.
+If the operation has no transaction, this call fails with `permission-denied`.
+The host then logs one error. It names the operation that the host called and says to declare `transaction = "explicit_per_input"`.
 
 The host owns begin, commit, rollback, and connection cleanup.
 An error, trap, cancellation, or deadline destroys unfinished transaction state before another request can acquire the connection.
