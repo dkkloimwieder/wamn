@@ -160,8 +160,11 @@ Four fixes after edge step 3 merged on 2026-12-27 (`wamn-td0qk`):
 - An overlay can add only an event handler without SQL (`wamn-2aw70`).
 - `wamn-identity` alone defines the NATS permissions of a device login (`wamn-fef01`).
 
-The next work is part 1 of the screens that update from Data change and topics (`wamn-k42s9`).
-After it comes `wamn-ozpbp`: a handler without SQL cannot call a base operation that needs SQL, and the build does not say so.
+Part 1 of the screens that update from Data change and topics merged on 2026-12-27 (`wamn-k42s9`).
+Section 29 records what is built.
+Part 2, topics on screens, waits for the owner (`wamn-k42s9.7`).
+
+The next work is `wamn-ozpbp`: an event handler gets its transaction in the same way as a command.
 
 ### H. Cleanup and records
 
@@ -1204,7 +1207,7 @@ Known limits (`wamn-3r37t.8`):
 
 ### 29. Stream retention and screen updates (`wamn-k42s9`)
 
-Owner decisions of 2026-12-26. Part 1 builds the retention setting and the screens that follow Data change. Part 2, topics on screens, waits for the owner.
+Owner decisions of 2026-12-26. Part 1, the retention setting and the screens that follow Data change, is built. Part 2, topics on screens, waits for the owner (`wamn-k42s9.7`).
 
 - The Data change stream and the topic stream of a project have a retention setting. The default for both is none. The audit is in the PostgreSQL record history, not in NATS.
 - With none, NATS keeps a message only until each interested consumer is done with it. The limits of 7 days and 256 MiB stay for messages that still wait. With a number of days, that number is the maximum age, and the same 256 MiB apply.
@@ -1212,6 +1215,25 @@ Owner decisions of 2026-12-26. Part 1 builds the retention setting and the scree
 - The browser hears about changes over server-sent events from the app host.
 - For Data change, the event says only which query changed. The browser reads the query again on its normal route, so joins and permissions stay on the server.
 - For topics (part 2), the event carries the message, and a screen gets only new messages. The app declares the topic in `wamn.k`, and roles get permission for it.
+
+Part 1 as built:
+
+- `event_retention` sets both streams of a project. The value is none or 1 to 99999 days.
+- The build lists the tables that each query reads in `read_tables`. It knows only the SQL that the package declares (`wamn-13zv0`). It writes no list if a statement or a view calls a function or an operator from outside `pg_catalog`.
+- Deploy turns the tables into `read-models` in `wamn.app`. The history table of a logged model counts as that model. If one table is not captured, the host does not follow the query.
+- The host serves `GET /<project>/<app>/api/updates`. All streams of a host pod share one consumer for each project. A lost event ends the streams, and the browser reads again.
+- The web server limits the open streams with `edge.maxStreams`.
+- `createUpdates` in `web/runtime` holds one stream for each tab. It reads a query that the host does not follow every 10 seconds while the tab is visible.
+- The issue tracker uses it. The tracker journey on kind follows a change from the commit to the stream (`wamn-k42s9.8`).
+
+[Screen updates](../architecture/platform-services.md#screen-updates) describes the current behavior.
+
+Known limits:
+
+- `inventory.history`, `inventory.trace` and `inventory.transaction` are read every 10 seconds, because the package excludes `inv_trx` and `inv_trx_line` from capture.
+- The default Google load balancer ends a stream after 30 seconds (`wamn-vz7sy`).
+- The consumer of a removed handler can stay for up to 7 days (`wamn-jzz6h`).
+- A view over a materialized view counts only the tables below it (`wamn-k42s9.9`).
 
 ## What the workflow and edge work get from this audit
 
