@@ -84,6 +84,7 @@ The edge refuses to start if a declaration lacks settings.
 | `device.principal` | Required with device | Local caller ID |
 | `device.role` | Required with device | Role in `grants.json` with permission to call the operation |
 | `device.connection` | Required with device | Name of the serial connection reserved for the loop |
+| `device.max_waiting_frames` | `1000` | Most frames that wait for the loop, from 1 to 65535 |
 | `platform.role` | No incoming calls | Role in `grants.json` for calls from the platform |
 | `platform.url` | Required with platform | `wss://wamn-nats.<platform domain>:443`. Use only `wss`, a host and an optional port |
 | `platform.creds_file` | Required with platform | NATS credentials file. Only its owner can have access: mode `0400` or `0600` |
@@ -110,7 +111,7 @@ The edge refuses to start if a declaration lacks settings.
 | `connection.<name>.timeout_seconds` | `70` | Time allowed for one background send |
 
 Use `max_attempts` and the settings that end in `_seconds` only with `store_and_forward = true` in the same section. The exception is `platform.max_reconnect_wait_seconds`, which always applies.
-These settings and `max_bytes` must be positive. With store and forward, neither maximum wait can be shorter than the first delay.
+These settings, `max_bytes` and `max_waiting_frames` must be positive. With store and forward, neither maximum wait can be shorter than the first delay.
 Keep `timeout_seconds` of an HTTP connection above 60. The platform allows 30 seconds for a call and its web service answers within 60 seconds.
 A shorter wait can make a slow request look like a lost connection, blocking other requests on that connection.
 
@@ -290,7 +291,23 @@ The command `reading.publish` of the [device application](../../packages/fixture
 4. In a package of the project, add a [topic handler](../architecture/platform-services.md#topic-handlers) for `edge_device.reading.captured`.
 
 The body is JSON with the trimmed `frame` and `captured_at`.
-`captured_at` is the time when the device loop takes the frame, after the call for the previous frame ends. If a call is slow, this time is later than the arrival of the frame at the port.
+`captured_at` is the time when the edge reads the newline of the frame. A slow call for an earlier frame does not change this time.
+
+## Understand dropped and lost frames
+
+The edge keeps reading the serial port while a call runs. New frames wait in a queue in memory, and the loop calls the operation for each frame in order.
+The queue holds at most `device.max_waiting_frames` frames.
+A full queue can use about `max_waiting_frames` times `max_frame` bytes of memory. Choose both limits to fit the memory available on the device.
+
+The edge drops these frames and counts each one in `dropped_frames`:
+
+- An empty frame, a frame that is not UTF-8, or a frame longer than `max_frame`.
+- A new frame that arrives while the queue is full. The frames in the queue stay.
+
+The edge logs the first invalid frame and the first frame that a full queue drops. It does not log later drops.
+
+At a stop, the edge finishes the call in flight and takes no more frames.
+The frames that still wait are lost. The edge logs their number, and `dropped_frames` does not include them.
 
 ## Read the status of a running edge
 
@@ -301,13 +318,22 @@ curl --unix-socket /var/lib/wamn-edge/status.sock http://localhost/status
 
 The command prints one tab-separated name and value per line, such as `connection.readings.waiting` and its count.
 The socket beside the database serves JSON with mode `0600`.
-Device counts and `lost` start at zero at `started_at`. Check serial settings for dropped frames and application errors for failed calls.
+Device counts and `lost` start at zero at `started_at`. For dropped frames, check the serial settings and the log for a [full queue](#understand-dropped-and-lost-frames). For failed calls, check the application errors.
 
 With `[platform]`, check `platform.up` for the current NATS connection state.
 `platform.last_success` gives the time when the connection last came up.
 `platform.last_error` gives the latest cause of failure. The edge clears it when it connects.
 
-For stored topic messages, `platform.topics` gives `waiting`, `oldest`, `failed` and `lost`. They have the same meaning as for an HTTP connection.
+For stored topic messages, `platform.topics` gives the state of their sender. Its fields have the same meaning as for an HTTP connection.
+
+- `up` is false until JetStream accepts or refuses a message. It is false again after an attempt without an answer.
+- `waiting` counts the messages to send. `oldest` is the time when the edge saved the oldest one.
+- `failed` counts the messages that the edge no longer tries to send.
+- `lost` counts the messages deleted or refused because the store was full.
+- `last_success` is the time of the last message that JetStream accepted.
+- `last_error` is the latest cause of failure. It stays after a later success.
+
+If `platform.up` is true but `waiting` grows, read `platform.topics.last_error`. A missing topic stream shows there, not in `platform.last_error`.
 [Stored messages](../architecture/edge.md#stored-messages) explains which results count as attempts.
 
 For HTTP connections, check these fields.

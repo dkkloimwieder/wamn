@@ -10,7 +10,7 @@ use nkeys::KeyPairType;
 use sqlx::PgConnection;
 use wamn_envelope::encryption::Envelope;
 use wamn_identity_protocol::nats::{RevokeDevice, SignDevice, SignUser, UserPurpose};
-use wamn_registry::{DeviceName, EnvName, OrgId, name};
+use wamn_registry::{DeviceName, EnvName, OrgId};
 
 use crate::{session_token, workload_identity};
 
@@ -232,32 +232,12 @@ where
             if *expires_at <= issued_at {
                 return Err(Error::scope_refused());
             }
-            let permissions = nats::Permissions {
-                pub_: nats::SubjectPermission {
-                    allow: vec![wamn_event::device_topic_filter(
-                        org, &project, &env, &device,
-                    )],
-                    deny: vec![],
-                },
-                sub: nats::SubjectPermission {
-                    allow: vec![
-                        name::edge_device_subject(org, &project, &env, device.as_str()),
-                        format!("{}.>", name::nats_user_inbox(public_key)),
-                    ],
-                    deny: vec![],
-                },
-                resp: Some(nats::ResponsePermission {
-                    max: 1,
-                    ttl: 60_000_000_000,
-                }),
-            };
-            let user = User {
+            let jwt = nats::device_user(
+                &key,
+                (org, &project, &env, &device),
                 public_key,
-                name: device.as_str(),
-                permissions: &permissions,
-                expires_at: Some(*expires_at),
-            };
-            let jwt = nats::sign_user(nats::ConnectionType::WebSocket, &key, &user, issued_at)?;
+                (issued_at, *expires_at),
+            )?;
             (Some(jwt), Some((public_key.as_str(), issued_at)))
         } else {
             (None, None)

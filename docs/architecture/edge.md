@@ -18,6 +18,7 @@ Reads run without claims. See [command retries](../operations/edge.md#retry-a-co
 
 The device loop opens the serial connection named by `device.connection` at startup.
 Each serial path belongs to one connection. The edge refuses a release that declares the loop connection in an application component.
+A serial reader records the time of each frame and puts the frame in a bounded queue in memory. It never waits for the device loop.
 The device loop calls one operation per frame with a fresh request ID and the configured principal.
 It checks for a matching result with a value. It makes no claim and stores no result.
 
@@ -147,10 +148,11 @@ It sets mode `0600` before listening. It removes the socket on shutdown.
 The socket uses its own accept loop and has no TCP port.
 
 The JSON answer contains `started_at`, `device`, `platform` and `connections`.
-With `[platform]`, `platform` contains `up`, `last_success` and `last_error`. If the edge saves topic messages, or its store held some at start, it also contains `topics` with `waiting`, `oldest`, `failed` and `lost`.
+With `[platform]`, `platform` contains `up`, `last_success` and `last_error`. If the edge saves topic messages, or its store held some at start, it also contains `topics`.
 Without `[platform]`, `platform` contains only `topics` if the store held topic messages at start. Otherwise it is null.
 Without a device, `device` is null. Otherwise it contains `dropped_frames` and `failed_calls`.
-Each connection entry reports `up`, `waiting`, `oldest`, `failed`, `lost`, `last_success` and `last_error`.
+Each connection entry and `topics` report `up`, `waiting`, `oldest`, `failed`, `lost`, `last_success` and `last_error` of their sender.
+`topics.up` is false until JetStream answers an attempt. If no topic stream exists, `topics.last_error` gives this cause while `platform.up` is true.
 A full store adds each deletion and refusal to `lost` for the affected connection or for the topic messages.
 The connection down warning and `last_error` include the cause, limited to 1 KiB.
 Device counts and `lost` start at zero at `started_at`. Waiting and failed counts come from SQLite.

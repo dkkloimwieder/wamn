@@ -27,6 +27,9 @@ attachment = "reading-send-http"
 # whose permissions it holds.
 principal = "0b5c7f3e-9a41-4d2e-8f6a-1c2d3e4f5a6b"
 role = "device"
+# The most frames that wait while a call runs. The edge drops a new frame
+# while the queue is full, and counts it.
+max_waiting_frames = 1000
 
 [connection.scale]
 type = "serial"

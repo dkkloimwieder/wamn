@@ -204,9 +204,10 @@ pub(super) fn account(
     )
 }
 
-#[derive(Serialize)]
+/// The NATS listener that accepts a login.
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub(crate) enum ConnectionType {
+pub enum ConnectionType {
     Standard,
     WebSocket,
 }

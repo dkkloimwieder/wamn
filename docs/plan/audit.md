@@ -153,6 +153,16 @@ Epic 8 covers the remaining work in W1 to W13, the workflow calls to the shared 
 Decisions 17 and 18, including DES-21, merged on 2026-12-23.
 Decision 25 Part 1 merged on 2026-12-24: Data change handlers and the redelivery limit (`wamn-j9zch`). Part 2, Topic, merged on 2026-12-25 (`wamn-u2qhh`). Edge step 3, topic messages from an edge device, merged on 2026-12-26 (`wamn-ycil1`).
 
+Four fixes after edge step 3 merged on 2026-12-27 (`wamn-td0qk`):
+
+- The edge status shows why stored topic messages wait (`wamn-8orap`).
+- The serial reader sets the capture time of a frame when it reads the frame, and a bounded queue holds the waiting frames (`wamn-s097f`).
+- An overlay can add only an event handler without SQL (`wamn-2aw70`).
+- `wamn-identity` alone defines the NATS permissions of a device login (`wamn-fef01`).
+
+The next work is part 1 of the screens that update from Data change and topics (`wamn-k42s9`).
+After it comes `wamn-ozpbp`: a handler without SQL cannot call a base operation that needs SQL, and the build does not say so.
+
 ### H. Cleanup and records
 
 | Work | State |

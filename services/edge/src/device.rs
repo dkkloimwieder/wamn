@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
-use chrono::{SecondsFormat, Utc};
+use chrono::SecondsFormat;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -13,7 +13,7 @@ use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
 use crate::config::{DeviceConfig, SerialConfig};
 use crate::operation::EdgeOperation;
 use crate::release::EdgeRelease;
-use crate::serial;
+use crate::serial::{self, CapturedFrame};
 
 /// A running device loop.
 #[derive(Debug)]
@@ -29,7 +29,8 @@ impl DeviceLoop {
         (Arc::clone(&self.dropped), Arc::clone(&self.failed))
     }
 
-    /// Wait for the loop to end. A call in flight finishes first.
+    /// Wait for the loop to end. A call in flight finishes first. Frames that
+    /// still wait are lost.
     pub async fn join(self) {
         if let Err(error) = self.task.await {
             tracing::warn!(%error, "the device loop failed");
@@ -90,7 +91,7 @@ pub fn start(
             config.attachment
         );
     }
-    let port = serial::open(serial).context("open the device")?;
+    let port = serial::open(serial, config.max_waiting_frames).context("open the device")?;
     let attachment = config.attachment.clone();
     let failed = Arc::new(AtomicU64::new(0));
     let task = tokio::spawn(run(
@@ -112,24 +113,27 @@ async fn run(
     attachment: wamn_package::canonical_name::CanonicalName,
     caller: AuthenticatedCaller,
     delivery: Arc<EdgeOperation>,
-    mut frames: mpsc::Receiver<String>,
+    mut frames: mpsc::Receiver<CapturedFrame>,
     failed: Arc<AtomicU64>,
     mut stopped: watch::Receiver<bool>,
 ) {
     loop {
         let frame = tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => break,
             frame = frames.recv() => frame,
-            _ = stopped.wait_for(|stopped| *stopped) => return,
         };
         let Some(frame) = frame else {
             tracing::warn!(%attachment, "the device port closed; the device loop ends");
             return;
         };
         let request_id = uuid::Uuid::new_v4().to_string();
-        let captured_at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
+        let captured_at = frame
+            .captured_at
+            .to_rfc3339_opts(SecondsFormat::Micros, true);
         let input = json!([{
             "request_id": request_id,
-            "value": {"frame": frame, "captured_at": captured_at},
+            "value": {"frame": frame.text, "captured_at": captured_at},
         }]);
         if let Err(error) = delivery
             .device_call(caller.clone(), &request_id, &input)
@@ -138,5 +142,14 @@ async fn run(
             failed.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(%request_id, %error, "device call failed");
         }
+    }
+
+    frames.close();
+    let mut waiting = 0usize;
+    while frames.recv().await.is_some() {
+        waiting += 1;
+    }
+    if waiting > 0 {
+        tracing::warn!(%attachment, waiting, "the stop loses the waiting frames");
     }
 }

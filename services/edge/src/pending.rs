@@ -169,25 +169,25 @@ impl Pending {
     pub async fn status(&self) -> anyhow::Result<Value> {
         let mut result = json!({});
         for (name, sender) in &self.senders {
-            let mut status = self.counts(Some(name), sender).await?;
-            let state = sender.state.lock().await;
-            status["up"] = json!(state.up.unwrap_or(false));
-            status["last_success"] = json!(state.last_success);
-            status["last_error"] = json!(state.last_error);
-            result[name] = status;
+            result[name] = self.sender_status(Some(name), sender).await?;
         }
         Ok(result)
     }
 
-    /// The counts of the topic messages. None means that the edge saves none and holds none.
+    /// The state of the topic messages. None means that the edge saves none and holds none.
     pub async fn topics_status(&self) -> anyhow::Result<Option<Value>> {
         match &self.topics {
-            Some(sender) => self.counts(None, sender).await.map(Some),
+            Some(sender) => self.sender_status(None, sender).await.map(Some),
             None => Ok(None),
         }
     }
 
-    async fn counts(&self, connection: Option<&str>, sender: &Sender) -> anyhow::Result<Value> {
+    /// The state of one sender. Without a connection, it is the sender of the topic messages.
+    async fn sender_status(
+        &self,
+        connection: Option<&str>,
+        sender: &Sender,
+    ) -> anyhow::Result<Value> {
         let (waiting, oldest, failed): (i64, Option<String>, i64) = sqlx::query_as(
             "SELECT count(*) FILTER(WHERE failed=0),
                   min(created_at) FILTER(WHERE failed=0),
@@ -199,10 +199,13 @@ impl Pending {
         .await?;
         let state = sender.state.lock().await;
         Ok(json!({
+            "up": state.up.unwrap_or(false),
             "waiting": waiting,
             "oldest": oldest,
             "failed": failed,
             "lost": state.deleted + state.refused,
+            "last_success": state.last_success,
+            "last_error": state.last_error,
         }))
     }
 

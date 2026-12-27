@@ -572,7 +572,7 @@ Write `<package>.wamn.cdc.<model>.<op>`. Use `insert`, `update`, `delete` or `*`
 Name the source package and model exactly.
 One handler can list topics of both types. Topics within one handler must not overlap, wildcards included. Different handlers can listen to the same topic.
 The handler has no public route, workflow call, custom input, result value or declared errors.
-A package without SQL and without a base package can have a handler and needs no model.
+A package without SQL of its own can have a handler and needs no model. It can pin base packages.
 
 ```wit
 interface observe {

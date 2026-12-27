@@ -96,20 +96,21 @@ impl Project {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let mut creds = tempfile::NamedTempFile::new_in(private.path())?;
-        let (operator, observer) = login::environment(creds.as_file_mut())?;
+        let environment = login::environment(creds.as_file_mut())?;
         let creds = creds.into_temp_path().keep()?;
         let (ca, server, key) = platform::certificates();
         let ca_file = private.path().join("ca.pem");
         std::fs::write(&ca_file, ca.pem())?;
         let config = format!(
-            r#"{operator}
-resolver: MEMORY
+            r#"{}
+resolver {{ type: full, dir: "/tmp/accounts" }}
 jetstream {{ store_dir: "/tmp/jetstream" }}
 websocket {{
     port: 8080
     tls {{ cert_file: "/tmp/server.crt", key_file: "/tmp/server.key" }}
 }}
-"#
+"#,
+            environment.operator_include
         );
         let values: Value =
             serde_saphyr::from_str(include_str!("../../../deploy/charts/platform/values.yaml"))?;
@@ -123,13 +124,17 @@ websocket {{
             .with_copy_to("/tmp/server.crt", server.pem().into_bytes())
             .with_copy_to("/tmp/server.key", key.serialize_pem().into_bytes())
             .with_copy_to("/tmp/server.conf", config.into_bytes())
+            .with_copy_to(
+                format!("/tmp/accounts/{}.jwt", environment.account),
+                environment.account_jwt.into_bytes(),
+            )
             .with_cmd(["-c", "/tmp/server.conf"])
             .start()
             .await?;
         let server = SocketAddr::from(([127, 0, 0, 1], container.get_host_port_ipv4(8080).await?));
         // The test binary links more than one rustls provider, so it names one.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let client = ConnectOptions::with_credentials(&observer)?
+        let client = ConnectOptions::with_credentials(&environment.observer)?
             .add_root_certificates(ca_file.clone())
             .connect(format!("wss://{server}"))
             .await?;

@@ -224,7 +224,7 @@ pub(crate) fn app_schemas(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    // A composition with only stateless wrappers owns no SQL schema. Its bases
+    // A composition without SQL of its own owns no SQL schema. Its bases
     // own the SQL and contribute their grants when the release is applied.
     if schemas.is_empty() && (manifest.declares_no_sql() || manifest.uses_only_base_sql()) {
         return Ok(schemas);
