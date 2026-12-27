@@ -2,10 +2,11 @@ import * as z from "zod/mini";
 
 const references = z.array(z.string());
 const interval = 10_000;
+type Reader = { read: () => void; cancel: () => void };
 
 /** Share one stream across the mounted queries of a tab. Screens own their initial reads. */
 export function createUpdates(baseUrl: string) {
-  const readers = new Map<string, Set<() => void>>();
+  const readers = new Map<string, Set<Reader>>();
   let source: EventSource | undefined;
   let requested = "";
   let ready = new Set<string>();
@@ -15,7 +16,7 @@ export function createUpdates(baseUrl: string) {
 
   function read(matches: (reference: string) => boolean = () => true) {
     for (const [reference, callbacks] of readers) {
-      if (matches(reference)) for (const reload of callbacks) reload();
+      if (matches(reference)) for (const reader of callbacks) reader.read();
     }
   }
 
@@ -23,6 +24,7 @@ export function createUpdates(baseUrl: string) {
     source?.close();
     source = undefined;
     ready.clear();
+    for (const callbacks of readers.values()) for (const reader of callbacks) reader.cancel();
     clearTimeout(retry);
   }
 
@@ -81,15 +83,33 @@ export function createUpdates(baseUrl: string) {
     if (!document.hidden) read();
   }
 
-  function follow(reference: string, reload: () => void) {
+  function follow(reference: string, reload: () => Promise<boolean>) {
     if (!readers.size) document.addEventListener("visibilitychange", visibility);
     const callbacks = readers.get(reference) ?? new Set();
     readers.set(reference, callbacks);
-    const callback = () => reload();
-    callbacks.add(callback);
+    let generation = 0;
+    let repeat: ReturnType<typeof setTimeout> | undefined;
+    function cancel() {
+      generation++;
+      clearTimeout(repeat);
+    }
+    async function read() {
+      cancel();
+      const current = generation;
+      let success = false;
+      try {
+        success = await reload();
+      } catch {
+        // A rejected read needs the same retry as a failed response.
+      }
+      if (!success && current === generation && ready.has(reference)) repeat = setTimeout(read, interval);
+    }
+    const reader = { read, cancel };
+    callbacks.add(reader);
     queueMicrotask(sync);
     return () => {
-      if (!callbacks.delete(callback)) return;
+      if (!callbacks.delete(reader)) return;
+      cancel();
       if (!callbacks.size) readers.delete(reference);
       if (!readers.size) {
         document.removeEventListener("visibilitychange", visibility);

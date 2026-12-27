@@ -293,16 +293,23 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
     async fn replicated_retention_keeps_pending_messages() -> anyhow::Result<()> {
+        for (count, project) in [(1, "billing"), (3, "shipping")] {
+            retention_keeps_pending_messages(count, project).await?;
+        }
+        Ok(())
+    }
+
+    async fn retention_keeps_pending_messages(count: u32, project: &str) -> anyhow::Result<()> {
         use wamn_test_infrastructure::containers;
         let rendered = containers::render_platform_with(
-            serde_json::json!({"nats":{"config":{"resolver":{"enabled":false}}}}),
+            serde_json::json!({"nats":{"config":{"resolver":{"enabled":false},"cluster":{"enabled":count > 1}}}}),
             &[],
         )?;
         let server = containers::start_nats(&rendered, "").await?;
         let client = server.connect_options().connect(server.url()).await?;
         let broker = async_nats::jetstream::new(client);
-        let target = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
-        let members = NonZeroU32::new(3).unwrap();
+        let target = Triple::new("acme".parse()?, "dev".parse()?, project.parse()?);
+        let members = NonZeroU32::new(count).unwrap();
         let days = source_stream_config(&target, members, Some(Duration::from_hours(168)));
         let interest = source_stream_config(&target, members, None);
         let stream = timeout(DEPLOYMENT_TIMEOUT, async {
@@ -314,26 +321,33 @@ mod tests {
             }
         })
         .await?;
-        let subject = "evt.acme.dev.billing.shop.orders.insert";
+        let subject = |op| {
+            wamn_registry::name::event_subject(
+                &target.org,
+                &target.project,
+                &target.env,
+                &format!("shop.orders.{op}"),
+            )
+        };
         let consumer = stream
             .create_consumer(crate::events::event_consumer_config(
                 "orders",
-                subject,
+                &subject("insert"),
                 Duration::from_secs(30),
                 5,
             ))
             .await?;
-        let send = async |subject: &'static str, id: &'static str| {
+        let send = async |op: &'static str, id: &'static str| {
             let mut headers = async_nats::HeaderMap::new();
             headers.insert("Nats-Msg-Id", id);
             anyhow::Ok(
                 broker
-                    .publish_with_headers(subject, headers, bytes::Bytes::new())
+                    .publish_with_headers(subject(op), headers, bytes::Bytes::new())
                     .await?
                     .await?,
             )
         };
-        let ack = send(subject, "order").await?;
+        let ack = send("insert", "order").await?;
         for expected in [&interest, &days] {
             timeout(
                 DEPLOYMENT_TIMEOUT,
@@ -341,14 +355,13 @@ mod tests {
             )
             .await??;
             if expected.retention == RetentionPolicy::Interest {
-                let unmatched = "evt.acme.dev.billing.shop.orders.delete";
-                let skipped = send(unmatched, "delete").await?;
+                let skipped = send("delete", "delete").await?;
                 assert_eq!(
                     stream.get_info().await?.state.last_sequence,
                     skipped.sequence
                 );
-                assert!(send(unmatched, "delete").await?.duplicate);
-                let repeated = send(subject, "order").await?;
+                assert!(send("delete", "delete").await?.duplicate);
+                let repeated = send("insert", "order").await?;
                 assert!(repeated.duplicate);
                 assert_eq!(repeated.sequence, ack.sequence);
             }

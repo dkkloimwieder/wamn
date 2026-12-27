@@ -540,6 +540,39 @@ async fn read_tables_expand_views_and_omit_external_functions() -> anyhow::Resul
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn external_casts_and_domain_checks_omit_read_tables() -> anyhow::Result<()> {
+    let server = wamn_test_infrastructure::containers::start_postgres().await?;
+    let database = server.create_database("coercions").await?;
+    for sql in [
+        "CREATE TYPE inventory.label AS ENUM ('a');
+         CREATE FUNCTION inventory.label_number(inventory.label) RETURNS integer LANGUAGE sql AS 'SELECT 1';
+         CREATE CAST (inventory.label AS integer) WITH FUNCTION inventory.label_number(inventory.label) AS IMPLICIT;",
+        "CREATE FUNCTION inventory.valid_label(text) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+         CREATE DOMAIN inventory.label AS text CHECK (inventory.valid_label(VALUE));",
+    ] {
+        let workspace = projection_view_workspace("coercions");
+        let package = fixture_package(&workspace);
+        let migration = package.join("migrations/0001_initial.sql");
+        let initial = fs::read_to_string(&migration)?;
+        fs::write(migration, format!("{initial}\n{sql}\n"))?;
+        let manifest = build(
+            &package,
+            &workspace.path().join("target/wamn"),
+            database.as_str(),
+        )
+        .await?;
+        let operations = manifest["compiled_operations"].as_object().unwrap();
+        assert!(operations.contains_key("widget.list"));
+        for operation in operations.values() {
+            let metadata = operation["operation"].as_object().unwrap();
+            assert!(!metadata.contains_key("read_tables"));
+        }
+    }
+    Ok(())
+}
+
 /// Owner declarations survive compilation at a caller-selected output root.
 #[tokio::test]
 #[ignore = "requires: docker"]

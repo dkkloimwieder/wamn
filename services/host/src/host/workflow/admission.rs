@@ -842,7 +842,7 @@ pub(super) mod tests {
                 &identity,
                 &app,
                 &version,
-                Some((consumer, vec![subject.into()]))
+                Some((consumer, vec![subject.into()], false))
             )
             .await?
             .is_ok()

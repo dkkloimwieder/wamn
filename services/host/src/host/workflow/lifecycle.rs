@@ -296,7 +296,7 @@ async fn enable(
         }
         .await;
         match prepared {
-            Ok(Some(consumer)) => Some((consumer, filters)),
+            Ok(Some(consumer)) => Some((consumer, filters, already_enabled)),
             Ok(None) => return Ok(Ok(())),
             Err(error) => return Ok(Err(error.into())),
         }
@@ -315,10 +315,16 @@ pub(super) async fn commit_enable(
     identity: &BoundIdentity,
     app: &AppConfig,
     version: &WorkflowDisableRequest,
-    create: Option<(super::broker::Consumer, Vec<String>)>,
+    create: Option<(super::broker::Consumer, Vec<String>, bool)>,
 ) -> anyhow::Result<Result<(), Refusal>> {
-    let created = if let Some((consumer, filters)) = create {
+    let cleanup_context =
+        |cleanup: anyhow::Error| format!("remove consumer after failed enable: {cleanup:#}");
+    let created = if let Some((consumer, filters, already_enabled)) = create {
         if let Err(error) = consumer.create(filters).await {
+            // The server may have created the consumer before its reply was lost.
+            if !already_enabled && let Err(cleanup) = consumer.delete().await {
+                return Ok(Err(error.context(cleanup_context(cleanup)).into()));
+            }
             return Ok(Err(error.into()));
         }
         Some(consumer)
@@ -329,8 +335,6 @@ pub(super) async fn commit_enable(
         workflow::enable_version(connection, app, &version.workflow_id, version.version).await
     })
     .await;
-    let cleanup_context =
-        |cleanup: anyhow::Error| format!("remove consumer after failed enable: {cleanup:#}");
     let error = match result {
         Ok(Ok(())) => return Ok(Ok(())),
         Ok(Err(error)) => anyhow::Error::from(error),

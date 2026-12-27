@@ -30,6 +30,11 @@ createEffect(
 );
 ```
 
+Have `reload` return a `Promise<boolean>` that resolves to `true` after the complete read succeeds.
+Return `false` on failure and keep the displayed rows.
+While the tab is visible, the runtime retries failed reads every 10 seconds, even when the stream follows the query.
+A newer read replaces the pending retry.
+
 Call the function returned by `follow` when the screen closes or permission changes.
 One missing permission causes HTTP 403 for the whole stream, even for a query the host cannot follow.
 

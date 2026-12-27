@@ -971,7 +971,7 @@ event_retention: {data_change: none, topic: 7d}
 ```
 
 Each field defaults to `none`. The stream then keeps only messages waiting for interested consumers, for up to seven days.
-To retain delivered messages too, use a whole number of days from `1d` through `106751d`.
+To retain delivered messages too, use a whole number of days from `1d` through `99999d`.
 Each stream holds at most 256 MiB and drops the oldest messages first.
 Environment apply changes the [streams](../architecture/platform-services.md#events) in place. Shortening retention can discard messages permanently.
 

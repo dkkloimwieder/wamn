@@ -124,7 +124,7 @@ export function createClient(transport: Transport, updates: ReturnType<typeof cr
     if (outcome.status === "refused") await loadPermissions();
   }
 
-  function follow(name: Operation, reload: () => void) {
+  function follow(name: Operation, reload: () => Promise<boolean>) {
     createEffect(
       () => holds(name),
       (allowed) => (allowed ? updates.follow(operations[name].reference, reload) : undefined),

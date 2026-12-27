@@ -48,20 +48,11 @@ impl Updates {
             let client = context.client();
             let generation = client.statistics().connects.load(Ordering::Relaxed);
             let consumer = context
-                .create_consumer_on_stream(
-                    pull::Config {
-                        deliver_policy: DeliverPolicy::New,
-                        ack_policy: AckPolicy::None,
-                        headers_only: true,
-                        inactive_threshold: Duration::from_secs(30),
-                        ..Default::default()
-                    },
-                    &stream,
-                )
+                .create_consumer_on_stream(consumer_config(), &stream)
                 .await
                 .map_err(|_| "create")?;
             created = Some((context, consumer.cached_info().name.clone()));
-            let mut sequence = 0;
+            let mut sequence = consumer.cached_info().delivered.stream_sequence;
             let connected = || {
                 client.connection_state() == async_nats::connection::State::Connected
                     && client.statistics().connects.load(Ordering::Relaxed) == generation
@@ -112,7 +103,17 @@ impl Updates {
     }
 }
 
-async fn pull_batch(
+pub(super) fn consumer_config() -> pull::Config {
+    pull::Config {
+        deliver_policy: DeliverPolicy::New,
+        ack_policy: AckPolicy::None,
+        headers_only: true,
+        inactive_threshold: Duration::from_secs(30),
+        ..Default::default()
+    }
+}
+
+pub(super) async fn pull_batch(
     consumer: &PullConsumer,
     prefix: &str,
     changes: &broadcast::Sender<Arc<Changes>>,
@@ -130,8 +131,8 @@ async fn pull_batch(
         let mut models = Changes::new();
         for message in batch {
             let message = message.map_err(|_| "read")?;
-            *sequence += 1;
-            if message.info().map_err(|_| "metadata")?.consumer_sequence != *sequence {
+            *sequence = sequence.checked_add(1).ok_or("gap")?;
+            if message.info().map_err(|_| "metadata")?.stream_sequence != *sequence {
                 return Err("gap");
             }
             let (package, model) =
@@ -149,7 +150,7 @@ async fn pull_batch(
         .await
         .map_err(|_| "info")?
         .delivered
-        .consumer_sequence
+        .stream_sequence
         != *sequence
     {
         return Err("gap");

@@ -219,7 +219,7 @@ projects:
             ))?)
         };
         assert_eq!(project("")?.event_retention, EventRetention::default());
-        for days in [1, 7, 106_751] {
+        for days in [1, 7, 99_999] {
             let settings = format!("event_retention: {{topic: {days}d}}");
             let parsed = project(&settings)?.event_retention;
             assert_eq!(parsed.data_change.age(), None);
@@ -233,7 +233,7 @@ projects:
             );
         }
         for invalid in [
-            "0d", "01d", "+1d", "-1d", "1.5d", "1w", "106752d", "1", "null",
+            "0d", "01d", "+1d", "-1d", "1.5d", "1w", "100000d", "1", "null",
         ] {
             assert!(project(&format!("event_retention: {{data_change: {invalid}}}")).is_err());
         }

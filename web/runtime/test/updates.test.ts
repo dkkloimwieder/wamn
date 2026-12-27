@@ -94,3 +94,19 @@ it("pauses while hidden and reads on return and on empty ready", async () => {
   stop();
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it("retries a failed read on a healthy stream until it succeeds", async () => {
+  const read = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
+  createUpdates("/api").follow("list", read);
+  await Promise.resolve();
+  const stream = streams[0]!;
+  stream.send("ready", "list");
+  read.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+  stream.send("changed", "list");
+  await vi.advanceTimersByTimeAsync(9999);
+  expect(read).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(10001);
+  expect(read).toHaveBeenCalledTimes(4);
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(read).toHaveBeenCalledTimes(4);
+});

@@ -9,6 +9,7 @@ use crate::{generate::SqlCorpus, sql_analysis};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ReadCatalog {
+    external_coercions: bool,
     external_names: BTreeSet<String>,
     opaque: BTreeSet<(String, String)>,
 }
@@ -16,6 +17,21 @@ pub(crate) struct ReadCatalog {
 impl ReadCatalog {
     pub(crate) async fn load(url: &str) -> anyhow::Result<Self> {
         let mut db = wamn_postgres::connect(url).await?;
+        // Coercions can call functions that do not appear in the statement.
+        let external_coercions = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                SELECT FROM pg_catalog.pg_cast c
+                JOIN pg_catalog.pg_proc p ON p.oid = c.castfunc
+                WHERE p.pronamespace <> 'pg_catalog'::regnamespace
+                UNION ALL
+                SELECT FROM pg_catalog.pg_constraint c
+                JOIN pg_catalog.pg_depend d ON d.classid = 'pg_constraint'::regclass AND d.objid = c.oid
+                JOIN pg_catalog.pg_proc p ON d.refclassid = 'pg_proc'::regclass AND d.refobjid = p.oid
+                WHERE c.contypid <> 0 AND c.contype = 'c' AND p.pronamespace <> 'pg_catalog'::regnamespace
+            )",
+        )
+        .fetch_one(&mut db)
+        .await?;
         let external_names = sqlx::query_scalar::<_, String>(
             "SELECT proname::text FROM pg_catalog.pg_proc WHERE pronamespace <> 'pg_catalog'::regnamespace
              UNION SELECT oprname::text FROM pg_catalog.pg_operator WHERE oprnamespace <> 'pg_catalog'::regnamespace",
@@ -30,6 +46,7 @@ impl ReadCatalog {
         .into_iter()
         .collect();
         let mut reads = Self {
+            external_coercions,
             external_names,
             opaque,
         };
@@ -107,7 +124,7 @@ impl ReadCatalog {
         model: Option<&ModelDeclaration>,
     ) -> Option<Vec<ChangesTable>> {
         // The changes part also reads uncaptured history.
-        if description.input.changes.is_some() {
+        if self.external_coercions || description.input.changes.is_some() {
             return None;
         }
         let operation = &description.operation;

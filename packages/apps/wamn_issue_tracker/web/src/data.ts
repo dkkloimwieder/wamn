@@ -35,7 +35,7 @@ export function lookups(client: Client) {
   const members = pages(
     () => client.holds("user.lookup"),
     async (allowed, _, options) => {
-      if (!allowed) return;
+      if (!allowed) return { rows: [] };
       const reply = await client.call("user.lookup", {}, options);
       if (reply.status === "completed") return { rows: reply.value.users };
     },
@@ -97,14 +97,21 @@ export function pages<Key, Row>(
   let controller = new AbortController();
   let depth = 0;
   let running = false;
-  let queued = false;
+  let queued: ((result: boolean | PromiseLike<boolean>) => void) | undefined;
   let moreQueued = false;
-  onCleanup(() => controller.abort());
+  function cancel() {
+    controller.abort();
+    queued?.(true);
+    queued = undefined;
+  }
+  onCleanup(cancel);
 
-  async function request(filter: Key, background: boolean, cursor?: string) {
+  async function request(filter: Key, background: boolean, cursor?: string): Promise<boolean> {
     if (running) {
-      queued = true;
-      return;
+      queued?.(true);
+      return new Promise((resolve) => {
+        queued = resolve;
+      });
     }
     running = true;
     const { signal } = controller;
@@ -116,7 +123,8 @@ export function pages<Key, Row>(
       let count = 0;
       do {
         const page = await load(filter, cursor, { signal, background });
-        if (signal.aborted || (background && document.hidden) || !page) return;
+        if (signal.aborted || (background && document.hidden)) return true;
+        if (!page) return false;
         collected.push(...page.rows);
         cursor = page.next ?? undefined;
         count++;
@@ -126,6 +134,7 @@ export function pages<Key, Row>(
       setRows(append ? [...rows(), ...collected] : collected);
       after = cursor;
       setNext(after);
+      return true;
     } finally {
       if (!signal.aborted) {
         running = false;
@@ -135,21 +144,23 @@ export function pages<Key, Row>(
         if (append) {
           void request(filter, false, append);
         } else if (queued) {
-          queued = false;
-          reload();
+          const resolve = queued;
+          queued = undefined;
+          resolve(reload());
         }
       }
     }
   }
 
-  function reload() {
-    if (!document.hidden && !controller.signal.aborted) void request(key(), true);
+  async function reload() {
+    if (document.hidden || controller.signal.aborted) return true;
+    return request(key(), true);
   }
 
   createEffect(key, (filter) => {
-    controller.abort();
+    cancel();
     controller = new AbortController();
-    running = queued = moreQueued = false;
+    running = moreQueued = false;
     depth = 0;
     setRows([]);
     setNext(undefined);
@@ -178,7 +189,7 @@ export function readIssues(client: Client, input: Partial<Input<"issue.list">>, 
 
 export function issuePage(client: Client, filters: () => Filters | undefined, limit = 50) {
   const page = pages(filters, async (query, cursor, options) => {
-    if (!client.holds("issue.list") || !query) return;
+    if (!client.holds("issue.list") || !query) return { rows: [] };
     const reply = await readIssues(client, { ...query, limit, ...(cursor ? { after_cursor: cursor } : {}) }, options);
     if (reply.status !== "completed") return;
     const { rows } = reply.value;

@@ -57,9 +57,9 @@ pub struct EnvFile {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct EventRetention {
-    #[schemars(with = "String", regex(pattern = "^(none|[1-9][0-9]*d)$"))]
+    #[schemars(with = "String", regex(pattern = "^(none|[1-9][0-9]{0,4}d)$"))]
     pub data_change: Retention,
-    #[schemars(with = "String", regex(pattern = "^(none|[1-9][0-9]*d)$"))]
+    #[schemars(with = "String", regex(pattern = "^(none|[1-9][0-9]{0,4}d)$"))]
     pub topic: Retention,
 }
 
@@ -82,8 +82,8 @@ impl TryFrom<String> for Retention {
             .strip_suffix('d')
             .filter(|n| !n.starts_with(['0', '+']))
             .and_then(|n| n.parse::<std::num::NonZeroU32>().ok())
-            .filter(|n| n.get() <= 106_751)
-            .ok_or("event retention must be none or 1d through 106751d")?;
+            .filter(|n| n.get() <= 99_999)
+            .ok_or("event retention must be none or 1d through 99999d")?;
         Ok(Self::Days(days))
     }
 }

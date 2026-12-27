@@ -25,6 +25,70 @@ struct Site {
     pat: PatToken,
 }
 
+async fn nats() -> anyhow::Result<(containers::Nats, jetstream::Context)> {
+    let rendered = containers::render_platform_with(
+        json!({"nats":{"config":{
+            "cluster":{"enabled":false},"resolver":{"enabled":false},"nats":{"tls":{"enabled":false}}
+        }}}),
+        &[],
+    )?;
+    let server = containers::start_nats(&rendered, "").await?;
+    let broker = jetstream::new(
+        server
+            .connect_options()
+            .require_tls(false)
+            .connect(server.url())
+            .await?,
+    );
+    Ok((server, broker))
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn pull_batch_detects_a_deleted_event() -> anyhow::Result<()> {
+    let (_server, broker) = nats().await?;
+    let target = wamn_registry::Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
+    let prefix = wamn_registry::name::event_prefix(&target.org, &target.project, &target.env);
+    let subject = format!("{prefix}tracker.issue.update");
+    let (changes, _receiver) = tokio::sync::broadcast::channel(8);
+    let stream = broker
+        .create_stream(wamn_broker::events::source_stream_config(
+            &target,
+            std::num::NonZeroU32::MIN,
+            None,
+        ))
+        .await?;
+    let publish = async || {
+        anyhow::Ok(
+            broker
+                .publish(subject.clone(), Bytes::new())
+                .await?
+                .await?
+                .sequence,
+        )
+    };
+    let before = publish().await?;
+    let consumer = stream.create_consumer(project::consumer_config()).await?;
+    let mut sequence = consumer.cached_info().delivered.stream_sequence;
+    assert_eq!(sequence, before);
+    for delete in [false, true] {
+        publish().await?;
+        let middle = publish().await?;
+        let last = publish().await?;
+        if delete {
+            assert!(stream.delete_message(middle).await?);
+        }
+        let result = project::pull_batch(&consumer, &prefix, &changes, &mut sequence).await;
+        if delete {
+            assert!(result.is_err());
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(sequence, last);
+        }
+    }
+    Ok(())
+}
+
 impl Site {
     async fn start(age: Option<Duration>) -> anyhow::Result<Self> {
         let db = database::project().await?;
@@ -53,20 +117,7 @@ impl Site {
             .await?;
         tx.commit().await?;
 
-        let rendered = containers::render_platform_with(
-            json!({"nats":{"config":{
-                "cluster":{"enabled":false},"resolver":{"enabled":false},"nats":{"tls":{"enabled":false}}
-            }}}),
-            &[],
-        )?;
-        let server = containers::start_nats(&rendered, "").await?;
-        let broker = jetstream::new(
-            server
-                .connect_options()
-                .require_tls(false)
-                .connect(server.url())
-                .await?,
-        );
+        let (server, broker) = nats().await?;
         let target =
             wamn_registry::Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
         broker
