@@ -776,12 +776,6 @@ function IssueComments(props: { screen: Screen; id: string }) {
     for (const id of edits().keys()) ids.add(id);
     return [...ids];
   });
-  createEffect(
-    () => ({ keep: new Set(visibleIds()), saved: comments() }),
-    ({ keep, saved }) => {
-      if (saved.size > keep.size) setComments(new Map([...saved].filter(([id]) => keep.has(id))));
-    },
-  );
   function setEdit(id: string, edit: CommentEdit | undefined) {
     setEdits((previous) => {
       const next = new Map(previous);

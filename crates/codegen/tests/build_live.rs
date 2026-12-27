@@ -551,6 +551,8 @@ async fn external_casts_and_domain_checks_omit_read_tables() -> anyhow::Result<(
          CREATE CAST (inventory.label AS integer) WITH FUNCTION inventory.label_number(inventory.label) AS IMPLICIT;",
         "CREATE FUNCTION inventory.valid_label(text) RETURNS boolean LANGUAGE sql AS 'SELECT true';
          CREATE DOMAIN inventory.label AS text CHECK (inventory.valid_label(VALUE));",
+        "CREATE OPERATOR inventory.=== (FUNCTION = pg_catalog.texteq, LEFTARG = text, RIGHTARG = text);
+         CREATE DOMAIN inventory.label AS text CHECK (VALUE OPERATOR(inventory.===) 'a');",
     ] {
         let workspace = projection_view_workspace("coercions");
         let package = fixture_package(&workspace);

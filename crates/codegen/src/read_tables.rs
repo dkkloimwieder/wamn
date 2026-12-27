@@ -26,8 +26,10 @@ impl ReadCatalog {
                 UNION ALL
                 SELECT FROM pg_catalog.pg_constraint c
                 JOIN pg_catalog.pg_depend d ON d.classid = 'pg_constraint'::regclass AND d.objid = c.oid
-                JOIN pg_catalog.pg_proc p ON d.refclassid = 'pg_proc'::regclass AND d.refobjid = p.oid
-                WHERE c.contypid <> 0 AND c.contype = 'c' AND p.pronamespace <> 'pg_catalog'::regnamespace
+                LEFT JOIN pg_catalog.pg_proc p ON d.refclassid = 'pg_proc'::regclass AND d.refobjid = p.oid
+                LEFT JOIN pg_catalog.pg_operator o ON d.refclassid = 'pg_operator'::regclass AND d.refobjid = o.oid
+                WHERE c.contypid <> 0 AND c.contype = 'c'
+                  AND (p.pronamespace <> 'pg_catalog'::regnamespace OR o.oprnamespace <> 'pg_catalog'::regnamespace)
             )",
         )
         .fetch_one(&mut db)
