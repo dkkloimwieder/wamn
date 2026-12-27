@@ -99,21 +99,10 @@ pub fn resolve_owned_route_methods(
                 ),
             ));
         }
-        // Refuse both the forwarded stream URI and its browser /api form.
-        let file_prefix = |path: &str| {
-            path.strip_prefix('/')
-                .and_then(|path| path.split_once('/'))
-                .is_some_and(|(_, path)| path == "files" || path.starts_with("files/"))
-        };
-        if file_prefix(&normalized.path)
-            || normalized
-                .path
-                .strip_prefix("/api")
-                .is_some_and(file_prefix)
-        {
+        if reserved_stream(&normalized.path) {
             return Err(PublishManifestError::new(
                 PublishManifestErrorType::Document,
-                format!("attachment {attachment_id:?} uses the platform's file stream prefix"),
+                format!("attachment {attachment_id:?} uses the platform's stream prefix"),
             ));
         }
         if !route_keys.insert((
@@ -180,4 +169,27 @@ pub(super) fn validate_authored_attachment_routes(
         }
     }
     Ok(())
+}
+
+// Refuse both the forwarded stream URI and its browser /api form.
+fn reserved_stream(path: &str) -> bool {
+    let reserved = |path: &str| matches!(path.split('/').nth(2), Some("files" | "updates"));
+    reserved(path)
+        || path
+            .strip_prefix("/api")
+            .is_some_and(|tail| tail.starts_with('/') && reserved(tail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reserved_stream;
+
+    #[test]
+    fn native_stream_prefixes_are_reserved() {
+        for prefix in ["files", "updates"] {
+            assert!(reserved_stream(&format!("/tracker/{prefix}")));
+            assert!(reserved_stream(&format!("/api/tracker/{prefix}/child")));
+            assert!(!reserved_stream(&format!("/tracker/{prefix}-report")));
+        }
+    }
 }

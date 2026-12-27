@@ -54,6 +54,8 @@ pub struct AppliedProjectSettings {
     /// The chart target until the environment and its host succeed together.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_capacity: Option<crate::platform_env::HostCapacity>,
+    #[serde(default)]
+    pub event_retention: crate::env::document::EventRetention,
     pub database: Database,
     pub postgres: PostgresSettings,
     pub nats_public_key: String,

@@ -605,3 +605,33 @@ fn internal_relations_are_not_models_and_their_vocabulary_is_closed() {
     open["internal_relations"][fixture::UNREAD_TABLE]["cdc"] = json!("ignored");
     assert!(fixture::try_generate_with(&fixture::catalog_with_unread_table(), &open).is_err());
 }
+
+#[tokio::test]
+async fn changes_reads_use_each_model_table_once() -> anyhow::Result<()> {
+    use crate::build::{BuildRequest, DescribeMode, generate_prepared, prepare_source};
+
+    let root = wamn_fixture_package::package_root();
+    let output = tempfile::tempdir()?;
+    let request = BuildRequest::new(&root, output.path(), DescribeMode::Cached);
+    let source = prepare_source(&root)?;
+    let (mut manifest, _) = generate_prepared(&request, &source, &[], None).await?;
+    let generated = &manifest.compiled_operations["widget.query"];
+    let authored = &manifest.compiled_operations["changes_line.screen"];
+    assert!(generated.input.changes.is_some());
+    assert!(authored.input.changes.is_some());
+    assert_eq!(
+        serde_json::to_value(&generated.operation.read_tables)?,
+        json!([{"schema":"inventory","table":"widget"}])
+    );
+    let expected = &mut manifest
+        .custom_operations
+        .get_mut("changes_line.screen")
+        .unwrap()
+        .changes_source
+        .as_mut()
+        .unwrap()
+        .read_set;
+    expected.sort_by(|a, b| (&a.schema, &a.table).cmp(&(&b.schema, &b.table)));
+    assert_eq!(authored.operation.read_tables.as_ref().unwrap(), expected);
+    Ok(())
+}

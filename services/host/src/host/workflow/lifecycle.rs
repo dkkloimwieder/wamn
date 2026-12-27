@@ -278,73 +278,98 @@ async fn enable(
         Ok(EnableChange::Enable(change)) => change,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let consumer = if let Some(change) = change {
+    let remove = matches!(change, Some(ConsumerChange::Delete));
+    let create = if let Some(ConsumerChange::Create {
+        filters,
+        already_enabled,
+    }) = change
+    {
         let prepared = async {
             let consumer = broker.consumer(workload, &version.workflow_id).await?;
-            let create = match change {
-                ConsumerChange::Create {
-                    filters,
-                    already_enabled,
-                } => {
-                    if already_enabled && consumer.exists().await? {
-                        return Ok(None);
-                    }
-                    let start = consumer
-                        .last_sequence()
-                        .await?
-                        .checked_add(1)
-                        .context("workflow source stream sequence overflow")?;
-                    Some((filters, start))
+            if consumer.exists().await? {
+                if already_enabled {
+                    return Ok(None);
                 }
-                ConsumerChange::Delete => None,
-            };
-            Ok::<_, anyhow::Error>(Some((consumer, create)))
+                consumer.delete().await?;
+            }
+            Ok::<_, anyhow::Error>(Some(consumer))
         }
         .await;
         match prepared {
-            Ok(Some(prepared)) => Some(prepared),
+            Ok(Some(consumer)) => Some((consumer, filters, already_enabled)),
             Ok(None) => return Ok(Ok(())),
             Err(error) => return Ok(Err(error.into())),
         }
     } else {
         None
     };
-    let previous = match run_administration_transaction(connection, identity, async |connection| {
+    let outcome = commit_enable(connection, identity, app, version, create).await?;
+    if remove && outcome.is_ok() {
+        return Ok(delete_consumer(broker, workload, &version.workflow_id).await);
+    }
+    Ok(outcome)
+}
+
+pub(super) async fn commit_enable(
+    connection: &mut PgConnection,
+    identity: &BoundIdentity,
+    app: &AppConfig,
+    version: &WorkflowDisableRequest,
+    create: Option<(super::broker::Consumer, Vec<String>, bool)>,
+) -> anyhow::Result<Result<(), Refusal>> {
+    let cleanup_context =
+        |cleanup: anyhow::Error| format!("remove consumer after failed enable: {cleanup:#}");
+    let created = if let Some((consumer, filters, already_enabled)) = create {
+        if let Err(error) = consumer.create(filters).await {
+            // The server may have created the consumer before its reply was lost.
+            if !already_enabled && let Err(cleanup) = consumer.delete().await {
+                return Ok(Err(error.context(cleanup_context(cleanup)).into()));
+            }
+            return Ok(Err(error.into()));
+        }
+        Some(consumer)
+    } else {
+        None
+    };
+    let result = run_administration_transaction(connection, identity, async |connection| {
         workflow::enable_version(connection, app, &version.workflow_id, version.version).await
     })
-    .await?
+    .await;
+    let error = match result {
+        Ok(Ok(())) => return Ok(Ok(())),
+        Ok(Err(error)) => anyhow::Error::from(error),
+        Err(error) => {
+            // An uncertain commit or failed read leaves the consumer for the next enable to reuse or remove.
+            if let Some(consumer) = created {
+                let enabled =
+                    run_administration_transaction(connection, identity, async |connection| {
+                        workflow::load_version(
+                            connection,
+                            app,
+                            &version.workflow_id,
+                            version.version,
+                        )
+                        .await?
+                        .map(|row| row.enabled())
+                        .transpose()
+                    })
+                    .await;
+                if matches!(enabled, Ok(Ok(None | Some(false))))
+                    && let Err(cleanup) = consumer.delete().await
+                {
+                    return Err(error.context(cleanup_context(cleanup)));
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some(consumer) = created
+        && let Err(cleanup) = consumer.delete().await
     {
-        Ok(previous) => previous,
-        Err(error) => return Ok(Err(anyhow::Error::from(error).into())),
-    };
-    let Some((consumer, create)) = consumer else {
-        return Ok(Ok(()));
-    };
-    let Some((filters, start)) = create else {
-        return Ok(consumer.delete().await.map_err(Refusal::from));
-    };
-    if let Err(error) = consumer.create(filters, start).await {
-        let recovery_context =
-            || format!("restore workflow state after consumer creation failed with {error:#}");
-        let restored = run_administration_transaction(connection, identity, async |connection| {
-            workflow::undo_enable(
-                connection,
-                app,
-                &version.workflow_id,
-                version.version,
-                previous,
-            )
-            .await
-        })
-        .await
-        .with_context(recovery_context)?;
-        let error = match restored {
-            Ok(()) => error,
-            Err(restore_error) => anyhow::Error::from(restore_error).context(recovery_context()),
-        };
+        let error = error.context(cleanup_context(cleanup));
         return Ok(Err(error.into()));
     }
-    Ok(Ok(()))
+    Ok(Err(error.into()))
 }
 
 async fn prepare_enable(
@@ -375,6 +400,19 @@ async fn prepare_enable(
         ops,
     } = checked.entry
     {
+        if workflow::has_other_enabled_data_change(
+            connection,
+            app,
+            &version.workflow_id,
+            version.version,
+        )
+        .await
+        .map_err(anyhow::Error::from)?
+        {
+            return Err(invalid_graph(
+                "disable the current Data change version first",
+            ));
+        }
         let filters = ops
             .iter()
             .map(|op| {

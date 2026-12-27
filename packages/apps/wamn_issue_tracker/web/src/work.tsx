@@ -79,6 +79,7 @@ export function IssueBadges(props: { row: IssueRow }) {
 export function Work(props: { screen: Screen; view: "issues" | "board" | "milestones" }) {
   const { screen } = props;
   const { client, lookups } = screen;
+  lookups.follow("issue.list");
   const [preset, setPreset] = createSignal<Preset>("All");
   const [showFilters, setShowFilters] = createSignal(
     Boolean(screen.search.get("blocks") || screen.search.get("blocked_by")),
@@ -103,29 +104,34 @@ export function Work(props: { screen: Screen; view: "issues" | "board" | "milest
     presets.filter((entry) => (entry !== "In progress" && entry !== "Review") || presetStatus(entry)),
   );
   const activePreset = () => (availablePresets().includes(preset()) ? preset() : "All");
-  const query = createMemo<Filters>(() => {
-    const filter = Object.fromEntries(Object.entries(filters()).filter(([, value]) => value !== undefined)) as Filters;
-    for (const [field] of issueFilters) {
-      const choice = related()[field];
-      if (choice) filter[field] = choice.id;
-    }
-    switch (activePreset()) {
-      case "Ready to start":
-        return { ...filter, ready_to_start: true };
-      case "Blocked":
-        return { ...filter, blocked: true };
-      case "In progress": {
-        return { ...filter, status_ids: [presetStatus("In progress")!.id] };
+  const query = createMemo<Filters>(
+    () => {
+      const filter = Object.fromEntries(
+        Object.entries(filters()).filter(([, value]) => value !== undefined),
+      ) as Filters;
+      for (const [field] of issueFilters) {
+        const choice = related()[field];
+        if (choice) filter[field] = choice.id;
       }
-      case "Review": {
-        return { ...filter, status_ids: [presetStatus("Review")!.id] };
+      switch (activePreset()) {
+        case "Ready to start":
+          return { ...filter, ready_to_start: true };
+        case "Blocked":
+          return { ...filter, blocked: true };
+        case "In progress": {
+          return { ...filter, status_ids: [presetStatus("In progress")!.id] };
+        }
+        case "Review": {
+          return { ...filter, status_ids: [presetStatus("Review")!.id] };
+        }
+        case "Assigned to me":
+          return { ...filter, assignee_id: screen.userId() };
+        default:
+          return filter;
       }
-      case "Assigned to me":
-        return { ...filter, assignee_id: screen.userId() };
-      default:
-        return filter;
-    }
-  });
+    },
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
+  );
 
   return (
     <section class="tracker-screen">
@@ -267,39 +273,39 @@ function IssueTable(props: { screen: Screen; query: () => Filters; reorder?: boo
             </tr>
           </thead>
           <tbody>
-            <For each={page.rows()}>
+            <For each={page.rows()} keyed={(row) => row.id}>
               {(row, index) => (
                 <tr>
                   <td>
-                    <IssueLink screen={props.screen} row={row} children={`${row.number} ${row.title}`} />
-                    <Show when={Number(row.unsatisfied_blocker_count) > 0}>
-                      <small> · {row.unsatisfied_blocker_count} unsatisfied blockers</small>
+                    <IssueLink screen={props.screen} row={row()} children={`${row().number} ${row().title}`} />
+                    <Show when={Number(row().unsatisfied_blocker_count) > 0}>
+                      <small> · {row().unsatisfied_blocker_count} unsatisfied blockers</small>
                     </Show>
                   </td>
                   <td>
-                    <IssueBadges row={row} />
+                    <IssueBadges row={row()} />
                   </td>
-                  <td>{memberName(props.screen.lookups.members(), row.assignee_id)}</td>
+                  <td>{memberName(props.screen.lookups.members(), row().assignee_id)}</td>
                   <td>
-                    <IssueDate value={row.scheduled_end_at} />
+                    <IssueDate value={row().scheduled_end_at} />
                   </td>
                   <Show when={manual()}>
                     <td class="tracker-actions">
                       <Action
                         client={client}
                         operation="issue.reorder"
-                        label={`Move ${row.number} up`}
+                        label={`Move ${row().number} up`}
                         disabled={index() === 0 || moving()}
-                        onClick={() => void move(row.id, page.rows()[index() - 1]!, true)}
+                        onClick={() => void move(row().id, page.rows()[index() - 1]!, true)}
                       >
                         Up
                       </Action>
                       <Action
                         client={client}
                         operation="issue.reorder"
-                        label={`Move ${row.number} down`}
+                        label={`Move ${row().number} down`}
                         disabled={index() + 1 >= page.rows().length || moving()}
-                        onClick={() => void move(row.id, page.rows()[index() + 1]!, false)}
+                        onClick={() => void move(row().id, page.rows()[index() + 1]!, false)}
                       >
                         Down
                       </Action>
@@ -325,9 +331,28 @@ function StatusBoard(props: { screen: Screen; query: () => Filters }) {
   const [moving, setMoving] = createSignal(false);
   const [revision, setRevision] = createSignal(0);
   const [conflict, setConflict] = createSignal<{ current: Issue; target: number }>();
-  const columns = createMemo(() => lookups.statuses().filter((status) => !status.closed));
+  const [columns, setColumns] = createSignal<readonly Status[]>([]);
   const [rows, setRows] = createSignal<ReadonlyMap<number, readonly IssueRow[]>>(new Map());
-  const update = (id: number, cards: readonly IssueRow[]) => setRows((previous) => new Map(previous).set(id, cards));
+  function update(id: number, cards: readonly IssueRow[]) {
+    setRows((previous) => {
+      const next = new Map(previous).set(id, cards);
+      // A move can reach the destination column before the source column reloads.
+      const incoming = new Map(cards.map((card) => [card.id, card.row_version]));
+      for (const [other, items] of previous) {
+        if (other === id) continue;
+        for (const item of items) {
+          const version = incoming.get(item.id);
+          if (version === undefined) continue;
+          const stale = version < item.row_version ? id : other;
+          next.set(
+            stale,
+            next.get(stale)!.filter((card) => card.id !== item.id),
+          );
+        }
+      }
+      return next;
+    });
+  }
   async function change(row: Pick<IssueRow, "id" | "row_version">, statusId: number) {
     if (moving()) return;
     setMoving(true);
@@ -363,6 +388,13 @@ function StatusBoard(props: { screen: Screen; query: () => Filters }) {
       if (row) void change(row, Number(move.destination.containerId));
     },
   });
+  // Sortable cancels a drag if the column or card order changes.
+  createEffect(
+    () => (sortable.dragDrop.operation() ? undefined : lookups.statuses()),
+    (statuses) => {
+      if (statuses) setColumns(statuses.filter((status) => !status.closed));
+    },
+  );
   return (
     <>
       <Show when={conflict()} keyed>
@@ -398,13 +430,14 @@ function StatusBoard(props: { screen: Screen; query: () => Filters }) {
         )}
       </Show>
       <KanbanBoard aria-label="Open issues by status">
-        <For each={columns()}>
+        <For each={columns()} keyed={(status) => status.id}>
           {(status) => (
             <BoardColumn
               screen={props.screen}
-              status={status}
+              status={status()}
               query={props.query}
               revision={revision}
+              cards={rows().get(status().id)}
               update={update}
               sortable={sortable}
             />
@@ -420,18 +453,25 @@ function BoardColumn(props: {
   status: Status;
   query: () => Filters;
   revision: () => number;
+  cards: readonly IssueRow[] | undefined;
   update: (id: number, cards: readonly IssueRow[]) => unknown;
   sortable: ReturnType<typeof createSortable>;
 }) {
+  const statusId = props.status.id;
   const page = issuePage(props.screen.client, () => {
-    props.revision();
     const query = props.query();
-    if (query.status_ids && !query.status_ids.includes(props.status.id)) return;
-    return { ...query, status_ids: [props.status.id], include_closed: false };
+    if (query.status_ids && !query.status_ids.includes(statusId)) return;
+    return { ...query, status_ids: [statusId], include_closed: false };
   });
-  createEffect(page.rows, (cards) => {
-    props.update(props.status.id, cards);
+  createEffect(props.revision, (_, previous) => {
+    if (previous !== undefined) page.reload();
   });
+  createEffect(
+    () => (props.sortable.dragDrop.operation() ? undefined : page.rows()),
+    (cards) => {
+      if (cards) props.update(statusId, cards);
+    },
+  );
   return (
     <KanbanColumn
       id={props.status.id}
@@ -439,14 +479,15 @@ function BoardColumn(props: {
       sortable={props.sortable}
       style={{ "border-block-start": `3px solid ${lookupColor("status", props.status.code)}` }}
     >
-      <For each={page.rows()}>
+      <For each={props.cards} keyed={(row) => row.id}>
         {(row) => {
-          const title = () => <IssueLink screen={props.screen} row={row} />;
+          const title = () => <IssueLink screen={props.screen} row={row()} />;
           const body = () => (
             <>
-              <IssueBadges row={row} />
+              <IssueBadges row={row()} />
               <p>
-                {memberName(props.screen.lookups.members(), row.assignee_id)} <IssueDate value={row.scheduled_end_at} />
+                {memberName(props.screen.lookups.members(), row().assignee_id)}{" "}
+                <IssueDate value={row().scheduled_end_at} />
               </p>
             </>
           );
@@ -460,7 +501,7 @@ function BoardColumn(props: {
                 </Card>
               }
             >
-              <KanbanItem id={row.id} label={row.number} sortable={props.sortable} title={title()}>
+              <KanbanItem id={row().id} label={row().number} sortable={props.sortable} title={title()}>
                 {body()}
               </KanbanItem>
             </Show>

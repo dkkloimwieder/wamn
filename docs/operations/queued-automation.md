@@ -22,8 +22,8 @@ The host resolves each call by sibling name and export key in the live workloadâ
 For a Request, grant `wamn-workflow:<app>/<workflow_id>` to each role that can call it.
 The host returns the Response status and body. It waits up to 30 seconds.
 Use `workflow disable` with the same flags as `workflow enable` to stop new admissions.
-For Data change, enable creates the workflow's pull consumer. Disable removes it after the database commits.
-If a replacement needs a different consumer filter or start sequence, disable the current version before enabling the replacement.
+For Data change, enable creates the pull consumer before it enables the workflow. Disable removes it after the database commits.
+Disable the current Data change version before enabling another Data change version.
 
 ## Upgrade Data change workflows
 
@@ -36,7 +36,7 @@ If a replacement needs a different consumer filter or start sequence, disable th
 7. After the first deploy with a handler, make sure that [its consumer exists](#find-event-consumers). A new consumer starts at new messages, so JetStream does not deliver earlier messages to the handler.
 8. Enable the workflows you disabled, then resume writes. This creates new consumers with one exact [subject](../architecture/platform-services.md#events) filter per operation, including the package and model.
 
-The new consumer starts after the stream position recorded at enable. It skips changes made while disabled.
+The consumer starts with new messages. The host skips changes committed before the log position recorded at enable.
 If a stored version has a condition, move the check to the first node after entry and save a new version without the condition before enabling it.
 A run admitted before the upgrade from a version with a condition fails during recovery.
 The workflow input is the whole event. Use `op` for the operation.

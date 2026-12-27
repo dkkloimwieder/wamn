@@ -319,6 +319,7 @@ edge:
   replicas: 1
   # Leave maxConnections out to use the wamn-web default of 1024 connections
   # per pod. See docs/operations/edge.md.
+  # Leave maxStreams out to use the wamn-web default of 512 update streams per pod.
   trustedProxyHops: 1
   upstreamConnectionRenewalSeconds: 3
   resources:

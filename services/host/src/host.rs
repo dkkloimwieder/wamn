@@ -28,6 +28,7 @@ mod commands;
 mod files;
 mod host_route;
 mod platform_http;
+mod updates;
 mod workflow;
 
 use wamn_authentication::authorization::Authorization;
@@ -521,6 +522,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         postgres,
         operations,
         files,
+        updates,
         routing,
         workflow,
         topics,
@@ -557,7 +559,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
     let probe_state = ProbeState::default().with_liveness(Arc::clone(&liveness));
     let (stop_http, stopping) = tokio::sync::watch::channel(false);
     let (ingress_server, http_handler, router) =
-        ingress(&args, stopping, files, routing, workflow).await?;
+        ingress(&args, stopping, files, updates, routing, workflow).await?;
     let ingress_connections = ingress_server.connection_limit();
     probe_state.register(Arc::new(ingress_connections.clone()));
     builder = builder.with_http_handler(http_handler);
@@ -663,6 +665,7 @@ struct Plugins {
     postgres: Arc<OperationHost>,
     operations: Arc<wamn_engine::operation::WamnOperation>,
     files: Arc<files::Files>,
+    updates: Arc<updates::Updates>,
     routing: Arc<IngressRouting>,
     workflow: Arc<workflow::Workflow>,
     topics: Arc<TopicSender>,
@@ -780,6 +783,10 @@ async fn plugins(
         Arc::clone(&postgres.scopes),
     ));
     let native_event_bindings = plugin_bindings(args, &source)?;
+    let updates = Arc::new(updates::Updates::new(
+        Arc::clone(&native),
+        Arc::clone(&workload_drain),
+    ));
     let workflow = Arc::new(workflow::Workflow::new(
         Arc::clone(&postgres),
         Arc::clone(&pools),
@@ -819,6 +826,7 @@ async fn plugins(
         postgres,
         operations,
         files,
+        updates,
         routing: ingress_routing,
         workflow,
         topics,
@@ -830,6 +838,7 @@ async fn ingress(
     args: &HostArgs,
     stopping: tokio::sync::watch::Receiver<bool>,
     files: Arc<files::Files>,
+    updates: Arc<updates::Updates>,
     routing: Arc<IngressRouting>,
     workflow: Arc<workflow::Workflow>,
 ) -> anyhow::Result<(
@@ -851,6 +860,7 @@ async fn ingress(
     let handler = Arc::new(platform_http::PlatformHttp::new(
         Arc::clone(&server) as Arc<dyn wash_runtime::host::http::HostHandler>,
         files,
+        updates,
         routing,
         workflow,
         stopping,

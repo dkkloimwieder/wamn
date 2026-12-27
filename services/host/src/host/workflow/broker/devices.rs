@@ -123,11 +123,13 @@ impl Delivery {
             wamn_registry::Triple::new(app.org.clone(), app.env.clone(), app.project.clone());
         let one = std::num::NonZeroU32::MIN;
         broker
-            .create_stream(wamn_broker::events::source_stream_config(&target, one))
+            .create_stream(wamn_broker::events::source_stream_config(
+                &target, one, None,
+            ))
             .await?;
         let stream = jetstream::stream::Config {
             duplicate_window: Duration::from_millis(100),
-            ..wamn_broker::events::topic_stream_config(&target, one)
+            ..wamn_broker::events::topic_stream_config(&target, one, None)
         };
         let topics = stream.name.clone();
         broker.create_stream(stream).await?;

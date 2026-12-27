@@ -322,6 +322,53 @@ Repeated delivery overwrites that same object and does not invent another key.
 Its asynchronous import requires the asynchronous node export.
 The [components page](components.md#shared-label-renderer) describes its composition with label rendering.
 
+## Screen updates
+
+The build derives `read_tables` from declared SQL and resolves nested views to their base tables.
+It keeps physical table names, including history tables.
+The build omits `read_tables` for queries with their own connection.
+It also omits the field when a statement or any view it uses calls a function or operator outside `pg_catalog`.
+For unqualified calls, a matching name outside `pg_catalog` is enough to exclude a statement.
+Deploy matches each history table to its logged model across all packages, including bases.
+This also covers queries with `changes`.
+Deploy sets `read-models` only if capture covers every application table and at least one model.
+
+After a commit, PostgreSQL change capture publishes a Data change event to JetStream.
+The host matches the package and model in the event subject against each query's `read-models` in `wamn.app`.
+A match means the result may have changed, even if the changed row falls outside the screen's filters.
+The host sends only query references.
+The browser reads those queries again on their normal routes, where the server applies joins and permissions.
+
+The native route is `GET /api/<app>/updates?query=<reference>&query=<reference>`.
+Applications cannot register routes under this prefix.
+The host accepts up to 64 public read references and an encoded query string of at most 8 KiB.
+It checks sign-in as for native file requests and returns HTTP 403 if the caller lacks permission for any requested query.
+It repeats both checks every 30 seconds using the [sign-in cache](execution.md#auth-memory).
+A revoked grant can still pass a check until its cached entry expires.
+
+The host sends server-sent events with JSON arrays of operation references.
+
+- `ready` lists the queries the host can follow once the subscription is active.
+  An empty list needs no subscription.
+- `changed` lists queries that read a changed model.
+  The host reports each query at most once per second.
+  It combines changes during that second and keeps the last change pending until it can report it.
+- A comment line starting with `:` keeps the connection active every 15 seconds.
+
+All apps on a host pod share one JetStream consumer per project with followed queries.
+Each such pod uses one more consumer against the default limit of 2,000 on the project's Data change stream.
+The host uses its workflow login and requests only headers from new messages, without acknowledgements.
+This works with either retention setting.
+The first subscription creates the consumer and the host requests deletion after the last subscription ends.
+JetStream expires the consumer after 30 seconds of inactivity if the pod dies.
+
+A change can trigger more than one notification.
+If the host cannot deliver a pending notification, it ends the affected stream.
+This includes a slow reader, a failed consumer, a gap in delivery or a lost NATS connection.
+A failed sign-in or permission check and removal of the app binding also end the stream.
+A host stop ends streams immediately without waiting for browsers.
+On every `ready`, the [browser runtime](../operations/screen-updates.md) reads all registered queries again to catch changes during a disconnect.
+
 ## Events
 
 PostgreSQL change capture publishes the [event contract](../../crates/event/src/lib.rs).
@@ -370,7 +417,15 @@ Workflow admission rejects invalid envelopes.
 Subjects use `evt.<org>.<env>.<project>.<package>.<model>.<op>`.
 Each project has two streams: `EVT_` for Data change events and `TOPIC_` for [topic messages](#publish-a-topic-message).
 Length-prefixed stream names distinguish the full org, environment, and project coordinates.
-Each stream keeps messages for up to seven days and holds up to 256 MiB. When a stream is full, it discards the oldest messages first.
+Each project sets [event retention](../operations/deployment.md#event-retention) independently for each stream.
+The default, `none`, uses interest retention. NATS acknowledges a publish without storing the message if no consumer matches.
+Otherwise NATS keeps the message until all interested consumers finish, subject to a seven-day limit.
+A durable handler consumer keeps its interest while the host is stopped. NATS removes it after seven days of inactivity.
+A duration such as `7d` uses limits retention. Messages can remain for that duration even after delivery.
+Both policies limit each stream to 256 MiB. NATS discards the oldest messages first, including pending messages.
+NATS checks duplicate message IDs for 120 seconds, even for messages it never stored.
+After a restart it cannot rebuild that check for messages it never stored.
+PostgreSQL record history supplies the audit trail.
 
 The platform runs three NATS members in operator mode. Each member runs JetStream, and each project stream uses three replicas.
 Consumers inherit the three replicas from their stream.
@@ -389,7 +444,8 @@ Ordinary clients reconnect through the NATS Service.
 
 The environment worker looks up both project streams through the NATS Service.
 For an existing stream, the worker disables atomic publishing in place.
-If the stream allows per-message expiry and its maximum age is zero, the worker sets the maximum age to seven days.
+The worker updates retention and maximum age in place. Pending messages remain subject to the new limits.
+Switching to interest can remove stored messages. Switching back cannot recover them.
 NATS 2.15.4 refuses to disable per-message expiry once enabled, so the worker leaves that setting unchanged.
 The reader sends no expiry header. The stream enforces the age and byte limits.
 The worker preserves all other fields and compares the proposed configuration and the NATS response with the stream declaration.
@@ -548,8 +604,8 @@ A topic message is lost in these cases:
 - The host stops after the commit and before the send. At shutdown, the host sends the remaining messages within its [drain budget](execution.md#process-lifecycle). A host that fails leaves no log of the messages that it held.
 - Each attempt to send fails. When attempts fail at once, the host makes the last one 27.5 seconds after the commit and drops the message at 30 seconds. A NATS outage of about 28 seconds or more can therefore lose a message. A shorter one can lose a message if an attempt hangs. If one commit has more than 384 messages and each attempt waits its full 5 seconds, a message can get no attempt, and the log cause is `no attempt before the retry limit`.
 - The result of the commit is unknown, for example after a lost PostgreSQL connection or a request that ends during the commit. The host does not send, even if PostgreSQL completed the commit. It logs one error with the message IDs: `topic messages not sent because the commit outcome is unknown`.
-- The Topic stream is full or the message is seven days old. The oldest messages go first.
-- The handler's consumer did not exist when the stream stored the message.
+- The Topic stream is full or the message reaches its age limit. The oldest messages go first.
+- The handler's consumer did not exist when the publisher sent the message.
 - Delivery to the handler ends after a permanent refusal or at the [delivery limit](#data-change-delivery).
 
 The last three cases also apply to a Data change event and to a message from an edge device. The first three do not apply to a Data change event, because the reader publishes committed changes from the PostgreSQL log and retries until JetStream acknowledges them.

@@ -1,1 +1,1 @@
-{"catalog":{"tables":[]},"inputs":"sha256:9294ff829bab0413cc0bd814e2a04921f68b75f59a740bf33b53a0842b418699","postgres":190000,"sql":{},"statements":{}}
+{"catalog":{"tables":[]},"inputs":"sha256:ec25826f27b79c98387614470e99f4d5bdd0a8f4f2926a102d5ebef0395f0646","postgres":190000,"reads":{"opaque_statements":[],"opaque_views":[]},"sql":{},"statements":{}}

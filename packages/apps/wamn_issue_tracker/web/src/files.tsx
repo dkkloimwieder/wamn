@@ -1,7 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
 import { FileInput } from "@wfe/components/file-input";
 import { type JsonValue } from "@wamn/web-runtime";
-import { upload } from "./client";
+import { upload, type ReadOptions } from "./client";
 import { Action, IssueDate } from "./fields";
 import { memberName, pages, type Screen } from "./data";
 import { LoadMore } from "./work";
@@ -32,21 +32,24 @@ export function IssueFiles(props: { screen: Screen; id: string }) {
   const [detached, setDetached] = createSignal<readonly { id: string; name: string }[]>([]);
   const filesUrl = screen.href("api/files");
   const app = screen.mount.split("/").filter(Boolean).at(-1)!;
-  async function readLinks(issue_id: string, cursor?: string) {
-    const list = await client.call("issue.files", { issue_id, ...(cursor ? { after_cursor: cursor } : {}) });
+  async function readLinks(issue_id: string, cursor?: string, options?: ReadOptions) {
+    const list = await client.call("issue.files", { issue_id, ...(cursor ? { after_cursor: cursor } : {}) }, options);
     if (list.status !== "completed") return;
     const { rows } = list.value;
     return { rows, next: rows.length === 100 ? rows.at(-1)?.cursor : undefined };
   }
   const page = pages(
     () => ({ issue_id: props.id, allowed: client.holds("issue.files"), lookup: client.holds("file.lookup") }),
-    async ({ issue_id, allowed, lookup }, cursor) => {
+    async ({ issue_id, allowed, lookup }, cursor, options) => {
       if (!allowed) return;
-      const links = await readLinks(issue_id, cursor);
-      if (!links) return;
+      const links = await readLinks(issue_id, cursor, options);
+      if (!links || options.signal.aborted || (options.background && document.hidden)) return;
       const { rows } = links;
       const details =
-        lookup && rows.length ? await client.call("file.lookup", { ids: rows.map((row) => row.file_id) }) : undefined;
+        lookup && rows.length
+          ? await client.call("file.lookup", { ids: rows.map((row) => row.file_id) }, options)
+          : undefined;
+      if (options.background && details && details.status !== "completed") return;
       const files = details?.status === "completed" ? details.value.files : [];
       return {
         rows: rows.map((row) => ({ ...row, name: files.find((file) => file.id === row.file_id)?.name ?? row.file_id })),
@@ -55,6 +58,7 @@ export function IssueFiles(props: { screen: Screen; id: string }) {
     },
   );
 
+  client.follow("issue.files", page.reload);
   async function transfer(work: () => Promise<void>) {
     if (pending()) return;
     setPending(true);
@@ -132,18 +136,18 @@ export function IssueFiles(props: { screen: Screen; id: string }) {
   return (
     <>
       <ul>
-        <For each={page.rows()}>
+        <For each={page.rows()} keyed={(row) => row.file_id}>
           {(row) => (
             <li class="tracker-file">
               <span>
-                {row.name} · {memberName(screen.lookups.members(), row.created_by)} ·{" "}
-                <IssueDate value={row.created_at} />
+                {row().name} · {memberName(screen.lookups.members(), row().created_by)} ·{" "}
+                <IssueDate value={row().created_at} />
               </span>
               <Action
                 client={client}
                 operation="file.get"
                 disabled={pending()}
-                onClick={() => void transfer(() => download(row.file_id, row.name))}
+                onClick={() => void transfer(() => download(row().file_id, row().name))}
               >
                 Download
               </Action>
@@ -151,7 +155,7 @@ export function IssueFiles(props: { screen: Screen; id: string }) {
                 client={client}
                 operation="issue.detach_file"
                 disabled={pending()}
-                onClick={() => void transfer(() => detach(row.file_id, row.name))}
+                onClick={() => void transfer(() => detach(row().file_id, row().name))}
               >
                 Detach
               </Action>

@@ -280,7 +280,11 @@ pub fn host_values(
 }
 
 /// Provision the project event streams through its environment account.
-pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyhow::Result<()> {
+pub(super) async fn ensure_stream(
+    platform: &Platform,
+    triple: &Triple,
+    retention: super::document::EventRetention,
+) -> anyhow::Result<()> {
     let broker = super::broker::job_user(
         platform,
         &triple.org,
@@ -288,6 +292,13 @@ pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyho
         wamn_identity_protocol::nats::UserPurpose::StreamAdmin,
     )
     .await?;
-    wamn_broker::deployment::provision(&platform.nats_url, &broker, triple, platform.nats_members)
-        .await
+    wamn_broker::deployment::provision(
+        &platform.nats_url,
+        &broker,
+        triple,
+        platform.nats_members,
+        retention.data_change.age(),
+        retention.topic.age(),
+    )
+    .await
 }

@@ -143,6 +143,7 @@ fn probe_app(
                     handler: None,
                     component: "probe".into(),
                     public: true,
+                    read_models: None,
                     host_transaction: false,
                     type_: Some(AppOperationType::Read),
                     idempotency_key: None,

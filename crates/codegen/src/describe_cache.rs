@@ -32,6 +32,7 @@ pub(crate) struct Evidence {
     pub inputs: Digest,
     pub postgres: u32,
     pub catalog: CatalogIr,
+    pub reads: crate::read_tables::ReadCatalog,
     pub statements: BTreeMap<String, DescribedStatement>,
     pub sql: BTreeMap<String, Digest>,
 }

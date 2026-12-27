@@ -320,6 +320,10 @@
           "type": "integer",
           "minimum": 1
         },
+        "maxStreams": {
+          "type": "integer",
+          "minimum": 1
+        },
         "maxConnections": {
           "type": "integer",
           "minimum": 1

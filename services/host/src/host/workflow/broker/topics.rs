@@ -129,12 +129,14 @@ async fn operations_publish_topic_messages() -> anyhow::Result<()> {
         .create_stream(wamn_broker::events::source_stream_config(
             &target,
             NonZeroU32::MIN,
+            None,
         ))
         .await?;
     let mut stream = broker
         .create_stream(wamn_broker::events::topic_stream_config(
             &target,
             NonZeroU32::MIN,
+            None,
         ))
         .await?;
     // The host holds the messages of one full transaction and one more message.

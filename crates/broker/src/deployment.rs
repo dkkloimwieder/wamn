@@ -1,7 +1,7 @@
 //! Deploy-time NATS stream provisioning and removal.
 
 use anyhow::{Context as _, ensure};
-use async_nats::jetstream::stream::Config;
+use async_nats::jetstream::stream::{Config, RetentionPolicy};
 use async_nats::{ConnectOptions, ServerAddr};
 use std::time::Duration;
 use std::{num::NonZeroU32, path::Path};
@@ -27,14 +27,16 @@ pub async fn provision(
     credentials: &str,
     triple: &Triple,
     nats_members: NonZeroU32,
+    data_change: Option<Duration>,
+    topic: Option<Duration>,
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + DEPLOYMENT_TIMEOUT;
     let missing = timeout_at(deadline, async {
         let broker = admin(url, credentials).await?;
         let mut missing = Vec::new();
         for config in [
-            source_stream_config(triple, nats_members),
-            topic_stream_config(triple, nats_members),
+            source_stream_config(triple, nats_members, data_change),
+            topic_stream_config(triple, nats_members, topic),
         ] {
             match streams::lookup(&broker, &config.name).await? {
                 Some(stream) => {
@@ -125,10 +127,24 @@ async fn apply_config(
 ) -> anyhow::Result<()> {
     if let Some(upgraded) = source_upgrade(current, expected) {
         streams::validate(expected, &upgraded)?;
-        let updated = broker
+        let mut updated = broker
             .update_stream(upgraded)
             .await
             .context("update event stream")?;
+        // Replicated streams use Limits until the consumers share the stream's peers.
+        while expected.num_replicas > 1
+            && expected.retention == RetentionPolicy::Interest
+            && updated.config.retention == RetentionPolicy::Limits
+        {
+            updated.config.retention = expected.retention;
+            streams::validate(expected, &updated.config)?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            updated = broker
+                .get_stream_no_info(&expected.name)
+                .await?
+                .get_info()
+                .await?;
+        }
         streams::validate(expected, &updated.config)?;
     } else {
         streams::validate(expected, current)?;
@@ -137,14 +153,16 @@ async fn apply_config(
 }
 
 fn source_upgrade(current: &Config, expected: &Config) -> Option<Config> {
-    let restore_age = current.max_age.is_zero() && current.allow_message_ttl;
-    if !restore_age && !current.allow_atomic_publish {
+    if current.retention == RetentionPolicy::WorkQueue
+        || (current.max_age == expected.max_age
+            && current.retention == expected.retention
+            && !current.allow_atomic_publish)
+    {
         return None;
     }
     let mut upgraded = current.clone();
-    if restore_age {
-        upgraded.max_age = expected.max_age;
-    }
+    upgraded.max_age = expected.max_age;
+    upgraded.retention = expected.retention;
     upgraded.allow_atomic_publish = expected.allow_atomic_publish;
     Some(upgraded)
 }
@@ -257,13 +275,113 @@ mod tests {
     }
 
     #[test]
+    fn retention_upgrade_preserves_other_checks() -> anyhow::Result<()> {
+        let target = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
+        let expected = source_stream_config(&target, NonZeroU32::MIN, None);
+        let mut current =
+            source_stream_config(&target, NonZeroU32::MIN, Some(Duration::from_hours(24)));
+        current.max_bytes -= 1;
+        let upgraded = source_upgrade(&current, &expected).unwrap();
+        assert!(streams::validate(&expected, &upgraded).is_err());
+        current.max_bytes = expected.max_bytes;
+        current.retention = RetentionPolicy::WorkQueue;
+        assert!(source_upgrade(&current, &expected).is_none());
+        assert!(streams::validate(&expected, &current).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn replicated_retention_keeps_pending_messages() -> anyhow::Result<()> {
+        for (count, project) in [(1, "billing"), (3, "shipping")] {
+            retention_keeps_pending_messages(count, project).await?;
+        }
+        Ok(())
+    }
+
+    async fn retention_keeps_pending_messages(count: u32, project: &str) -> anyhow::Result<()> {
+        use wamn_test_infrastructure::containers;
+        let rendered = containers::render_platform_with(
+            serde_json::json!({"nats":{"config":{"resolver":{"enabled":false},"cluster":{"enabled":count > 1}}}}),
+            &[],
+        )?;
+        let server = containers::start_nats(&rendered, "").await?;
+        let client = server.connect_options().connect(server.url()).await?;
+        let broker = async_nats::jetstream::new(client);
+        let target = Triple::new("acme".parse()?, "dev".parse()?, project.parse()?);
+        let members = NonZeroU32::new(count).unwrap();
+        let days = source_stream_config(&target, members, Some(Duration::from_hours(168)));
+        let interest = source_stream_config(&target, members, None);
+        let stream = timeout(DEPLOYMENT_TIMEOUT, async {
+            loop {
+                match broker.get_or_create_stream(&days).await {
+                    Ok(stream) => return stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+            }
+        })
+        .await?;
+        let subject = |op| {
+            wamn_registry::name::event_subject(
+                &target.org,
+                &target.project,
+                &target.env,
+                &format!("shop.orders.{op}"),
+            )
+        };
+        let consumer = stream
+            .create_consumer(crate::events::event_consumer_config(
+                "orders",
+                &subject("insert"),
+                Duration::from_secs(30),
+                5,
+            ))
+            .await?;
+        let send = async |op: &'static str, id: &'static str| {
+            let mut headers = async_nats::HeaderMap::new();
+            headers.insert("Nats-Msg-Id", id);
+            anyhow::Ok(
+                broker
+                    .publish_with_headers(subject(op), headers, bytes::Bytes::new())
+                    .await?
+                    .await?,
+            )
+        };
+        let ack = send("insert", "order").await?;
+        for expected in [&interest, &days] {
+            timeout(
+                DEPLOYMENT_TIMEOUT,
+                apply_config(&broker, &stream.get_info().await?.config, expected),
+            )
+            .await??;
+            if expected.retention == RetentionPolicy::Interest {
+                let skipped = send("delete", "delete").await?;
+                assert_eq!(
+                    stream.get_info().await?.state.last_sequence,
+                    skipped.sequence
+                );
+                assert!(send("delete", "delete").await?.duplicate);
+                let repeated = send("insert", "order").await?;
+                assert!(repeated.duplicate);
+                assert_eq!(repeated.sequence, ack.sequence);
+            }
+            let info = stream.get_info().await?;
+            streams::validate(expected, &info.config)?;
+            assert_eq!(info.state.messages, 1);
+            assert_eq!(info.state.first_sequence, ack.sequence);
+            assert_eq!(consumer.get_info().await?.num_pending, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn deployment_disables_atomic_publish_with_or_without_per_message_expiry() {
         let target = Triple::new(
             "acme".parse().unwrap(),
             "dev".parse().unwrap(),
             "widgets".parse().unwrap(),
         );
-        let expected = source_stream_config(&target, NonZeroU32::MIN);
+        let expected = source_stream_config(&target, NonZeroU32::MIN, None);
         for legacy_expiry in [false, true] {
             let mut current = expected.clone();
             current.allow_atomic_publish = true;

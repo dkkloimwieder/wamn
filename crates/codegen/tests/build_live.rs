@@ -500,6 +500,89 @@ async fn projection_view_keeps_non_null_and_nullable_declarations() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires: docker"]
+async fn read_tables_expand_views_and_omit_external_functions() -> anyhow::Result<()> {
+    let server = wamn_test_infrastructure::containers::start_postgres().await?;
+    let database = server.create_database("read_tables").await?;
+    let workspace = projection_view_workspace("read-tables");
+    let package = fixture_package(&workspace);
+    let migration = package.join("migrations/0001_initial.sql");
+    let sql = fs::read_to_string(&migration)?;
+    fs::write(
+        migration,
+        format!(
+            "{sql}\nCREATE FUNCTION inventory.visible_maker() RETURNS boolean LANGUAGE sql AS 'SELECT true';"
+        ),
+    )?;
+    fs::write(
+        package.join("query/widget_maker/list/list.sql"),
+        "SELECT id, name FROM widget_maker WHERE visible_maker() ORDER BY name;",
+    )?;
+    let manifest = build(
+        &package,
+        &workspace.path().join("target/wamn"),
+        database.as_str(),
+    )
+    .await?;
+    let operations = &manifest["compiled_operations"];
+    assert_eq!(
+        operations["widget.list"]["operation"]["read_tables"],
+        serde_json::json!([{"schema":"inventory","table":"widget"}])
+    );
+    assert!(
+        operations["widget_maker.list"]["operation"]
+            .as_object()
+            .unwrap()
+            .get("read_tables")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn read_tables_keep_history_names_and_omit_nested_external_operators() -> anyhow::Result<()> {
+    let server = wamn_test_infrastructure::containers::start_postgres().await?;
+    let database = server.create_database("read_views").await?;
+    let workspace = projection_view_workspace("read-views");
+    let package = fixture_package(&workspace);
+    fs::write(
+        package.join("migrations/9999_views.sql"),
+        "CREATE OPERATOR inventory.=== (FUNCTION = pg_catalog.texteq, LEFTARG = text, RIGHTARG = text);
+         ALTER VIEW inventory.widget_screen RENAME TO widget_source;
+         CREATE VIEW inventory.filtered_widget AS SELECT * FROM inventory.widget_source
+             WHERE code OPERATOR(inventory.===) 'a';
+         CREATE VIEW inventory.widget_screen AS SELECT * FROM inventory.filtered_widget;",
+    )?;
+    fs::write(
+        package.join("query/widget_maker/list/list.sql"),
+        "SELECT id, name FROM widget_maker WHERE EXISTS (SELECT FROM widget_history) ORDER BY name;",
+    )?;
+    let manifest = build(
+        &package,
+        &workspace.path().join("target/wamn"),
+        database.as_str(),
+    )
+    .await?;
+    let operations = &manifest["compiled_operations"];
+    assert!(
+        operations["widget.list"]["operation"]
+            .as_object()
+            .unwrap()
+            .get("read_tables")
+            .is_none()
+    );
+    assert_eq!(
+        operations["widget_maker.list"]["operation"]["read_tables"],
+        serde_json::json!([
+            {"schema":"inventory","table":"widget_history"},
+            {"schema":"inventory","table":"widget_maker"}
+        ])
+    );
+    Ok(())
+}
+
 /// Owner declarations survive compilation at a caller-selected output root.
 #[tokio::test]
 #[ignore = "requires: docker"]

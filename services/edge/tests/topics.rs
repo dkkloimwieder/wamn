@@ -144,6 +144,7 @@ websocket {{
             .create_stream(wamn_broker::events::topic_stream_config(
                 &target,
                 std::num::NonZeroU32::MIN,
+                Some(std::time::Duration::from_hours(168)),
             ))
             .await?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;

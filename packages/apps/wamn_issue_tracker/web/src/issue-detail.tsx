@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, createUniqueId, For, Show } fro
 import { Tabs } from "@wfe/components";
 import { TableDetailRow, TableDetailToggle } from "@wfe/components/table";
 import { Button } from "@wfe/components/fields";
-import type { Client, Input, Result } from "./client";
+import type { Client, Input, ReadOptions, Result } from "./client";
 import {
   documentPath,
   issuePage,
@@ -36,20 +36,20 @@ type Conflict = { current: Issue; operation: EditOperation; retry: (current: Iss
 export function IssueDetail(props: { screen: Screen; id: string }) {
   const { screen } = props;
   const [issue, setIssue] = createSignal<Issue>();
-  createEffect(
+  screen.lookups.follow("issue.get");
+  function saveIssue(row: Issue) {
+    setIssue((previous) => (previous && previous.row_version > row.row_version ? previous : row));
+  }
+  const page = pages(
     () => props.id,
-    (id) => {
-      setIssue(undefined);
-      let active = true;
-      void screen.client.call("issue.get", { id }).then((result) => {
-        if (active && result.status === "completed") setIssue(result.value);
-      });
-      return () => {
-        active = false;
-      };
+    async (id, _, options) => {
+      const result = await screen.client.call("issue.get", { id }, options);
+      if (result.status === "completed") return { rows: [result.value] };
     },
+    (rows) => saveIssue(rows[0]!),
   );
-  return <Show when={issue()}>{(row) => <IssueContent screen={screen} issue={row()} saveIssue={setIssue} />}</Show>;
+  screen.client.follow("issue.get", page.reload);
+  return <Show when={issue()}>{(row) => <IssueContent screen={screen} issue={row()} saveIssue={saveIssue} />}</Show>;
 }
 
 function IssueValues(props: { screen: Screen; issue: Issue }) {
@@ -95,6 +95,8 @@ function IssueContent(props: { screen: Screen; issue: Issue; saveIssue: (issue: 
   const { screen } = props;
   const { client, lookups } = screen;
   const submission = client.submission();
+  const issueId = props.issue.id;
+  let opened = props.issue;
   const [panel, setPanel] = createSignal<Edit>();
   const [status, setStatus] = createSignal<string | null>(null);
   const [assignee, setAssignee] = createSignal<string | null>(null);
@@ -104,20 +106,22 @@ function IssueContent(props: { screen: Screen; issue: Issue; saveIssue: (issue: 
   const [updated, setUpdated] = createSignal(0);
   const [tab, setTab] = createSignal<string>("Description");
   const ancestors = pages(
-    () => ({ id: props.issue.id, revision: updated(), allowed: client.holds("issue.ancestors") }),
-    async ({ id, allowed }) => {
+    () => ({ id: issueId, revision: updated(), allowed: client.holds("issue.ancestors") }),
+    async ({ id, allowed }, _, options) => {
       if (!allowed) return;
-      const reply = await client.call("issue.ancestors", { id });
+      const reply = await client.call("issue.ancestors", { id }, options);
       if (reply.status === "completed") return { rows: reply.value.rows };
     },
   );
+  client.follow("issue.ancestors", ancestors.reload);
   const children = () => client.holds("issue.list");
   const milestone = () => lookups.types().some((type) => type.id === props.issue.type_id && type.code === "milestone");
   const closed = () => lookups.statuses().some((status) => status.id === props.issue.status_id && status.closed);
 
   function show(edit: Edit) {
     submission.reset();
-    setStatus(String(props.issue.status_id));
+    opened = props.issue;
+    setStatus(String(opened.status_id));
     setAssignee(props.issue.assignee_id ?? null);
     const last = ancestors.rows().at(-1);
     setParent(
@@ -131,7 +135,7 @@ function IssueContent(props: { screen: Screen; issue: Issue; saveIssue: (issue: 
   async function change(
     operation: EditOperation,
     request: (current: Issue) => ReturnType<typeof submission.call<"issue.edit">>,
-    current = props.issue,
+    current = panel() ? opened : props.issue,
   ) {
     if (pending()) return;
     setPending(true);
@@ -183,10 +187,10 @@ function IssueContent(props: { screen: Screen; issue: Issue; saveIssue: (issue: 
       <Show when={ancestors.rows().length > 0}>
         <nav aria-label="Parent issues">
           <ol class="tracker-path">
-            <For each={ancestors.rows()}>
+            <For each={ancestors.rows()} keyed={(ancestor) => ancestor.id}>
               {(ancestor) => (
                 <li>
-                  <IssueLink screen={screen} row={ancestor} />
+                  <IssueLink screen={screen} row={ancestor()} />
                 </li>
               )}
             </For>
@@ -201,7 +205,7 @@ function IssueContent(props: { screen: Screen; issue: Issue; saveIssue: (issue: 
         <ChildCounts screen={screen} issue={props.issue} closed={closed()} revision={updated()} />
       </Show>
       <Show when={milestone() && client.holds("issue.blocker_summary")}>
-        <BlockerSummary screen={screen} id={props.issue.id} revision={updated()} />
+        <BlockerSummary screen={screen} id={issueId} revision={updated()} />
       </Show>
       <div class="tracker-actions">
         <For each={edits}>
@@ -244,12 +248,7 @@ function IssueContent(props: { screen: Screen; issue: Issue; saveIssue: (issue: 
       <Show when={panel() && canEdit()}>
         <div class="tracker-editor">
           <Show when={panel() === "Edit"}>
-            <EditIssueForm
-              screen={screen}
-              issue={props.issue}
-              pending={blocked()}
-              save={(fields) => void edit(fields)}
-            />
+            <EditIssueForm screen={screen} issue={opened} pending={blocked()} save={(fields) => void edit(fields)} />
           </Show>
           <Show when={panel() === "Status"}>
             <Picker label="Status" choices={choices("status", lookups.statuses())} id={status()} set={setStatus} />
@@ -283,13 +282,7 @@ function IssueContent(props: { screen: Screen; issue: Issue; saveIssue: (issue: 
             </Action>
           </Show>
           <Show when={panel() === "Set parent"}>
-            <IssuePicker
-              screen={screen}
-              label="Parent issue"
-              exclude={props.issue.id}
-              selected={parent()}
-              set={setParent}
-            />
+            <IssuePicker screen={screen} label="Parent issue" exclude={issueId} selected={parent()} set={setParent} />
             <Action
               client={client}
               operation="issue.edit"
@@ -368,20 +361,20 @@ function IssueContent(props: { screen: Screen; issue: Issue; saveIssue: (issue: 
             </a>
           </Show>
           <Show when={children()}>
-            <Children screen={screen} id={props.issue.id} />
+            <Children screen={screen} id={issueId} />
           </Show>
         </Tabs.Content>
         <Tabs.Content value="Dependencies">
-          <Dependencies screen={screen} id={props.issue.id} onChange={() => setUpdated((revision) => revision + 1)} />
+          <Dependencies screen={screen} id={issueId} onChange={() => setUpdated((revision) => revision + 1)} />
         </Tabs.Content>
         <Tabs.Content value="Documents">
-          <IssueDocuments screen={screen} id={props.issue.id} />
+          <IssueDocuments screen={screen} id={issueId} />
         </Tabs.Content>
         <Tabs.Content value="Files">
-          <IssueFiles screen={screen} id={props.issue.id} />
+          <IssueFiles screen={screen} id={issueId} />
         </Tabs.Content>
         <Tabs.Content value="Comments">
-          <IssueComments screen={screen} id={props.issue.id} />
+          <IssueComments screen={screen} id={issueId} />
         </Tabs.Content>
       </Tabs>
     </section>
@@ -391,17 +384,22 @@ function IssueContent(props: { screen: Screen; issue: Issue; saveIssue: (issue: 
 function ChildCounts(props: { screen: Screen; issue: Issue; closed: boolean; revision: number }) {
   const { client } = props.screen;
   const page = pages(
-    () => ({ issue: props.issue, revision: props.revision }),
-    async ({ issue }) => {
+    () => props.revision,
+    async (_revision, _cursor, options) => {
+      const issue = props.issue;
       let cursor: string | undefined;
       do {
-        const result = await readIssues(client, {
-          search: issue.number,
-          include_closed: true,
-          limit: 50,
-          ...(cursor ? { after_cursor: cursor } : {}),
-        });
-        if (result.status !== "completed") return;
+        const result = await readIssues(
+          client,
+          {
+            search: issue.number,
+            include_closed: true,
+            limit: 50,
+            ...(cursor ? { after_cursor: cursor } : {}),
+          },
+          options,
+        );
+        if (options.signal.aborted || (options.background && document.hidden) || result.status !== "completed") return;
         const rows: IssueRow[] = result.value.rows;
         const found = rows.find((row) => row.id === issue.id);
         if (found) return { rows: [found] };
@@ -410,6 +408,7 @@ function ChildCounts(props: { screen: Screen; issue: Issue; closed: boolean; rev
       return { rows: [] as IssueRow[] };
     },
   );
+  client.follow("issue.list", page.reload);
   return (
     <Show when={page.rows()[0]}>
       {(row) => (
@@ -440,7 +439,9 @@ function Children(props: { screen: Screen; id: string }) {
             </tr>
           </thead>
           <tbody>
-            <For each={page.rows()}>{(row) => <ChildRow screen={props.screen} row={row} />}</For>
+            <For each={page.rows()} keyed={(row) => row.id}>
+              {(row) => <ChildRow screen={props.screen} row={row()} />}
+            </For>
           </tbody>
         </table>
       </div>
@@ -450,6 +451,7 @@ function Children(props: { screen: Screen; id: string }) {
 }
 
 function ChildRow(props: { screen: Screen; row: IssueRow }) {
+  const id = props.row.id;
   const [expanded, setExpanded] = createSignal(false);
   const content = createUniqueId();
   let toggle: HTMLButtonElement | undefined;
@@ -489,7 +491,7 @@ function ChildRow(props: { screen: Screen; row: IssueRow }) {
         columnSpan={2}
         restoreFocus={() => toggle}
       >
-        <Children screen={props.screen} id={props.row.id} />
+        <Children screen={props.screen} id={id} />
       </TableDetailRow>
     </>
   );
@@ -498,21 +500,22 @@ function ChildRow(props: { screen: Screen; row: IssueRow }) {
 function BlockerSummary(props: { screen: Screen; id: string; revision: number }) {
   const page = pages(
     () => ({ issue_id: props.id, revision: props.revision }),
-    async ({ issue_id }) => {
-      const reply = await props.screen.client.call("issue.blocker_summary", { issue_id });
+    async ({ issue_id }, _, options) => {
+      const reply = await props.screen.client.call("issue.blocker_summary", { issue_id }, options);
       if (reply.status === "completed") return { rows: reply.value.rows };
     },
   );
+  props.screen.client.follow("issue.blocker_summary", page.reload);
   return (
     <Show when={page.rows().length}>
       <h3>Milestone blockers</h3>
       <ul>
-        <For each={page.rows()}>
+        <For each={page.rows()} keyed={(row) => `${row.type_id}/${row.status_id}`}>
           {(row) => (
             <li>
-              {props.screen.lookups.types().find((item) => item.id === row.type_id)?.name ?? row.type_id},{" "}
-              {props.screen.lookups.statuses().find((item) => item.id === row.status_id)?.name ?? row.status_id}:{" "}
-              {row.count}
+              {props.screen.lookups.types().find((item) => item.id === row().type_id)?.name ?? row().type_id},{" "}
+              {props.screen.lookups.statuses().find((item) => item.id === row().status_id)?.name ?? row().status_id}:{" "}
+              {row().count}
             </li>
           )}
         </For>
@@ -590,11 +593,14 @@ function DependencyList(props: {
   pending: boolean;
   remove: (row: IssueRow) => Promise<void>;
 }) {
-  const query = createMemo<Filters>(() => {
-    void props.revision; // Reload the same filter after a dependency change.
-    return { [props.filter]: props.id, include_closed: true };
-  });
+  const query = createMemo<Filters>(() => ({ [props.filter]: props.id, include_closed: true }));
   const page = issuePage(props.screen.client, query);
+  createEffect(
+    () => props.revision,
+    (_, previous) => {
+      if (previous !== undefined) page.reload();
+    },
+  );
   const url = () => new URLSearchParams({ [props.filter]: props.id, include_closed: "true" });
   const blockers = () => props.filter === "blocks";
   return (
@@ -605,14 +611,17 @@ function DependencyList(props: {
         <a href={props.screen.href(`board?${url()}`)}>View on Board</a>
       </div>
       <ul>
-        <For each={page.rows()}>
+        <For each={page.rows()} keyed={(row) => row.id}>
           {(row) => (
             <li>
-              <IssueLink screen={props.screen} row={row} children={`${row.number} ${row.title}`} /> · {row.status_name}
+              <IssueLink screen={props.screen} row={row()} children={`${row().number} ${row().title}`} /> ·{" "}
+              {row().status_name}
               <Show
                 when={
                   blockers() &&
-                  props.screen.lookups.statuses().some((status) => status.code === row.status_code && status.completed)
+                  props.screen.lookups
+                    .statuses()
+                    .some((status) => status.code === row().status_code && status.completed)
                 }
               >
                 {" "}
@@ -622,7 +631,7 @@ function DependencyList(props: {
                 client={props.screen.client}
                 operation="issue.remove_dependency"
                 disabled={props.pending}
-                onClick={() => void props.remove(row)}
+                onClick={() => void props.remove(row())}
               >
                 Remove dependency
               </Action>
@@ -642,14 +651,19 @@ function IssueDocuments(props: { screen: Screen; id: string }) {
   const [pending, setPending] = createSignal(false);
   const page = pages(
     () => ({ issue_id: props.id, allowed: client.holds("issue.documents") }),
-    async ({ issue_id, allowed }, cursor) => {
+    async ({ issue_id, allowed }, cursor, options) => {
       if (!allowed) return;
-      const reply = await client.call("issue.documents", { issue_id, ...(cursor ? { after_cursor: cursor } : {}) });
+      const reply = await client.call(
+        "issue.documents",
+        { issue_id, ...(cursor ? { after_cursor: cursor } : {}) },
+        options,
+      );
       if (reply.status !== "completed") return;
       const { rows } = reply.value;
       return { rows, next: rows.length === 100 ? rows.at(-1)?.cursor : undefined };
     },
   );
+  client.follow("issue.documents", page.reload);
   async function change(operation: "issue.link_document" | "issue.unlink_document", document_id: string) {
     if (pending()) return;
     setPending(true);
@@ -667,18 +681,18 @@ function IssueDocuments(props: { screen: Screen; id: string }) {
   return (
     <>
       <ul>
-        <For each={page.rows()}>
+        <For each={page.rows()} keyed={(row) => row.id}>
           {(row) => (
             <li>
-              <Show when={client.holds("document.get")} fallback={row.title}>
-                <a href={props.screen.href(documentPath(row.id))}>{row.title}</a>
+              <Show when={client.holds("document.get")} fallback={row().title}>
+                <a href={props.screen.href(documentPath(row().id))}>{row().title}</a>
               </Show>
-              <Show when={row.archived}> (archived)</Show>
+              <Show when={row().archived}> (archived)</Show>
               <Action
                 client={client}
                 operation="issue.unlink_document"
                 disabled={pending()}
-                onClick={() => void change("issue.unlink_document", row.id)}
+                onClick={() => void change("issue.unlink_document", row().id)}
               >
                 Unlink
               </Action>
@@ -733,20 +747,34 @@ function IssueComments(props: { screen: Screen; id: string }) {
       return next;
     });
   }
-  async function readComments(issueId: string, cursor?: string) {
-    const reply = await client.call("issue_comment.query", {
-      filter: { issue_id: [issueId] },
-      ...(cursor ? { cursor } : {}),
-    });
+  async function readComments(issueId: string, cursor?: string, options?: ReadOptions) {
+    const reply = await client.call(
+      "issue_comment.query",
+      {
+        filter: { issue_id: [issueId] },
+        ...(cursor ? { cursor } : {}),
+      },
+      options,
+    );
     if (reply.status === "completed") {
-      remember(reply.value.item);
+      if (!options) remember(reply.value.item);
       return { rows: reply.value.item, next: reply.value.next_cursor };
     }
   }
-  const page = pages(visibleIssue, async (issueId, cursor) => {
-    if (!issueId) return;
-    const result = await readComments(issueId, cursor);
-    if (result) return { rows: result.rows.map((row) => row.id), next: result.next };
+  const page = pages(
+    visibleIssue,
+    async (issueId, cursor, options) => {
+      if (issueId) return readComments(issueId, cursor, options);
+    },
+    remember,
+  );
+  client.follow("issue_comment.query", page.reload);
+  client.follow("issue_comment.query", props.screen.lookups.reloadMembers);
+  const visibleIds = createMemo(() => {
+    if (!visibleIssue()) return [];
+    const ids = new Set(page.rows().map((row) => row.id));
+    for (const id of edits().keys()) ids.add(id);
+    return [...ids];
   });
   function setEdit(id: string, edit: CommentEdit | undefined) {
     setEdits((previous) => {
@@ -792,7 +820,7 @@ function IssueComments(props: { screen: Screen; id: string }) {
   }
   return (
     <>
-      <For each={page.rows()}>
+      <For each={visibleIds()}>
         {(id) => (
           <IssueComment
             screen={props.screen}

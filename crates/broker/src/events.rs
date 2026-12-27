@@ -14,38 +14,57 @@ pub const EVENT_STREAM_MAX_BYTES: u32 = 256 * 1024 * 1024;
 pub(crate) const EVENT_LIFETIME: Duration = Duration::from_hours(7 * 24);
 
 /// Declare the source stream.
-pub fn source_stream_config(target: &Triple, nats_members: NonZeroU32) -> stream::Config {
+pub fn source_stream_config(
+    target: &Triple,
+    nats_members: NonZeroU32,
+    age: Option<Duration>,
+) -> stream::Config {
     let (org, project, env) = (&target.org, &target.project, &target.env);
     stream_config(
         name::stream_name(org, project, env),
         name::stream_subjects(org, project, env),
         nats_members,
+        age,
     )
 }
 
 /// Declare the Topic stream.
-pub fn topic_stream_config(target: &Triple, nats_members: NonZeroU32) -> stream::Config {
+pub fn topic_stream_config(
+    target: &Triple,
+    nats_members: NonZeroU32,
+    age: Option<Duration>,
+) -> stream::Config {
     let (org, project, env) = (&target.org, &target.project, &target.env);
     stream_config(
         name::topic_stream_name(org, project, env),
         name::topic_stream_subjects(org, project, env),
         nats_members,
+        age,
     )
 }
 
 /// Declare one event stream with explicit broker defaults.
-fn stream_config(name: String, subjects: String, nats_members: NonZeroU32) -> stream::Config {
+fn stream_config(
+    name: String,
+    subjects: String,
+    nats_members: NonZeroU32,
+    age: Option<Duration>,
+) -> stream::Config {
     stream::Config {
         name,
         subjects: vec![subjects],
         storage: StorageType::File,
         num_replicas: nats_members.get() as usize,
-        retention: RetentionPolicy::Limits,
+        retention: if age.is_some() {
+            RetentionPolicy::Limits
+        } else {
+            RetentionPolicy::Interest
+        },
         duplicate_window: wamn_event::reader::CDC_DUPLICATE_WINDOW,
         max_consumers: -1,
         max_messages: -1,
         max_bytes: i64::from(EVENT_STREAM_MAX_BYTES),
-        max_age: EVENT_LIFETIME,
+        max_age: age.unwrap_or(EVENT_LIFETIME),
         discard: stream::DiscardPolicy::Old,
         max_messages_per_subject: -1,
         max_message_size: -1,
@@ -181,7 +200,7 @@ mod tests {
         for count in [1, 3] {
             let nats_members = NonZeroU32::new(count).unwrap();
             assert_eq!(
-                source_stream_config(&target, nats_members).num_replicas,
+                source_stream_config(&target, nats_members, None).num_replicas,
                 count as usize
             );
         }
@@ -196,6 +215,7 @@ mod tests {
                 "widgets".parse().unwrap(),
             ),
             NonZeroU32::MIN,
+            None,
         );
         assert!(stream_config_matches(&expected, &expected.clone()));
         let foreign = Source {

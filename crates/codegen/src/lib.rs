@@ -29,6 +29,7 @@ mod kcl;
 mod key;
 mod materialize;
 mod openapi;
+mod read_tables;
 mod sql;
 mod sql_analysis;
 mod sql_quote;

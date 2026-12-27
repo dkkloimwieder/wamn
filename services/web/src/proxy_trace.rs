@@ -59,6 +59,7 @@ impl Injector for TraceHeaders<'_> {
 }
 
 pub(super) struct ResponseBody {
+    pub(super) stream_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     body: Incoming,
     lease: Option<Lease>,
     transfer: Option<BodyTrace>,
@@ -73,6 +74,7 @@ impl ResponseBody {
             Some(lease)
         };
         Self {
+            stream_permit: None,
             body,
             lease,
             transfer,
@@ -105,6 +107,7 @@ impl Body for ResponseBody {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         if matches!(&frame, Poll::Ready(Some(Err(_)))) {
             drop(self.lease.take());
+            drop(self.stream_permit.take());
             drop(self.transfer.take());
         } else if self.body.is_end_stream()
             || matches!(&frame, Poll::Ready(None))
@@ -113,6 +116,7 @@ impl Body for ResponseBody {
             if let Some(lease) = self.lease.take() {
                 lease.reuse();
             }
+            drop(self.stream_permit.take());
             drop(self.transfer.take());
         }
         frame

@@ -74,6 +74,14 @@ pub struct AppHandler {
     pub role: wamn_role::RoleName,
 }
 
+/// A captured model whose changes can affect a read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadModel {
+    pub package: wamn_package::PackageName,
+    pub model: wamn_package::manifest::source_name::SourceName,
+}
+
 /// The host policy of one component export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -83,6 +91,8 @@ pub struct AppOperation {
     /// The sibling component name used for dispatch in the WorkloadDaemonSet.
     pub component: String,
     pub public: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_models: Option<BTreeSet<ReadModel>>,
     pub host_transaction: bool,
     /// SQL admission mode, preserving delete as a distinct operation type.
     /// Absent for exports without a package operation contract (such as palette nodes).
@@ -226,6 +236,7 @@ mod tests {
                                 handler: None,
                                 component: (*sibling).to_owned(),
                                 public: true,
+                                read_models: None,
                                 host_transaction: true,
                                 type_: Some(AppOperationType::Write),
                                 idempotency_key: None,

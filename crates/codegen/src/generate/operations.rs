@@ -340,6 +340,7 @@ fn describe_custom_operation(
             .transpose()?
     };
     let operation_contract = wamn_package::OperationContract {
+        read_tables: None,
         type_: operation.type_,
         visibility: operation.visibility,
         statements,
@@ -714,6 +715,7 @@ fn describe_model_operation<'a>(
         display_field: operation.display_field.clone(),
     });
     let operation_contract = wamn_package::OperationContract {
+        read_tables: None,
         type_: match action {
             CrudAction::Get => wamn_package::OperationType::Get,
             CrudAction::Query => wamn_package::OperationType::Query,

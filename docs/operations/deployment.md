@@ -962,6 +962,19 @@ Set `storage_class` in the same entry to select a Kubernetes StorageClass for th
 If you omit `storage_class`, Kubernetes uses the default storage class for the disk.
 To enable backups for a project, set `backup.cadence` and `backup.retention` in its `database` entry.
 
+### Event retention
+
+Set `projects[].event_retention` in the environment file. For example, add this setting alongside a project's `database` entry.
+
+```yaml
+event_retention: {data_change: none, topic: 7d}
+```
+
+Each field defaults to `none`. The stream then keeps only messages waiting for interested consumers, for up to seven days.
+To retain delivered messages too, use a whole number of days from `1d` through `99999d`.
+Each stream holds at most 256 MiB and drops the oldest messages first.
+Environment apply changes the [streams](../architecture/platform-services.md#events) in place. Shortening retention can discard messages permanently.
+
 ### Project database parameters
 
 Use `projects[].database.parameters` to override PostgreSQL defaults.
@@ -1599,6 +1612,7 @@ The edge reads `s3://wamn-web` with the keys from `hosts/wamn-object-store`.
 
 The app HTTP Service carries native files, workflows, and other application calls.
 Web translates `/<project>/<app>/api/files` and `/<project>/<app>/api/flow` to the host paths `/api/<app>/files` and `/api/<app>/flow`.
+Web forwards [screen updates](screen-updates.md) from `/<project>/<app>/api/updates` to `/api/<app>/updates`.
 Web forwards `HEAD /<project>/<app>/api/health` to `/api/health` on the app Service.
 Use `https://<host>/<project>/<app>/api` as the base URL for the app OpenAPI paths.
 The browser app loads its assets and configuration from the mount.

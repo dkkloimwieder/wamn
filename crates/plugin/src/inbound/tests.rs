@@ -16,6 +16,7 @@ fn request(state: RequestState) -> InboundRequest {
         handler: None,
         component: "shop".into(),
         public: true,
+        read_models: None,
         host_transaction: false,
         type_: None,
         idempotency_key: None,

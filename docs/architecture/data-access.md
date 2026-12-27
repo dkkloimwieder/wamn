@@ -1186,6 +1186,7 @@ List and clear apply only to author objects.
 
 The app HTTP Service carries file transfers.
 Web translates `/<project>/<app>/api/files` and its child paths to the host path `/api/<app>/files`.
+The same Service handles [screen updates](../operations/screen-updates.md) under the separate `updates` path.
 Web streams upload bodies to the Service.
 The storage layer still refuses sizes outside the metadata integer range.
 

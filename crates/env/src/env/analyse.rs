@@ -30,6 +30,7 @@ pub fn select_app(
         drain_bound_seconds: document.drain_bound_seconds,
         revocation_seconds: document.revocation_seconds,
         guest_pool_size: document.guest_pool_size,
+        event_retention: document.event_retention,
         database: document.database.clone(),
         apps: BTreeMap::from([(name.to_owned(), selection.clone())]),
         settings: crate::registry::configuration::EnvSettings {

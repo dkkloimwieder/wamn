@@ -14,7 +14,7 @@ use wamn_registry::{
 use super::{AppliedProjectSettings, ReaderChart, render_project_values};
 use crate::env::{
     database::DatabaseConnection,
-    document::{EnvDocument, EnvFile},
+    document::{EnvDocument, EnvFile, EventRetention},
     ensure::host_values,
     lifecycle,
     refresh::{self, HostSizing, read_host_projects},
@@ -73,6 +73,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     for document in &documents {
         let triple = document.triple();
         let applied = AppliedProjectSettings {
+            event_retention: document.event_retention,
             pending_capacity: None,
             database: document.database.clone().unwrap(),
             postgres: old_settings.clone(),
@@ -377,6 +378,7 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
                      {"name": "support", "database": database, "apps": {"support": {}}}]
     }))?;
     let applied = AppliedProjectSettings {
+        event_retention: EventRetention::default(),
         pending_capacity: None,
         database: serde_json::from_value(database)?,
         postgres: PostgresSettings {
@@ -666,6 +668,7 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
     let apps: [AppName; 1] = ["billing".parse()?];
     for instances in [1, 2] {
         let applied = AppliedProjectSettings {
+            event_retention: EventRetention::default(),
             pending_capacity: None,
             database: serde_json::from_value(
                 json!({"instances": instances, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"}),
@@ -728,6 +731,7 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
     let instance = "abcd1234".parse()?;
     let app = triple.project.as_str().parse()?;
     let applied = AppliedProjectSettings {
+        event_retention: EventRetention::default(),
         pending_capacity: None,
         database: serde_json::from_value(
             json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"}),
@@ -968,6 +972,7 @@ async fn reader_restart_omits_replaced_table_without_mapping() -> anyhow::Result
     .await?;
     assert!(!tables.is_empty());
     let mut saved = AppliedProjectSettings {
+        event_retention: EventRetention::default(),
         pending_capacity: None,
         database: serde_json::from_value(
             json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "1Gi"}),
@@ -1164,6 +1169,7 @@ async fn publication_keeps_mapped_table_after_model_removal() -> anyhow::Result<
     assert!(mapped);
 
     let mut saved = AppliedProjectSettings {
+        event_retention: EventRetention::default(),
         pending_capacity: None,
         database: serde_json::from_value(
             json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "1Gi"}),

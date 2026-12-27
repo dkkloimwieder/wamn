@@ -122,6 +122,7 @@ fn edge_pod_count_connection_limit_and_health_port_render() -> anyhow::Result<()
     let objects = render_platform_with(values.clone(), &templates)?;
     // wamn-web owns the default connection limit.
     assert!(web_settings(&objects)?.get("max_connections").is_none());
+    assert!(web_settings(&objects)?.get("max_streams").is_none());
     // The readiness probe and the load balancer health check read the health listener.
     let container = &find(&objects, "Deployment")?["spec"]["template"]["spec"]["containers"][0];
     assert_eq!(container["readinessProbe"]["httpGet"]["port"], "health");
@@ -149,6 +150,9 @@ fn edge_pod_count_connection_limit_and_health_port_render() -> anyhow::Result<()
 
     // One pod, as on kind, keeps a surge rollout.
     values["edge"]["replicas"] = json!(1);
+    values["edge"]["maxStreams"] = json!(0);
+    assert!(render_platform_with(values.clone(), &templates).is_err());
+    values["edge"]["maxStreams"] = json!(128);
     values["edge"]["maxConnections"] = json!(2048);
     let objects = render_platform_with(values, &templates)?;
     let deployment = find(&objects, "Deployment")?;
@@ -157,6 +161,7 @@ fn edge_pod_count_connection_limit_and_health_port_render() -> anyhow::Result<()
         deployment["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"],
         0
     );
+    assert_eq!(web_settings(&objects)?["max_streams"], 128);
     assert_eq!(web_settings(&objects)?["max_connections"], 2048);
     Ok(())
 }

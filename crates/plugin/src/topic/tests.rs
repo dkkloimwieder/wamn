@@ -53,6 +53,7 @@ fn app() -> AppConfig {
             handler: None,
             component: "orders".into(),
             public: false,
+            read_models: None,
             host_transaction,
             type_: None,
             idempotency_key: None,

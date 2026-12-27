@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import { createTransport, keepSession, type SessionState } from "@wamn/web-runtime";
+import { createTransport, createUpdates, keepSession, type SessionState } from "@wamn/web-runtime";
 import { defineShell, ShellView } from "@wfe/shell";
 import { Theme } from "@wfe/components";
 import { Button } from "@wfe/components/fields";
@@ -53,7 +53,8 @@ export function Tracker(props: { org: string; mount: string }) {
     window.history.pushState({}, "", href(path));
     update();
   };
-  const client = createClient(createTransport({ baseUrl: href("api") }));
+  const baseUrl = href("api");
+  const client = createClient(createTransport({ baseUrl }), createUpdates(baseUrl));
   const choices = lookups(client);
   const [session, setSession] = createSignal<SessionState>();
   const [sessionNotice, setSessionNotice] = createSignal<string>();

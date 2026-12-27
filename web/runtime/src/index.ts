@@ -10,3 +10,4 @@ export {
 } from "./wire.js";
 export { createTransport, type Transport } from "./transport.js";
 export { enroll, keepSession, recover, resetPassword, type SessionState } from "./session.js";
+export { createUpdates } from "./updates.js";
