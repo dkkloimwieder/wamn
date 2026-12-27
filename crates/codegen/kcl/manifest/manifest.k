@@ -90,7 +90,7 @@ schema List:
 
 schema CustomOperation[name: str]:
     """A custom operation. Its permission defaults to its own name."""
-    type: "projection" | "command" | "event_handler"
+    type: "projection" | "command" | "event_handler" | "screen_topic"
     visibility: Visibility = "public"
     permission?: str = name
     component?: str
@@ -119,6 +119,11 @@ schema Projection[name: str](CustomOperation):
     type = "projection"
     changes?: bool
     sync?: bool
+
+schema ScreenTopic[name: str](CustomOperation):
+    type = "screen_topic"
+    connection = None
+    topics: [str]
 
 schema EventHandler[name: str](CustomOperation):
     type = "event_handler"
@@ -286,11 +291,11 @@ schema Package:
     # The target types the package runs on; cloud when unset.
     targets?: [Target]
     sequences?: {str:Sequence}
-    models: {str:Model}
+    models: {str:Model} = {}
     internal_relations?: {str:InternalRelation}
     custom_operations?: {str:CustomOperation}
     connections: {str:Connection} = {}
-    components: {str:Component}
+    components: {str:Component} = {}
     routes?: Routes
 
     check:

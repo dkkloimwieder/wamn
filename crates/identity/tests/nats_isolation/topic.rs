@@ -244,3 +244,50 @@ async fn a_topic_consumer_receives_its_topic_from_each_app() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn workflow_reads_screen_topics() -> Result<()> {
+    let platform = platform().await?;
+    register_projects(&platform).await?;
+    let stream = platform.topic_stream().await?;
+    let (native, _) = platform.connect_as(UserPurpose::WorkflowNative).await?;
+    let js = jetstream::new(native);
+    let name = &stream.cached_info().config.name;
+    let updates = js
+        .create_consumer_on_stream(
+            jetstream::consumer::pull::Config {
+                deliver_policy: jetstream::consumer::DeliverPolicy::New,
+                ack_policy: jetstream::consumer::AckPolicy::None,
+                inactive_threshold: Duration::from_secs(30),
+                ..Default::default()
+            },
+            name,
+        )
+        .await?;
+    let info = updates.get_info().await?;
+    let Triple { org, project, env } = target()?;
+    let subject = format!(
+        "{}portal.sales.x.created",
+        name::topic_prefix(&org, &project, &env)
+    );
+    js.publish(subject.clone(), "event".into()).await?.await?;
+    let mut batch = updates
+        .batch()
+        .max_messages(1)
+        .max_bytes(2 << 20)
+        .expires(WAIT)
+        .messages()
+        .await?;
+    let message = timeout(WAIT, batch.next())
+        .await?
+        .context("missing topic")?
+        .map_err(anyhow::Error::from_boxed)?;
+    assert!(message.subject.as_str() == subject && message.payload == "event");
+    assert!(
+        js.delete_consumer_from_stream(info.name, name)
+            .await?
+            .success
+    );
+    Ok(())
+}

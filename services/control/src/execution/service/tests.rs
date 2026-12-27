@@ -44,6 +44,7 @@ fn authorization(triple: &Triple, login: &url::Url) -> Result<Authorization> {
         env: triple.env.clone(),
         app: "shop".parse()?,
         grant_cache_seconds: 0,
+        screen_topics: std::collections::BTreeMap::new(),
         connections: vec![],
         components: vec![],
     })?;

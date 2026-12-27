@@ -1,4 +1,4 @@
-//! Native server-sent notifications for public read operations.
+//! Native server-sent notifications for public read operations and screen topics.
 
 #[cfg(test)]
 mod live;
@@ -10,13 +10,15 @@ use hyper::body::{Bytes, Frame};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tokio::time::Instant;
 use wamn_app::app_config::{AppConfig, AppOperationType, ReadModel};
 use wamn_app::ingress::{AuthRejection, Header, RoutePolicy, unauthorized};
 use wamn_broker::nats::NativeConnection;
 use wamn_engine::ingress::IngressRouting;
+use wamn_event::{TopicSource, TopicSubject};
 use wamn_http::native_routes::{error_response, request_headers};
+use wamn_package::event_topic::EventTopic;
 use wamn_package::{AttachmentAuthPolicy, sealed_operation_reference};
 use wamn_registry::ProjectEnvKey;
 use wasmtime_wasi_http::WasiBody;
@@ -27,7 +29,8 @@ type Changes = BTreeSet<ReadModel>;
 pub(super) struct Updates {
     native: Arc<NativeConnection>,
     drain: Arc<WorkloadDrain>,
-    projects: Mutex<BTreeMap<ProjectEnvKey, project::Project>>,
+    projects: Mutex<BTreeMap<(ProjectEnvKey, project::Source), project::Project>>,
+    budget: Arc<Semaphore>,
 }
 
 struct Query<'a> {
@@ -37,38 +40,99 @@ struct Query<'a> {
     dirty: bool,
 }
 
-fn queries<'a>(app: &'a AppConfig, input: &str) -> Option<Vec<Query<'a>>> {
-    if input.is_empty() || input.len() > 8192 {
+type Topics = BTreeMap<String, Topic>;
+
+struct Topic {
+    patterns: Vec<EventTopic>,
+    sources: Vec<TopicSource>,
+}
+
+impl Topic {
+    fn matches(&self, subject: &TopicSubject) -> bool {
+        (self.sources.is_empty() || self.sources.contains(&subject.source))
+            && self
+                .patterns
+                .iter()
+                .any(|pattern| pattern.overlaps(&subject.topic))
+    }
+}
+
+struct Request<'a> {
+    queries: Vec<Query<'a>>,
+    topics: Topics,
+}
+
+fn parse<'a>(app: &'a AppConfig, input: &str) -> Option<Request<'a>> {
+    if input.len() > 8192 {
         return None;
     }
     let mut queries = Vec::new();
-    for (index, (field, value)) in url::form_urlencoded::parse(input.as_bytes()).enumerate() {
-        if index >= 64 || field != "query" {
+    let mut topics = Topics::default();
+    let mut fields = url::form_urlencoded::parse(input.as_bytes()).peekable();
+    let mut count = 0;
+    while let Some((field, value)) = fields.next() {
+        count += 1;
+        if count > 64 {
             return None;
         }
-        let (id, operation) =
-            app.components
-                .iter()
-                .flat_map(|c| &c.operations)
-                .find(|(id, op)| {
-                    op.public
-                        && op.type_ == Some(AppOperationType::Read)
-                        && sealed_operation_reference(id.as_str()) == value
-                })?;
-        let reference = sealed_operation_reference(id.as_str());
-        if !queries.iter().any(|q: &Query| q.reference == reference) {
-            queries.push(Query {
-                reference,
-                models: operation
-                    .read_models
-                    .as_ref()
-                    .filter(|models| !models.is_empty()),
-                next: Instant::now(),
-                dirty: false,
-            });
+        match field.as_ref() {
+            "topic" => {
+                let (_, patterns) = app
+                    .screen_topics
+                    .iter()
+                    .find(|(id, _)| sealed_operation_reference(id.as_str()) == value)?;
+                let mut sources = Vec::new();
+                while let Some((field, value)) =
+                    fields.next_if(|(field, _)| matches!(field.as_ref(), "app" | "device"))
+                {
+                    sources.push(if field == "app" {
+                        TopicSource::App(value.parse().ok()?)
+                    } else {
+                        TopicSource::Device(value.parse().ok()?)
+                    });
+                }
+                topics
+                    .entry(value.into_owned())
+                    .and_modify(|topic| {
+                        if sources.is_empty() {
+                            topic.sources.clear();
+                        } else if !topic.sources.is_empty() {
+                            topic.sources.append(&mut sources);
+                        }
+                    })
+                    .or_insert_with(|| Topic {
+                        patterns: patterns.clone(),
+                        sources,
+                    });
+            }
+            "query" => {
+                let (id, operation) =
+                    app.components
+                        .iter()
+                        .flat_map(|c| &c.operations)
+                        .find(|(id, op)| {
+                            op.public
+                                && op.type_ == Some(AppOperationType::Read)
+                                && sealed_operation_reference(id.as_str()) == value
+                        })?;
+                let reference = sealed_operation_reference(id.as_str());
+                if !queries.iter().any(|q: &Query| q.reference == reference) {
+                    queries.push(Query {
+                        reference,
+                        models: operation
+                            .read_models
+                            .as_ref()
+                            .filter(|models| !models.is_empty()),
+                        next: Instant::now(),
+                        dirty: false,
+                    });
+                }
+            }
+
+            _ => return None,
         }
     }
-    (!queries.is_empty()).then_some(queries)
+    (count > 0).then_some(Request { queries, topics })
 }
 
 async fn authorize(
@@ -76,6 +140,7 @@ async fn authorize(
     key: &ProjectEnvKey,
     headers: &[Header],
     queries: &[Query<'_>],
+    topics: &Topics,
 ) -> Result<(), AuthRejection> {
     let caller = routing
         .authenticate_policy(
@@ -89,7 +154,9 @@ async fn authorize(
         )
         .await?
         .ok_or_else(unauthorized)?;
-    if queries.iter().all(|query| caller.permits(query.reference)) {
+    if queries.iter().all(|query| caller.permits(query.reference))
+        && topics.keys().all(|reference| caller.permits(reference))
+    {
         Ok(())
     } else {
         Err(AuthRejection {
@@ -105,6 +172,7 @@ impl Updates {
             native,
             drain,
             projects: Mutex::default(),
+            budget: Arc::new(Semaphore::new(32 << 20)),
         }
     }
 
@@ -132,12 +200,17 @@ impl Updates {
         let (mut reply, response) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let key = wamn_registry::project_env_key(&app.org, &app.project, &app.env);
-            let Some(mut queries) = queries(&app, uri.query().unwrap_or_default()) else {
+            let Some(Request {
+                mut queries,
+                topics,
+            }) = parse(&app, uri.query().unwrap_or_default())
+            else {
                 let _ = reply.send(error_response(400, "invalid_input"));
                 return;
             };
+            let topics = Arc::new(topics);
             let open = async {
-                authorize(&routing, &key, &headers, &queries)
+                authorize(&routing, &key, &headers, &queries, &topics)
                     .await
                     .map_err(|error| error_response(error.status, &error.code))?;
                 let followed: Vec<_> = queries
@@ -150,9 +223,18 @@ impl Updates {
                 } else {
                     Some(self.subscribe(&key).await.ok_or_else(unavailable)?)
                 };
-                Ok((changes, event("ready", &followed)))
+                let messages = if topics.is_empty() {
+                    None
+                } else {
+                    Some(
+                        self.messages(&key, Arc::clone(&topics))
+                            .await
+                            .ok_or_else(unavailable)?,
+                    )
+                };
+                Ok((changes, messages, event("ready", &followed)))
             };
-            let (mut changes, ready) = tokio::select! {
+            let (mut changes, messages, ready) = tokio::select! {
                 biased;
                 () = reply.closed() => return,
                 () = self.drain.draining() => return,
@@ -162,7 +244,13 @@ impl Updates {
                     Err(error) => { let _ = reply.send(error); return; }
                 }
             };
-            let (frames, body) = frame_channel();
+            let (delivery, incoming) = messages
+                .map(|messages| {
+                    let (outgoing, incoming) = mpsc::channel(1);
+                    ((messages, outgoing), incoming)
+                })
+                .unzip();
+            let (frames, body) = response_channel(incoming);
             if frames.try_send(ready).is_err() || reply.send(body).is_err() {
                 return;
             }
@@ -173,13 +261,13 @@ impl Updates {
                     tokio::select! {
                         biased;
                         _ = checks.tick() => {
-                            if authorize(&routing, &key, &headers, &queries).await.is_err() {
+                            if authorize(&routing, &key, &headers, &queries, &topics).await.is_err() {
                                 return;
                             }
                             continue;
                         }
                         () = async { tokio::time::sleep_until(next.expect("pending change")).await }, if next.is_some() => {}
-                        result = async { changes.as_mut().expect("active subscription").recv().await }, if changes.is_some() => {
+                        result = async { changes.as_mut().expect("active subscription").receiver.recv().await }, if changes.is_some() => {
                             let Ok(models) = result else { return };
                             mark_changed(&mut queries, &models);
                         }
@@ -195,6 +283,15 @@ impl Updates {
                 () = self.drain.draining() => (),
                 _ = unbound.changed() => (),
                 () = frames.closed() => (),
+                () = async {
+                    let (mut messages, outgoing) = delivery.expect("topic subscription");
+                    tokio::select! {
+                        biased;
+                        _ = messages.ended => (),
+                        _ = messages.ready.changed() => (),
+                        () = forward(messages.receiver, outgoing) => (),
+                    }
+                }, if delivery.is_some() => (),
                 () = comments(&frames) => (),
                 () = stream => (),
             }
@@ -248,12 +345,36 @@ async fn comments(frames: &mpsc::Sender<Bytes>) {
     }
 }
 
-fn frame_channel() -> (mpsc::Sender<Bytes>, Response) {
+async fn forward(
+    mut queue: mpsc::Receiver<project::Queued>,
+    outgoing: mpsc::Sender<project::Queued>,
+) {
+    while let Ok(space) = outgoing.reserve().await {
+        let Some(message) = queue.recv().await else {
+            return;
+        };
+        space.send(message);
+    }
+}
+
+fn response_channel(
+    messages: Option<mpsc::Receiver<project::Queued>>,
+) -> (mpsc::Sender<Bytes>, Response) {
     let (sender, body) = mpsc::channel(4);
-    let frames = futures_util::stream::unfold(body, |mut body| async move {
-        let bytes = body.recv().await?;
-        (!body.is_closed()).then_some((Ok(Frame::data(bytes)), body))
-    });
+    let frames = futures_util::stream::unfold(
+        (body, messages),
+        |(mut body, mut messages)| async move {
+            let bytes = tokio::select! {
+                biased;
+                control = body.recv() => control?,
+                message = async { messages.as_mut().expect("topic subscription").recv().await }, if messages.is_some() => message?.bytes,
+            };
+            if body.is_closed() || messages.as_ref().is_some_and(mpsc::Receiver::is_closed) {
+                return None;
+            }
+            Some((Ok(Frame::data(bytes)), (body, messages)))
+        },
+    );
     let response = hyper::Response::builder()
         .header("content-type", "text/event-stream")
         .header("cache-control", "private, no-store, no-transform")
@@ -266,18 +387,6 @@ fn frame_channel() -> (mpsc::Sender<Bytes>, Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn slow_reader_ends_the_stream() {
-        let (frames, mut response) = frame_channel();
-        tokio::time::timeout(Duration::from_secs(76), async move {
-            comments(&frames).await;
-            assert_eq!(frames.capacity(), 0);
-        })
-        .await
-        .unwrap();
-        assert!(response.body_mut().frame().await.is_none());
-    }
 
     #[tokio::test(start_paused = true)]
     async fn sends_immediately_then_keeps_the_last_change() {

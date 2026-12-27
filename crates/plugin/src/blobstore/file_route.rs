@@ -900,6 +900,7 @@ pub(crate) mod tests {
             env: "dev".parse()?,
             app: "orders".parse()?,
             grant_cache_seconds: 0,
+            screen_topics: std::collections::BTreeMap::new(),
             connections: vec![AppConnection {
                 name: alias.clone(),
                 selector: alias.clone().into(),
@@ -977,6 +978,7 @@ pub(crate) mod tests {
             env: "dev".parse()?,
             app: "orders".parse()?,
             grant_cache_seconds: 0,
+            screen_topics: std::collections::BTreeMap::new(),
             connections: Vec::new(),
             components: Vec::new(),
         });

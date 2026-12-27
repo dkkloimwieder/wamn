@@ -14,7 +14,6 @@
 //!
 use std::collections::{BTreeMap, BTreeSet};
 use wamn_identity_protocol::ADMIN_ROLE;
-use wamn_package::sealed_operation_reference;
 use wamn_postgres::operation_grant_lock::lock_operation_grants;
 use wamn_routes::HostAttachment;
 use wamn_routes::HostOperation;
@@ -276,7 +275,12 @@ impl AppRoutes<'_> {
                         .await
                         .map_err(anyhow::Error::from)?;
                     Ok(routes::PERMISSION_LIST
-                        .answer(self.permission_list(&request.role, &rows, &workflows))
+                        .answer(Self::permission_list(
+                            self.config,
+                            &request.role,
+                            &rows,
+                            &workflows,
+                        ))
                         .map_err(anyhow::Error::from)?)
                 })
                 .await
@@ -430,18 +434,13 @@ impl AppRoutes<'_> {
     /// List the operations that the release serves and the role's stored permissions.
     /// Show which permissions the role holds and which operations a grant can name.
     fn permission_list(
-        &self,
+        config: &AppConfig,
         role: &str,
         rows: &[String],
         workflows: &[String],
     ) -> PermissionListResult {
-        let served: BTreeSet<&str> = self
-            .config
-            .components
-            .iter()
-            .flat_map(|component| &component.operations)
-            .filter(|(_, operation)| operation.public)
-            .map(|(operation, _)| sealed_operation_reference(operation.as_str()))
+        let served: BTreeSet<&str> = config
+            .public_references()
             .chain(workflows.iter().map(String::as_str))
             .collect();
         let host: BTreeMap<String, HostRouteAuthority> = wamn_routes::HostRouteSet::App
@@ -503,6 +502,30 @@ mod tests {
             .expect("the application serves the number sequence set route")
     }
 
+    #[test]
+    fn screen_topic_is_served_and_grantable() -> anyhow::Result<()> {
+        let config = AppConfig {
+            org: "acme".parse()?,
+            project: "billing".parse()?,
+            env: "dev".parse()?,
+            app: "receiving".parse()?,
+            grant_cache_seconds: 0,
+            connections: Vec::new(),
+            components: Vec::new(),
+            screen_topics: BTreeMap::from([(
+                "overlay:reading/live@1.0.0".parse()?,
+                vec!["device.reading.*".parse()?],
+            )]),
+        };
+        let list = AppRoutes::permission_list(&config, "reader", &[], &[]);
+        assert!(
+            list.operations
+                .iter()
+                .any(|op| op.operation == "overlay:reading/live" && op.served && op.grantable)
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn file_lookup_reports_invalid_ids_and_unknown_fields() -> anyhow::Result<()> {
         let config = AppConfig {
@@ -511,6 +534,7 @@ mod tests {
             env: "dev".parse()?,
             app: "receiving".parse()?,
             grant_cache_seconds: 0,
+            screen_topics: std::collections::BTreeMap::new(),
             connections: Vec::new(),
             components: Vec::new(),
         };
@@ -660,6 +684,7 @@ mod tests {
             env: "dev".parse()?,
             app: "receiving".parse()?,
             grant_cache_seconds: 0,
+            screen_topics: std::collections::BTreeMap::new(),
             connections: Vec::new(),
             components: Vec::new(),
         };

@@ -72,6 +72,7 @@ async fn signature_observations_preserve_the_public_refusal() -> anyhow::Result<
         env: "dev".parse()?,
         app: "shop".parse()?,
         grant_cache_seconds: 0,
+        screen_topics: std::collections::BTreeMap::new(),
         components: vec![],
         connections: vec![],
     });

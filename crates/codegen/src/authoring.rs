@@ -69,6 +69,61 @@ mod tests {
     use wamn_schema::ir::CatalogIr;
 
     #[test]
+    fn screen_topic_overlay_needs_no_component_or_sql() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(
+            root.path().join(AUTHORED_MANIFEST),
+            r#"import manifest
+manifest.Package {
+    package = {id = "overlay", version = "1.0.0"}
+    custom_operations = {
+        "reading.live" = manifest.ScreenTopic("reading.live") {
+            topics = ["edge_device.reading.*"]
+        }
+    }
+}
+"#,
+        )?;
+        let source = prepare_source(root.path())?;
+        let mut manifest = apply_statement_types(
+            source.manifest().clone(),
+            &std::collections::BTreeMap::new(),
+        )?;
+        let catalog = CatalogIr::new(Vec::new());
+        derive_model(&catalog, &mut manifest, &[], &[])?;
+        let transactions = StatementTransactionality::default();
+        let input = GenerationInput::new(&catalog, &[], &transactions);
+        let corpus = sql_corpus(&input, &manifest)?;
+        assert!(corpus.statements.is_empty());
+        let mut package = generate_described(&input, &manifest, &corpus)?;
+        let operations = package.take_operations();
+        assert_eq!(
+            operations["reading.live"].operation.operation.as_str(),
+            "overlay:reading/live@1.0.0"
+        );
+        for file in package.files() {
+            assert!(!file.path().starts_with("generated/wit/"));
+            match file.path() {
+                crate::generate::publication::ATTACHMENTS
+                | crate::generate::publication::COMPONENTS => {
+                    assert!(
+                        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(
+                            file.bytes()
+                        )?
+                        .is_empty()
+                    );
+                }
+                "generated/openapi.json" => {
+                    let api: serde_json::Value = serde_json::from_slice(file.bytes())?;
+                    assert!(api["paths"].as_object().unwrap().is_empty());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn handler_transaction_reaches_the_manifest() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/fixtures");
         for (package, handler, expected) in [

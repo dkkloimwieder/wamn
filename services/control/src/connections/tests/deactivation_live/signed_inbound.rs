@@ -90,6 +90,7 @@ async fn published_signature_accepts_control_hmac_credential() -> anyhow::Result
         env: "dev".parse()?,
         app: "sales".parse()?,
         grant_cache_seconds: 0,
+        screen_topics: std::collections::BTreeMap::new(),
         components: vec![],
         connections: vec![],
     });

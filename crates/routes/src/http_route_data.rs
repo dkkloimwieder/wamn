@@ -222,7 +222,8 @@ fn read_cache_control(type_: OperationType, policy: &AttachmentAuthPolicy) -> Op
         | OperationType::Update
         | OperationType::Delete
         | OperationType::Command
-        | OperationType::EventHandler => None,
+        | OperationType::EventHandler
+        | OperationType::ScreenTopic => None,
     }
 }
 

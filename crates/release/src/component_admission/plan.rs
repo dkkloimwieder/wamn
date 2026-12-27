@@ -255,6 +255,9 @@ pub(super) fn expected_operation_contracts(
         }
     }
     for (local_operation, operation) in &manifest.custom_operations {
+        if operation.type_ == wamn_package::OperationType::ScreenTopic {
+            continue;
+        }
         insert_expected_operation(
             manifest,
             &mut expected,

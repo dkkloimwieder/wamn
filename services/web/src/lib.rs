@@ -58,6 +58,7 @@ const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 // The UI creates style elements and sets inline styles. Scripts load from the same origin.
 const PLATFORM_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'";
 
+mod browser;
 mod browser_session;
 mod proxy_trace;
 mod upstream;
@@ -605,6 +606,9 @@ async fn proxy_upstream(
             Err(_) => return Ok(boxed(empty(StatusCode::GATEWAY_TIMEOUT))),
         };
     if response.status() == StatusCode::OK {
+        if permit.is_some() {
+            response.extensions_mut().insert(browser::Updates);
+        }
         response.body_mut().stream_permit = permit;
     }
     remove_hop_headers(response.headers_mut());
@@ -861,6 +865,8 @@ async fn serve_connection(
     mut draining: watch::Receiver<()>,
 ) {
     let admitted = permit.is_some();
+    let browser = &browser::Connection::default();
+    let stream = browser.wrap(stream);
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
         let front = Arc::clone(&front);
         async move {
@@ -885,6 +891,7 @@ async fn serve_connection(
             } else {
                 boxed(empty(StatusCode::SERVICE_UNAVAILABLE))
             };
+            browser.response(&response);
             response_headers(response.headers_mut());
             Ok::<_, Infallible>(response)
         }
@@ -1047,21 +1054,23 @@ mod tests {
         }
     }
 
-    async fn request_updates(
+    fn browser_connection(
         proxy: Arc<Proxy>,
         address: SocketAddr,
     ) -> (
-        Response<hyper::body::Incoming>,
+        tokio::io::DuplexStream,
         tokio::task::JoinHandle<Result<(), hyper::Error>>,
     ) {
         let mut route = row('a');
         route.upstream_host = address.to_string();
         let (browser, web) = tokio::io::duplex(4096);
-        tokio::spawn(async move {
-            let service = service_fn(|request: hyper::Request<hyper::body::Incoming>| {
+        let server = tokio::spawn(async move {
+            let connection = browser::Connection::default();
+            let web = connection.wrap(web);
+            let service = service_fn(|request: hyper::Request<hyper::body::Incoming>| async {
                 let path = upstream_path(request.uri().path(), route.release.app.as_ref().unwrap())
                     .unwrap();
-                proxy_upstream(
+                let response = proxy_upstream(
                     &route,
                     request,
                     &proxy,
@@ -1070,11 +1079,25 @@ mod tests {
                     path,
                     "https://identity.example",
                 )
+                .await?;
+                connection.response(&response);
+                Ok::<_, anyhow::Error>(response)
             });
-            let _ = hyper::server::conn::http1::Builder::new()
+            hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(web), service)
-                .await;
+                .await
         });
+        (browser, server)
+    }
+
+    async fn request_updates(
+        proxy: Arc<Proxy>,
+        address: SocketAddr,
+    ) -> (
+        Response<hyper::body::Incoming>,
+        tokio::task::JoinHandle<Result<(), hyper::Error>>,
+    ) {
+        let (browser, _server) = browser_connection(proxy, address);
         let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(browser))
             .await
             .unwrap();
@@ -1087,6 +1110,16 @@ mod tests {
         (client.send_request(request).await.unwrap(), driver)
     }
 
+    async fn accept_request(listener: &TcpListener) -> (tokio::net::TcpStream, String) {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let (host, _) = listener.accept().await.unwrap();
+        let mut host = tokio::io::BufReader::new(host);
+        let mut line = String::new();
+        host.read_line(&mut line).await.unwrap();
+        (host.into_inner(), line)
+    }
+
     async fn open_updates(
         proxy: &Arc<Proxy>,
         listener: &TcpListener,
@@ -1095,16 +1128,12 @@ mod tests {
         tokio::task::JoinHandle<Result<(), hyper::Error>>,
         tokio::net::TcpStream,
     ) {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncWriteExt as _;
 
         let request = request_updates(Arc::clone(proxy), listener.local_addr().unwrap());
         let upstream = async {
-            let (host, _) = listener.accept().await.unwrap();
-            let mut host = tokio::io::BufReader::new(host);
-            let mut line = String::new();
-            host.read_line(&mut line).await.unwrap();
+            let (mut host, line) = accept_request(listener).await;
             assert!(line.starts_with("GET /api/stock/updates?query=a&query=b "));
-            let mut host = host.into_inner();
             host.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: first\n\n").await.unwrap();
             host
         };
@@ -1121,6 +1150,94 @@ mod tests {
                 .strip_prefix(frame.data_ref().unwrap().as_ref())
                 .unwrap();
         }
+    }
+
+    async fn stalled_response(
+        path: &str,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<Result<(), hyper::Error>>,
+        tokio::net::TcpStream,
+        Arc<Proxy>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Arc::new(
+            configured_proxy(
+                include_bytes!("fixtures/rollout-ca.pem"),
+                Duration::from_secs(3),
+                NonZeroUsize::MIN,
+            )
+            .unwrap(),
+        );
+        let (mut browser, server) =
+            browser_connection(Arc::clone(&proxy), listener.local_addr().unwrap());
+        browser
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: dev.acme.example.test\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (mut host, _) = accept_request(&listener).await;
+        host.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        host.write_all(&vec![b'x'; 32768]).await.unwrap();
+        // Leave more than a browser buffer of data waiting in the proxy.
+        browser.read_exact(&mut [0; 4096]).await.unwrap();
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        (browser, server, host, proxy)
+    }
+
+    #[tokio::test]
+    async fn stalled_updates_release_upstream_and_permit() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (_browser, mut server, mut host, proxy) = stalled_response("/api/updates").await;
+        assert_eq!(proxy.streams.available_permits(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(29), &mut server)
+                .await
+                .is_err()
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err());
+        assert_eq!(proxy.streams.available_permits(), 1);
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), host.read_to_end(&mut Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_updates_reader_restarts_timeout() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (mut browser, mut server, _host, _proxy) = stalled_response("/api/updates").await;
+        for _ in 0..3 {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(25), &mut server)
+                    .await
+                    .is_err()
+            );
+            browser.read_u8().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_download_stays_open() {
+        let (_browser, server, _host, _proxy) = stalled_response("/api/files/download").await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(61), server)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

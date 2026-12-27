@@ -288,6 +288,7 @@ async fn project_grant_changes_apply_when_cached_grants_expire() {
         env: "dev".parse().unwrap(),
         app: "shop".parse().unwrap(),
         grant_cache_seconds: 0,
+        screen_topics: std::collections::BTreeMap::new(),
         connections: Vec::new(),
         components: Vec::new(),
     };

@@ -302,6 +302,16 @@ pub(crate) fn base_components(
             manifest.package.version,
             dependency.version
         );
+        for operation in &dependency.operations {
+            ensure!(
+                manifest
+                    .custom_operations
+                    .get(operation)
+                    .is_none_or(|op| op.type_ != wamn_package::OperationType::ScreenTopic),
+                "base {} operation {operation} is a screen topic and cannot be called",
+                dependency.package
+            );
+        }
         let mut components = manifest.components.keys();
         let component = components
             .next()

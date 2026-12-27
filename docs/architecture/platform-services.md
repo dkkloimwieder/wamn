@@ -336,31 +336,59 @@ Deploy sets `read-models` only if capture covers every application table and at 
 After a commit, PostgreSQL change capture publishes a Data change event to JetStream.
 The host matches the package and model in the event subject against each query's `read-models` in `wamn.app`.
 A match means the result may have changed, even if the changed row falls outside the screen's filters.
-The host sends only query references.
+For a Data change, the host sends only query references.
 The browser reads those queries again on their normal routes, where the server applies joins and permissions.
 
-The native route is `GET /api/<app>/updates?query=<reference>&query=<reference>`.
+An app can also declare a public `manifest.ScreenTopic` with one or more nonoverlapping patterns in `topics`.
+The [topic handler rules](#topic-handlers) for names, wildcards and missing source packages apply.
+The build rejects Data change topics. Only `label` and `description` are optional additions.
+A screen topic has no handler role, component code, SQL, transaction, input, result or HTTP route of its own.
+Deploy writes it to `screen-topics` in `wamn.app`.
+Its permission has the operation's name and covers all matching messages from every source in the project.
+
+The native route `GET /api/<app>/updates` serves queries and topics on one stream.
 Applications cannot register routes under this prefix.
-The host accepts up to 64 public read references and an encoded query string of at most 8 KiB.
-It checks sign-in as for native file requests and returns HTTP 403 if the caller lacks permission for any requested query.
+The encoded query string can contain up to 64 references in total and at most 8 KiB.
+
+- Use `query=<reference>` for a public read and `topic=<reference>` for a screen topic.
+- After a topic, repeat `device=<name>` or `app=<name>` to select any of those sources.
+  The next `query` or `topic` ends that list. Without filters, all project sources match.
+  A filter narrows delivery but grants no permission.
+- An invalid name or a filter outside a topic's list gives HTTP 400.
+
+The host checks sign-in as for native file requests and returns HTTP 403 if the caller lacks permission for any reference.
 It repeats both checks every 30 seconds using the [sign-in cache](execution.md#auth-memory).
 A revoked grant can still pass a check until its cached entry expires.
 
-The host sends server-sent events with JSON arrays of operation references.
+The stream uses server-sent events. `ready` and `changed` carry JSON arrays.
 
-- `ready` lists the queries the host can follow once the subscription is active.
-  An empty list needs no subscription.
-- `changed` lists queries that read a changed model.
+- `ready` lists the query references the host can follow once the stream is active.
+  A topic-only stream starts with an empty array.
+- `changed` lists the references of queries that read a changed model.
   The host reports each query at most once per second.
   It combines changes during that second and keeps the last change pending until it can report it.
+- `message` carries an object with the screen topic `reference`, the exact `topic`, the text `body` and exactly one source field, `app` or `device`.
+  The host sends each new message once per matching reference in stream order. It never replays messages.
+  It logs and skips invalid subjects. If the body is not UTF-8, the host logs the sequence number
+  and ends each stream whose topic and source filter match the message.
 - A comment line starting with `:` keeps the connection active every 15 seconds.
 
-All apps on a host pod share one JetStream consumer per project with followed queries.
-Each such pod uses one more consumer against the default limit of 2,000 on the project's Data change stream.
-The host uses its workflow login and requests only headers from new messages, without acknowledgements.
-This works with either retention setting.
+Apps in each project share up to two temporary JetStream consumers per host pod.
+The Data change consumer requests only headers for followed queries and counts against the stream's default limit of 2,000 consumers.
+While any screen follows a topic, the topic consumer receives every topic message in the project.
+It uses no subject filter because filtering would leave gaps in the stream sequence that the host checks for lost messages.
+Both consumers use the workflow login without acknowledgements and work with retention set to `none` or a number of days.
+If either consumer fails, only streams that use it end.
 The first subscription creates the consumer and the host requests deletion after the last subscription ends.
 JetStream expires the consumer after 30 seconds of inactivity if the pod dies.
+
+The host pulls up to 2 MiB of topic messages per project at a time.
+It encodes each message once per matching reference and shares the bytes across streams.
+Each stream can queue 256 messages. One more message can wait for the connection.
+The host ends the stream if a new message would exceed the queue limit or its 8 MiB limit.
+Web closes an updates connection if a write or flush to the browser makes no progress for 30 seconds.
+Each pod allows 32 MiB of encoded messages to wait across all streams.
+If the new message does not fit, the host ends the streams waiting for it.
 
 A change can trigger more than one notification.
 If the host cannot deliver a pending notification, it ends the affected stream.

@@ -31,7 +31,7 @@ pub(super) fn require_event_package(
         .context("wamn:event missing from platform imports")?;
     for (package, manifest) in incoming {
         for (name, operation) in &manifest.custom_operations {
-            if operation.topics.is_none() {
+            if operation.type_ != wamn_package::OperationType::EventHandler {
                 continue;
             }
             let export = canonical_operation_identity(&manifest.package, name)?;
@@ -63,40 +63,8 @@ pub(super) async fn check(
     incoming: &BTreeMap<PackageName, PackageManifest>,
     installed: &BTreeMap<&PackageName, &PackageManifest>,
 ) -> Result<Warnings> {
-    let mut warnings = Warnings(Vec::new());
     let mut roles = BTreeMap::new();
-    for (package, manifest) in incoming {
-        for (name, operation) in &manifest.custom_operations {
-            let Some(topics) = &operation.topics else {
-                continue;
-            };
-            let role = operation.role.as_ref().expect("validated handler role");
-            roles.insert(role.as_str(), (package, name));
-            for topic in topics {
-                let Some(source) = incoming
-                    .get(&topic.package)
-                    .or_else(|| installed.get(&topic.package).copied())
-                else {
-                    let hint = match topic.source {
-                        EventSource::DataChange { .. } => "",
-                        EventSource::Topic(_) => ". The source can also be an edge device",
-                    };
-                    let warning = format!(
-                        "handler {package}.{name} subscribes to {topic} but its source package is absent{hint}"
-                    );
-                    tracing::warn!("{warning}");
-                    warnings.0.push(warning);
-                    continue;
-                };
-                if let EventSource::DataChange { model, .. } = &topic.source {
-                    ensure!(
-                        captured_models(source).any(|(name, _)| name == model),
-                        "handler {package}.{name} requires a captured model for {topic}"
-                    );
-                }
-            }
-        }
-    }
+    let warnings = check_sources(incoming, installed, &mut roles)?;
     if !roles.is_empty() {
         // The first package creates admin after its migrations.
         let invalid: Option<String> = sqlx::query_scalar(
@@ -113,6 +81,80 @@ pub(super) async fn check(
         }
     }
     Ok(warnings)
+}
+
+fn check_sources<'a>(
+    incoming: &'a BTreeMap<PackageName, PackageManifest>,
+    installed: &BTreeMap<&PackageName, &PackageManifest>,
+    roles: &mut BTreeMap<
+        &'a str,
+        (
+            &'a PackageName,
+            &'a wamn_package::local_operation::LocalOperation,
+        ),
+    >,
+) -> Result<Warnings> {
+    let mut warnings = Warnings(Vec::new());
+    for (package, manifest) in incoming {
+        for (name, operation) in &manifest.custom_operations {
+            let Some(topics) = &operation.topics else {
+                continue;
+            };
+            let subscription = if let Some(role) = &operation.role {
+                roles.insert(role.as_str(), (package, name));
+                "handler"
+            } else {
+                "screen topic"
+            };
+            for topic in topics {
+                let Some(source) = incoming
+                    .get(&topic.package)
+                    .or_else(|| installed.get(&topic.package).copied())
+                else {
+                    let hint = match topic.source {
+                        EventSource::DataChange { .. } => "",
+                        EventSource::Topic(_) => ". The source can also be an edge device",
+                    };
+                    let warning = format!(
+                        "{subscription} {package}.{name} subscribes to {topic} but its source package is absent{hint}"
+                    );
+                    tracing::warn!("{warning}");
+                    warnings.0.push(warning);
+                    continue;
+                };
+                if let EventSource::DataChange { model, .. } = &topic.source {
+                    ensure!(
+                        captured_models(source).any(|(name, _)| name == model),
+                        "handler {package}.{name} requires a captured model for {topic}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(warnings)
+}
+
+#[cfg(test)]
+#[test]
+fn screen_topic_warns_for_an_absent_source_without_requiring_a_handler() -> Result<()> {
+    let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
+        "package":{"id":"overlay","version":"1.0.0"},
+        "models":{}, "connections":{}, "components":{},
+        "custom_operations":{"reading.live":{
+            "type":"screen_topic","visibility":"public","permission":"reading.live",
+            "input":{"fields":[]},"topics":["device.reading.*"]
+        }}
+    }))?;
+    let incoming = BTreeMap::from([(manifest.package.id.clone(), manifest)]);
+    require_event_package(&incoming)?;
+    let mut roles = BTreeMap::new();
+    let warnings = check_sources(&incoming, &BTreeMap::new(), &mut roles)?;
+    assert!(roles.is_empty());
+    assert!(warnings.0.iter().any(
+        |warning| warning.contains("screen topic overlay.reading.live")
+            && warning.contains("device.reading.*")
+    ));
+    Ok(())
 }
 
 #[cfg(test)]

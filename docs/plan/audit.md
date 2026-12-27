@@ -162,7 +162,7 @@ Four fixes after edge step 3 merged on 2026-12-27 (`wamn-td0qk`):
 
 Part 1 of the screens that update from Data change and topics merged on 2026-12-27 (`wamn-k42s9`).
 Section 29 records what is built.
-Part 2, topics on screens, waits for the owner (`wamn-k42s9.7`).
+Part 2, topics on screens, is built on branch `screen-topics` as of 2026-12-27 (`wamn-k42s9.7`). The owner has yet to merge it.
 
 An event handler gets its transaction in the same way as a command. This merged on 2026-12-27 (`wamn-ozpbp`).
 Section 25 records the rule.
@@ -1216,7 +1216,7 @@ Known limits (`wamn-3r37t.8`):
 
 ### 29. Stream retention and screen updates (`wamn-k42s9`)
 
-Owner decisions of 2026-12-26. Part 1, the retention setting and the screens that follow Data change, is built. Part 2, topics on screens, waits for the owner (`wamn-k42s9.7`).
+Owner decisions of 2026-12-26. Part 1, the retention setting and the screens that follow Data change, is built. Part 2, topics on screens, is built on branch `screen-topics` as of 2026-12-27 (`wamn-k42s9.7`). The owner has yet to merge it.
 
 - The Data change stream and the topic stream of a project have a retention setting. The default for both is none. The audit is in the PostgreSQL record history, not in NATS.
 - With none, NATS keeps a message only until each interested consumer is done with it. The limits of 7 days and 256 MiB stay for messages that still wait. With a number of days, that number is the maximum age, and the same 256 MiB apply.
@@ -1230,10 +1230,16 @@ Part 1 as built:
 - `event_retention` sets both streams of a project. The value is none or 1 to 99999 days.
 - The build lists the tables that each query reads in `read_tables`. It knows only the SQL that the package declares (`wamn-13zv0`). It writes no list if a statement or a view calls a function or an operator from outside `pg_catalog`.
 - Deploy turns the tables into `read-models` in `wamn.app`. The history table of a logged model counts as that model. If one table is not captured, the host does not follow the query.
-- The host serves `GET /<project>/<app>/api/updates`. All streams of a host pod share one consumer for each project. A lost event ends the streams, and the browser reads again.
+- The host serves `GET /<project>/<app>/api/updates`. Queries on a host pod share one Data change consumer per project. A lost event ends the affected streams, and the browser reads again.
 - The web server limits the open streams with `edge.maxStreams`.
 - `createUpdates` in `web/runtime` holds one stream for each tab. It reads a query that the host does not follow every 10 seconds while the tab is visible.
 - The issue tracker uses it. The tracker journey on kind follows a change from the commit to the stream (`wamn-k42s9.8`).
+
+Part 2 as built on `screen-topics`:
+
+- `manifest.ScreenTopic` defines a permission that roles can receive. The web client includes its reference.
+- A separate consumer delivers new topic messages to the same browser stream as query updates.
+- `followTopic` selects apps or devices and reports messages and connection changes.
 
 [Screen updates](../architecture/platform-services.md#screen-updates) describes the current behavior.
 

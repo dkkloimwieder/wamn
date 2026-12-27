@@ -729,6 +729,7 @@ pub(super) mod tests {
             components: vec![],
             connections: vec![],
             grant_cache_seconds: 0,
+            screen_topics: std::collections::BTreeMap::new(),
         })
     }
 

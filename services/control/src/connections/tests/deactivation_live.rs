@@ -842,6 +842,7 @@ async fn connection_logging_changes_apply_to_the_next_cached_call() -> anyhow::R
             env: "dev".parse()?,
             app: "sales".parse()?,
             grant_cache_seconds: 60,
+            screen_topics: std::collections::BTreeMap::new(),
             connections: vec![],
             components: vec![],
         },

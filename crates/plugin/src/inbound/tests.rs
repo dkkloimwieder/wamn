@@ -29,6 +29,7 @@ fn request(state: RequestState) -> InboundRequest {
         env: "prod".parse().unwrap(),
         app: "shop".parse().unwrap(),
         grant_cache_seconds: 0,
+        screen_topics: std::collections::BTreeMap::new(),
         connections: vec![],
         components: vec![AppComponent {
             name: "shop".into(),

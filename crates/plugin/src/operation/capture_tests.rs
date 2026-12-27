@@ -27,6 +27,7 @@ fn throttled(
         env: target.env,
         app: "fixture".parse()?,
         grant_cache_seconds: 60,
+        screen_topics: std::collections::BTreeMap::new(),
         connections: Vec::new(),
         components: vec![AppComponent {
             name: "fixture".into(),

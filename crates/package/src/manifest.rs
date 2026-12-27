@@ -223,12 +223,18 @@ pub struct CustomOperationDeclaration {
 fn deserialize_custom_operation_type<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<OperationType, D::Error> {
-    const TYPES: [OperationType; 3] = [
+    const TYPES: [OperationType; 4] = [
         OperationType::Projection,
         OperationType::Command,
         OperationType::EventHandler,
+        OperationType::ScreenTopic,
     ];
-    const NAMES: &[&str] = &[TYPES[0].as_str(), TYPES[1].as_str(), TYPES[2].as_str()];
+    const NAMES: &[&str] = &[
+        TYPES[0].as_str(),
+        TYPES[1].as_str(),
+        TYPES[2].as_str(),
+        TYPES[3].as_str(),
+    ];
     let value = String::deserialize(deserializer)?;
     TYPES
         .into_iter()
@@ -872,14 +878,13 @@ impl<D> PackageManifest<D> {
 
     /// Whether the package declares no SQL, owned relations or base dependencies.
     /// Commands can be stateless or use external claims. Event handlers declare
-    /// no idempotence. The package needs no application schema. If it has no event
-    /// handlers, an edge device can run its component.
+    /// no idempotence. Screen topics have no SQL. The package needs no application schema.
     pub fn declares_no_sql(&self) -> bool {
         self.models.is_empty()
             && self.internal_relations.is_empty()
             && self.base_dependencies.is_empty()
             && self.custom_operations.values().all(|operation| {
-                (operation.type_ == OperationType::EventHandler
+                (operation.type_.subscribes()
                     || matches!(
                         operation.idempotent_by,
                         Some(CommandIdempotence::Stateless | CommandIdempotence::Claim)
@@ -889,7 +894,7 @@ impl<D> PackageManifest<D> {
     }
 
     /// Whether every SQL operation belongs to a base. The package declares only
-    /// stateless commands without statements and event handlers without SQL.
+    /// stateless commands without statements and subscriptions without SQL.
     /// Such a composition owns no application schema.
     pub fn uses_only_base_sql(&self) -> bool {
         !self.base_dependencies.is_empty()
@@ -897,7 +902,7 @@ impl<D> PackageManifest<D> {
             && self.internal_relations.is_empty()
             && self.custom_operations.values().all(|operation| {
                 !operation.declares_local_sql()
-                    && (operation.type_ == OperationType::EventHandler
+                    && (operation.type_.subscribes()
                         || operation.idempotent_by == Some(CommandIdempotence::Stateless))
             })
     }
@@ -908,7 +913,7 @@ impl<D> PackageManifest<D> {
 /// This is the shared semantic authority for generation and production grant
 /// reconciliation. The package and local operation identities obey the naming
 /// rule, every operation names itself as its permission token, and every
-/// declared operation belongs to exactly one component artifact. A sole
+/// operation except a screen topic belongs to exactly one component artifact. A sole
 /// component is the implicit package default; multi-component manifests name
 /// every membership explicitly. Empty, unknown, unused, or requirement-
 /// identical component groups refuse.
@@ -955,6 +960,16 @@ pub fn validate_operation_vocabulary(
         }
     }
     for (operation_name, operation) in &manifest.custom_operations {
+        validate_custom_operation(manifest, operation_name, operation)?;
+        if !declared.insert(operation_name.clone()) {
+            return Err(ManifestError::new(
+                ManifestErrorType::InvalidOperation,
+                format!("manifest repeats declared operation {operation_name}"),
+            ));
+        }
+        if operation.type_ == OperationType::ScreenTopic {
+            continue;
+        }
         let artifact = custom_artifact_stem(operation_name);
         if let Some(existing) = artifact_owners.insert(
             artifact.clone(),
@@ -965,13 +980,6 @@ pub fn validate_operation_vocabulary(
                 format!(
                     "{existing} and custom operation {operation_name} collide at generated/wamn/{artifact}.rs"
                 ),
-            ));
-        }
-        validate_custom_operation(manifest, operation_name, operation)?;
-        if !declared.insert(operation_name.clone()) {
-            return Err(ManifestError::new(
-                ManifestErrorType::InvalidOperation,
-                format!("manifest repeats declared operation {operation_name}"),
             ));
         }
         component_by_operation.insert(operation_name.clone(), operation.component());
@@ -1207,7 +1215,9 @@ fn validate_component_groups(
     manifest: &PackageManifest<impl Sized>,
     component_by_operation: &BTreeMap<LocalOperation, Option<&SourceName>>,
 ) -> Result<(), ManifestError> {
-    if manifest.components.is_empty() {
+    if manifest.components.is_empty()
+        && (!component_by_operation.is_empty() || manifest.custom_operations.is_empty())
+    {
         return Err(ManifestError::new(
             ManifestErrorType::InvalidComponent,
             "manifest declares no component requirements",
@@ -1367,12 +1377,12 @@ fn validate_custom_operation_type(
     operation_name: &LocalOperation,
     operation: &CustomOperationDeclaration,
 ) -> Result<(), ManifestError> {
-    if operation.type_ != OperationType::EventHandler
-        && (operation.topics.is_some() || operation.role.is_some())
-    {
+    if !operation.type_.subscribes() && (operation.topics.is_some() || operation.role.is_some()) {
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
-            format!("{operation_name} declares topics or role outside an event handler"),
+            format!(
+                "{operation_name}: only event handlers and screen topics can declare topics, and only event handlers can declare a role"
+            ),
         ));
     }
     if (operation.type_ == OperationType::EventHandler || operation.claims())
@@ -1442,20 +1452,57 @@ fn validate_custom_operation_type(
                 }
             }
         }
-        OperationType::EventHandler => {
+        OperationType::EventHandler | OperationType::ScreenTopic => {
+            let screen = operation.type_ == OperationType::ScreenTopic;
+            let subscription = if screen {
+                "screen topic"
+            } else {
+                "event handler"
+            };
             let topics = operation.topics.as_deref().unwrap_or_default();
             let invalid = |reason: &str| {
                 ManifestError::new(
                     ManifestErrorType::InvalidOperation,
-                    format!("event handler {operation_name} {reason}"),
+                    format!("{subscription} {operation_name} {reason}"),
                 )
             };
-            if topics.is_empty() || operation.role.is_none() {
+            if screen {
+                if topics.is_empty() {
+                    return Err(invalid("requires topics"));
+                }
+                if operation.visibility != OperationVisibility::Public
+                    || operation.role.is_some()
+                    || operation.component.is_some()
+                    || !operation.declares_no_sql()
+                    || manifest.routes.operations.contains_key(operation_name)
+                    || !operation.input.fields.is_empty()
+                    || operation.input.line.is_some()
+                    || operation.input.raw_body_maximum.is_some()
+                    || operation.input.envelope.is_some()
+                    || operation.result.is_some()
+                    || operation.changes.is_some()
+                    || operation.sync.is_some()
+                    || operation.lists.is_some()
+                    || operation.changes_source.is_some()
+                {
+                    return Err(invalid(
+                        "must be public and declare only topics, label and description",
+                    ));
+                }
+            } else if topics.is_empty() || operation.role.is_none() {
                 return Err(invalid("requires topics and a role"));
             }
             for (index, topic) in topics.iter().enumerate() {
                 if topics[..index].iter().any(|other| topic.overlaps(other)) {
                     return Err(invalid(&format!("has overlapping topic {topic}")));
+                }
+                if screen
+                    && matches!(
+                        topic.source,
+                        crate::event_topic::EventSource::DataChange { .. }
+                    )
+                {
+                    return Err(invalid("cannot subscribe to Data change"));
                 }
                 if topic.package == manifest.package.id
                     && let crate::event_topic::EventSource::DataChange { model, .. } = &topic.source
@@ -1467,7 +1514,10 @@ fn validate_custom_operation_type(
                     )));
                 }
             }
-            if operation.visibility != OperationVisibility::Private || operation.result.is_some() {
+            if !screen
+                && (operation.visibility != OperationVisibility::Private
+                    || operation.result.is_some())
+            {
                 return Err(ManifestError::new(
                     ManifestErrorType::InvalidOperation,
                     format!(
@@ -1484,7 +1534,9 @@ fn validate_custom_operation_type(
         | OperationType::Delete => {
             return Err(ManifestError::new(
                 ManifestErrorType::InvalidOperation,
-                format!("{operation_name} must declare projection, command, or event_handler"),
+                format!(
+                    "{operation_name} must declare projection, command, event_handler or screen_topic"
+                ),
             ));
         }
     }
@@ -1766,7 +1818,7 @@ fn validate_custom_operation_errors(
     operation_name: &LocalOperation,
     operation: &CustomOperationDeclaration,
 ) -> Result<(), ManifestError> {
-    if operation.type_ == OperationType::EventHandler {
+    if operation.type_.subscribes() {
         if operation.errors.is_none()
             && operation.error_details.is_empty()
             && operation.constraint_errors.is_empty()
@@ -1775,7 +1827,10 @@ fn validate_custom_operation_errors(
         }
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
-            format!("event handler {operation_name} must not declare errors"),
+            format!(
+                "{} {operation_name} must not declare errors",
+                operation.type_.as_str()
+            ),
         ));
     }
     let declared = operation.errors.as_deref().unwrap_or_default();
@@ -1940,7 +1995,7 @@ fn validate_static_sql_declarations(
         ));
     }
     if !operation.declares_local_sql() {
-        if operation.type_ == OperationType::EventHandler {
+        if operation.type_.subscribes() {
             return Ok(());
         }
         if operation.type_ == OperationType::Command
@@ -2226,6 +2281,60 @@ pub fn authored_name(rust: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::rust_identifier;
+
+    #[test]
+    fn screen_topic_declarations() {
+        use serde_json::json;
+        let document = json!({
+            "package": {"id":"overlay","version":"1.0.0"},
+            "models":{}, "components":{}, "connections":{},
+            "custom_operations":{"reading.live":{
+                "type":"screen_topic", "permission":"reading.live", "visibility":"public",
+                "input":{"fields":[]}, "topics":["device.reading.*"], "label":"Live"
+            }}
+        });
+        let parse = |doc: &serde_json::Value| {
+            super::PackageManifest::<()>::from_authored_slice(&serde_json::to_vec(doc).unwrap())
+        };
+        assert!(parse(&document).unwrap().declares_no_sql());
+        for (field, value) in [
+            ("topics", json!(null)),
+            ("topics", json!([])),
+            ("topics", json!(["device.wamn.cdc.item.*"])),
+            ("topics", json!(["device.reading.*", "device.reading.new"])),
+            ("component", json!("overlay")),
+            ("connection", json!("postgres")),
+            (
+                "statements",
+                json!({"read":{"path":"query/read.sql","parameters":[],"row":[],"fetch":"one"}}),
+            ),
+            ("transaction", json!("explicit_per_input")),
+            (
+                "input",
+                json!({"fields":[{"path":"id","type":"uuid","nullable":false}]}),
+            ),
+            ("result", json!({"class":"one","fields":[]})),
+            ("errors", json!(["invalid_input"])),
+            ("error_text", json!({"invalid_input":"Invalid"})),
+            ("constraint_errors", json!({"unique_id":"duplicate"})),
+            ("automatic_retry", json!(false)),
+            ("idempotent_by", json!("stateless")),
+            ("changes", json!(false)),
+            ("sync", json!(false)),
+            ("lists", json!({"key_field":"id"})),
+            ("role", json!("reader")),
+            ("permission", json!("reading.other")),
+            ("visibility", json!("private")),
+        ] {
+            let mut invalid = document.clone();
+            let op = &mut invalid["custom_operations"]["reading.live"];
+            if field == "visibility" {
+                op["permission"] = json!(null);
+            }
+            op[field] = value;
+            assert!(parse(&invalid).is_err(), "{field}");
+        }
+    }
 
     #[test]
     fn handler_subscriptions() {

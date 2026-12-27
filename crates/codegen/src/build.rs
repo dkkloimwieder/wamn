@@ -600,11 +600,13 @@ async fn generate_from_evidence(
             .as_str()
             .split_once('.')
             .and_then(|(group, _)| manifest.models.get(group));
-        if custom.is_none_or(|op| {
-            op.connection
-                .as_ref()
-                .is_none_or(|c| c.as_str() == "postgres")
-        }) {
+        if description.operation.type_ != OperationType::ScreenTopic
+            && custom.is_none_or(|op| {
+                op.connection
+                    .as_ref()
+                    .is_none_or(|c| c.as_str() == "postgres")
+            })
+        {
             description.operation.read_tables = evidence.reads.tables(
                 catalog,
                 &description.operation,

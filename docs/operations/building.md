@@ -285,6 +285,12 @@ Use the same steps for a [topic handler](../architecture/platform-services.md#to
 5. Run [wamn build](#wamn-build). The build rejects overlapping topics, an incorrect input type and local models that are missing or excluded from capture. It does not check that a component publishes a topic name.
 6. Deploy the package. Before it changes anything, deploy refuses a handler that was built with another `wamn:event` version. Before migrations, it checks the role and the captured models of other installed or incoming packages. A missing source package produces a warning and deployment continues. A new handler receives only messages that arrive after its [consumer exists](queued-automation.md#find-event-consumers).
 
+### Add a screen topic
+
+In the app package's `wamn.k`, add `manifest.ScreenTopic` to `custom_operations` and list the patterns in `topics`.
+See [Follow a topic](screen-updates.md#follow-a-topic) for an example and the grant.
+The edge bundle build rejects packages with screen topics.
+
 ### Written join order
 
 Set `written_join_order = True` in a component's entry under `components` in `wamn.k`.
