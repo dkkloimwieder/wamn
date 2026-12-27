@@ -168,6 +168,7 @@ async fn only_a_renewed_native_credential_publishes_to_the_env_topics() -> Resul
 #[ignore = "requires: docker, bin:helm"]
 async fn a_topic_consumer_receives_its_topic_from_each_app() -> Result<()> {
     let platform = platform().await?;
+    register_projects(&platform).await?;
     let stream = platform.topic_stream().await?;
     let Triple { org, project, env } = target()?;
     let prefix = name::topic_prefix(&org, &project, &env);
@@ -197,5 +198,49 @@ async fn a_topic_consumer_receives_its_topic_from_each_app() -> Result<()> {
         .collect::<std::result::Result<_, _>>()
         .map_err(anyhow::Error::from_boxed)?;
     assert_eq!(received, matching);
+
+    // The same native login follows Data changes without naming its consumer.
+    let (admin, _) = platform.connect_as(UserPurpose::StreamAdmin).await?;
+    let source = source_stream_config(
+        &target()?,
+        platform.bootstrap.authority.nats_members(),
+        None,
+    );
+    create_source_stream(&jetstream::new(admin), &source, false).await?;
+    let updates = js
+        .create_consumer_on_stream(
+            jetstream::consumer::pull::Config {
+                deliver_policy: jetstream::consumer::DeliverPolicy::New,
+                ack_policy: jetstream::consumer::AckPolicy::None,
+                headers_only: true,
+                inactive_threshold: Duration::from_secs(30),
+                ..Default::default()
+            },
+            &source.name,
+        )
+        .await?;
+    let info = updates.get_info().await?;
+    let subject = name::event_subject(&org, &project, &env, "sales.order.insert");
+    let (cdc, _) = platform.connect_as(UserPurpose::Cdc { project }).await?;
+    jetstream::new(cdc)
+        .publish(subject.clone(), "event".into())
+        .await?
+        .await?;
+    let mut batch = updates
+        .batch()
+        .max_messages(1)
+        .expires(WAIT)
+        .messages()
+        .await?;
+    let change = timeout(WAIT, batch.next())
+        .await?
+        .context("missing Data change")?
+        .map_err(anyhow::Error::from_boxed)?;
+    assert!(change.subject.as_str() == subject && change.payload.is_empty());
+    assert!(
+        js.delete_consumer_from_stream(info.name, &source.name)
+            .await?
+            .success
+    );
     Ok(())
 }

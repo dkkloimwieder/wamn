@@ -107,6 +107,18 @@ pub fn subject(
     )
 }
 
+/// Read the package and model from a row event under a project event prefix.
+pub fn parse_subject<'a>(prefix: &str, subject: &'a str) -> Option<(&'a str, &'a str)> {
+    let (package, tail) = subject.strip_prefix(prefix)?.split_once('.')?;
+    let (model, operation) = tail.split_once('.')?;
+    (valid_subject_token(package)
+        && valid_subject_token(model)
+        && [Op::Insert, Op::Update, Op::Delete]
+            .iter()
+            .any(|op| op.as_str() == operation))
+    .then_some((package, model))
+}
+
 /// Return a validated subject token. Callers validate external names at admission.
 pub fn subject_token(raw: &str) -> &str {
     assert!(valid_subject_token(raw), "invalid event subject token");

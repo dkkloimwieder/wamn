@@ -23,6 +23,7 @@ futures-util.workspace = true
 hyper.workspace = true
 wasmtime-wasi-http.workspace = true
 wamn-http.workspace = true
+url.workspace = true
 uuid.workspace = true
 wamn-broker = { workspace = true }
 mimalloc = { workspace = true }

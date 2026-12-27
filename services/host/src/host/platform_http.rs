@@ -1,6 +1,7 @@
 //! Register application platform paths on the wasmCloud ingress router.
 
 use super::files::Files;
+use super::updates::Updates;
 use super::workflow::Workflow;
 use std::sync::Arc;
 use wamn_engine::ingress::IngressRouting;
@@ -12,6 +13,7 @@ use wash_runtime::host::http::{
 pub(super) struct PlatformHttp {
     ingress: Arc<dyn HostHandler>,
     files: Arc<Files>,
+    updates: Arc<Updates>,
     routing: Arc<IngressRouting>,
     workflow: Arc<Workflow>,
     stopping: tokio::sync::watch::Receiver<bool>,
@@ -21,6 +23,7 @@ impl PlatformHttp {
     pub(super) fn new(
         ingress: Arc<dyn HostHandler>,
         files: Arc<Files>,
+        updates: Arc<Updates>,
         routing: Arc<IngressRouting>,
         workflow: Arc<Workflow>,
         stopping: tokio::sync::watch::Receiver<bool>,
@@ -28,6 +31,7 @@ impl PlatformHttp {
         Self {
             ingress,
             files,
+            updates,
             routing,
             workflow,
             stopping,
@@ -38,10 +42,18 @@ impl PlatformHttp {
         &self,
         id: &str,
         service_host: &str,
-        files_prefix: &str,
+        app: Arc<wamn_app::app_config::AppConfig>,
         flow_prefix: String,
     ) -> anyhow::Result<()> {
-        let routes = ["/wamn_control", files_prefix, &flow_prefix].map(|prefix| IngressRoute {
+        let files_prefix = format!("/api/{}/files", app.app);
+        let updates_prefix: Arc<str> = format!("/api/{}/updates", app.app).into();
+        let routes = [
+            "/wamn_control",
+            &files_prefix,
+            &flow_prefix,
+            &updates_prefix,
+        ]
+        .map(|prefix| IngressRoute {
             host: service_host.to_owned(),
             path_prefix: NormalizedPathPrefix::new(prefix),
             scope: RouteScope::Ingress,
@@ -52,11 +64,17 @@ impl PlatformHttp {
             .await?;
         let files = Arc::clone(&self.files);
         let routing = Arc::clone(&self.routing);
+        let updates = Arc::clone(&self.updates);
         let workload = id.to_owned();
         let workflow = Arc::clone(&self.workflow);
         let flow_prefix: Arc<str> = Arc::from(flow_prefix);
         tokio::spawn(async move {
+            let (bound, _) = tokio::sync::watch::channel(());
             while let Some(mut job) = jobs.recv().await {
+                let unbound = bound.subscribe();
+                let updates = Arc::clone(&updates);
+                let updates_prefix = Arc::clone(&updates_prefix);
+                let app = Arc::clone(&app);
                 let files = Arc::clone(&files);
                 let routing = Arc::clone(&routing);
                 let workload = workload.clone();
@@ -65,6 +83,12 @@ impl PlatformHttp {
                 tokio::spawn(async move {
                     let request = async {
                         let path = job.req.uri().path();
+                        if path
+                            .strip_prefix(updates_prefix.as_ref())
+                            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                        {
+                            return Ok(updates.http(routing, app, unbound, job.req).await);
+                        }
                         if path
                             .strip_prefix(flow_prefix.as_ref())
                             .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
@@ -127,11 +151,9 @@ impl HostHandler for PlatformHttp {
             .and_then(|interface| interface.config.get("host"))
             && let Some(app) = self.routing.app_config(component_id)
         {
-            let files_prefix = format!("/api/{}/files", app.app);
             let flow_prefix = wamn_routes::workflow_http_prefix(&app.app);
-            self.files.register(workload.id(), app);
-            self.bind(workload.id(), host, &files_prefix, flow_prefix)
-                .await?;
+            self.files.register(workload.id(), Arc::clone(&app));
+            self.bind(workload.id(), host, app, flow_prefix).await?;
         }
         Ok(())
     }
@@ -226,16 +248,13 @@ mod tests {
             Arc::clone(&postgres) as Arc<dyn wash_runtime::plugin::HostPlugin>,
             Arc::clone(&postgres.scopes),
         ));
-        let workflow = Arc::new(Workflow::new(
-            postgres,
-            pools,
-            operations,
-            Arc::new(wamn_broker::nats::NativeConnection {
-                server: "nats://nats.example.com:4222".to_owned(),
-                context: tokio::sync::OnceCell::new(),
-            }),
-            Arc::default(),
-        ));
+        let native = Arc::new(wamn_broker::nats::NativeConnection {
+            server: "nats://nats.example.com:4222".to_owned(),
+            context: tokio::sync::OnceCell::new(),
+        });
+        let drain = Arc::default();
+        let updates = Arc::new(Updates::new(Arc::clone(&native), Arc::clone(&drain)));
+        let workflow = Arc::new(Workflow::new(postgres, pools, operations, native, drain));
         let (_stop, stopping) = tokio::sync::watch::channel(false);
         let ingress = wash_runtime::host::http::Ingress::builder(
             wamn_engine::expected_router::expected_host_router(None, stopping.clone()),
@@ -247,6 +266,7 @@ mod tests {
         let handler: Arc<dyn HostHandler> = Arc::new(PlatformHttp::new(
             Arc::new(ingress),
             files,
+            updates,
             routing,
             workflow,
             stopping,

@@ -325,6 +325,14 @@ impl WorkloadDrain {
         self.state.borrow().draining
     }
 
+    pub(super) async fn draining(&self) {
+        let _ = self
+            .state
+            .subscribe()
+            .wait_for(|state| state.draining)
+            .await;
+    }
+
     pub(super) fn begin_drain(&self) {
         self.state.send_modify(|state| {
             state.draining = true;
