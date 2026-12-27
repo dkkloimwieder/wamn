@@ -1,5 +1,5 @@
-import { createSignal } from "solid-js";
-import { callOperation, type JsonValue, type Outcome, type Transport } from "@wamn/web-runtime";
+import { createEffect, createSignal } from "solid-js";
+import { callOperation, type createUpdates, type JsonValue, type Outcome, type Transport } from "@wamn/web-runtime";
 import { operations, type OperationTypes } from "./generated/operations";
 
 export type Operation = keyof OperationTypes;
@@ -46,7 +46,9 @@ function uuidV7() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
 }
 
-export function createClient(transport: Transport) {
+export type ReadOptions = { signal: AbortSignal; background: boolean };
+
+export function createClient(transport: Transport, updates: ReturnType<typeof createUpdates>) {
   const [mine, setMine] = createSignal<Result<"permission.mine">>();
   const [notice, setNotice] = createSignal<string>();
   let refresh = 0;
@@ -97,12 +99,12 @@ export function createClient(transport: Transport) {
     };
   }
 
-  async function loadPermissions() {
+  async function loadPermissions(background = false) {
     const requested = ++refresh;
     const result = await callOperation<Result<"permission.mine">>(transport, operations["permission.mine"], [{}]);
     if (requested !== refresh) return;
     if (result.status === "completed") setMine(result.value);
-    else {
+    else if (!background) {
       setMine(undefined);
       setNotice(message(result));
     }
@@ -122,12 +124,22 @@ export function createClient(transport: Transport) {
     if (outcome.status === "refused") await loadPermissions();
   }
 
-  async function call<Name extends Operation>(name: Name, input: Input<Name>) {
-    const result = await callOperation<Result<Name>>(transport, operations[name], [requestItem(name, input)]);
-    if (result.status !== "completed") await report(result);
+  function follow(name: Operation, reload: () => void) {
+    createEffect(
+      () => holds(name),
+      (allowed) => (allowed ? updates.follow(operations[name].reference, reload) : undefined),
+    );
+  }
+
+  async function call<Name extends Operation>(name: Name, input: Input<Name>, options?: ReadOptions) {
+    const result = await callOperation<Result<Name>>(transport, operations[name], [requestItem(name, input)], options);
+    if (result.status !== "completed" && !options?.signal.aborted) {
+      if (!options?.background) await report(result);
+      else if (result.status === "refused" && result.code === "permission_denied") await loadPermissions(true);
+    }
     return result;
   }
 
-  return { holds, notice, setNotice, mine, loadPermissions, clearPermissions, call, report, submission };
+  return { follow, holds, notice, setNotice, mine, loadPermissions, clearPermissions, call, report, submission };
 }
 export type Client = ReturnType<typeof createClient>;

@@ -64,7 +64,11 @@ type Request = {
   body?: string;
 };
 
-function start(path: string, reply: (request: Request) => Response | undefined, upload?: () => Response) {
+function start(
+  path: string,
+  reply: (request: Request) => Response | Promise<Response> | undefined,
+  upload?: () => Response,
+) {
   window.history.replaceState({}, "", `${mount}${path}`);
   vi.stubGlobal("fetch", (url: string, options: RequestInit) => {
     if (url === "/password/renew") {
@@ -769,4 +773,98 @@ it("excludes archived documents by default and removes the filter on request", a
   await waitFor(() => expect(JSON.parse(queries.at(-1)?.get("filter") ?? "{}").archived).toEqual([false]));
   fireEvent.click(toggle);
   await waitFor(() => expect(queries.at(-1)?.has("filter")).toBe(false));
+});
+
+function changes() {
+  let current: EventTarget;
+  vi.stubGlobal(
+    "EventSource",
+    class extends EventTarget {
+      constructor() {
+        super();
+        current = this;
+      }
+      close() {}
+    },
+  );
+  return (...names: Operation[]) => {
+    const data = JSON.stringify(names.map((name) => operations[name].reference));
+    current.dispatchEvent(new MessageEvent("changed", { data }));
+  };
+}
+
+it("keeps both pages mounted until the fresh cursor finishes", async () => {
+  const changed = changes();
+  let fresh = false;
+  let finish: (() => void) | undefined;
+  start("issues", ({ operation, query }) => {
+    if (operation === "permission.mine") return grants("issue.list", "issue.get");
+    if (operation !== "issue.list") return;
+    const cursor = query.get("after_cursor");
+    if (!cursor) {
+      const rows = Array.from({ length: Number(query.get("limit")) }, (_, index) => ({
+        ...issueRow,
+        id: String(index),
+        cursor: fresh ? "fresh" : "old",
+        title: fresh ? "Updated" : "Initial",
+      }));
+      return success({ rows });
+    }
+    if (cursor === JSON.stringify("old")) return success({ rows: [{ ...issueRow, title: "Earlier" }] });
+    if (cursor === JSON.stringify("fresh")) {
+      const reply = success({ rows: [{ ...issueRow, title: "Later" }] });
+      return new Promise<Response>((resolve) => {
+        finish = () => resolve(reply);
+      });
+    }
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+  const previous = await screen.findByText(/Earlier/);
+  const row = previous.closest("tr");
+  fresh = true;
+  changed("issue.list");
+  await waitFor(() => expect(finish).toBeDefined());
+  expect(screen.queryByText("Loading…")).toBeNull();
+  expect(previous.isConnected).toBe(true);
+  expect(screen.queryByText(/Updated/)).toBeNull();
+  finish!();
+  const updated = await screen.findByText(/Later/);
+  expect(updated.closest("tr")).toBe(row);
+  expect(updated).toBe(previous);
+});
+
+it("refreshes the issue and comments without replacing drafts or advancing the edit revision", async () => {
+  const changed = changes();
+  let revision = issue.row_version;
+  let submitted: unknown;
+  start(`issues/${id}`, ({ operation, value }) => {
+    if (operation === "permission.mine")
+      return grants("issue.get", "issue.edit", "issue_comment.query", "issue_comment.update");
+    if (operation === "issue.get") return success({ ...issue, title: `Version ${revision}`, row_version: revision });
+    if (operation === "issue.edit") {
+      submitted = value?.expected_row_version;
+      return new Response("", { status: 503 });
+    }
+    if (operation === "issue_comment.query") {
+      const row = { ...document, issue_id: id, row_version: revision };
+      return success(page([row, { ...row, id: user, body: `Other comment ${revision}` }]));
+    }
+  });
+  fireEvent.click(await screen.findByRole("tab", { name: "Comments" }));
+  fireEvent.click((await screen.findAllByRole("button", { name: "Edit comment" }))[0]!);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  const title = await screen.findByRole<HTMLInputElement>("textbox", { name: "Title" });
+  const draft = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Comment text" });
+  fireEvent.input(title, { target: { value: "My title" } });
+  fireEvent.input(draft, { target: { value: "My comment" } });
+  flush();
+  const other = (await screen.findByText("Other comment 1")).closest("article");
+  revision++;
+  changed("issue.get", "issue_comment.query");
+  await screen.findByRole("heading", { name: /Version 2/ });
+  expect((await screen.findByText("Other comment 2")).closest("article")).toBe(other);
+  expect(title.isConnected && title.value).toBe("My title");
+  expect(draft.isConnected && draft.value).toBe("My comment");
+  fireEvent.click(screen.getByRole("button", { name: "Save issue" }));
+  await waitFor(() => expect(submitted).toBe(issue.row_version));
 });
