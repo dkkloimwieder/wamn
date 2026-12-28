@@ -62,11 +62,11 @@ async fn run() -> anyhow::Result<()> {
             .map(PathBuf::from)
             .with_context(usage)?
     };
-    let config = EdgeConfig::load(&path)?;
+    let config = || EdgeConfig::load(&path);
     match args.split_first() {
         None => {
             let mut terminate = signal(SignalKind::terminate()).context("listen for SIGTERM")?;
-            let host = serve(config).await?;
+            let host = serve(config()?).await?;
             let interrupted = tokio::select! {
                 result = tokio::signal::ctrl_c() => result.context("listen for SIGINT"),
                 _ = terminate.recv() => Ok(()),
@@ -75,11 +75,15 @@ async fn run() -> anyhow::Result<()> {
             interrupted.and(stopped)
         }
         Some((command, [])) if command == "status" => {
-            print!("{}", format_status(&read_status(&config.store.db).await?)?);
+            print!(
+                "{}",
+                format_status(&read_status(&config()?.store.db).await?)?
+            );
             Ok(())
         }
         Some((command, args)) if command == "requests" => {
-            print!("{}", wamn_edge::run_requests(args, &config.store.db).await?);
+            let command = wamn_edge::Requests::parse(args)?;
+            print!("{}", command.run(&config()?.store.db).await?);
             Ok(())
         }
         Some(_) => bail!(usage()),

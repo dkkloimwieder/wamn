@@ -9,7 +9,7 @@ pub const SUBJECT: &str = "edge.org-a.edge.plant.scale";
 /// Write the login of the device in the platform account. A caller can use that account too.
 pub fn operator(file: &mut std::fs::File) -> anyhow::Result<Bootstrap> {
     let account = KeyPair::new_account();
-    write_device(&account, file)?;
+    write_device(&account, file, "scale")?;
     start(account)
 }
 
@@ -23,11 +23,15 @@ pub struct Environment {
     pub observer: String,
 }
 
-/// Write the login of the device in an environment account, which has streams.
+/// Write logins for two devices in one environment account with streams.
 #[allow(dead_code, reason = "only the topic test uses streams")]
-pub fn environment(file: &mut std::fs::File) -> anyhow::Result<Environment> {
+pub fn environment(
+    file: &mut std::fs::File,
+    other: &mut std::fs::File,
+) -> anyhow::Result<Environment> {
     let key = KeyPair::new_account();
-    write_device(&key, file)?;
+    write_device(&key, file, "scale")?;
+    write_device(&key, other, "meter")?;
     let account = key.public_key();
     let issued_at = chrono::Utc::now().timestamp();
     let Bootstrap {
@@ -87,7 +91,7 @@ fn start(platform: KeyPair) -> anyhow::Result<Bootstrap> {
     bootstrap(keys, 1024, NonZeroU32::MIN).map_err(Into::into)
 }
 
-fn write_device(account: &KeyPair, file: &mut std::fs::File) -> anyhow::Result<()> {
+fn write_device(account: &KeyPair, file: &mut std::fs::File, device: &str) -> anyhow::Result<()> {
     let pair = KeyPair::new_user();
     let issued_at = chrono::Utc::now().timestamp();
     let jwt = device_user(
@@ -96,7 +100,7 @@ fn write_device(account: &KeyPair, file: &mut std::fs::File) -> anyhow::Result<(
             &"org-a".parse()?,
             &"plant".parse()?,
             &"edge".parse()?,
-            &"scale".parse()?,
+            &device.parse()?,
         ),
         &pair.public_key(),
         (issued_at, issued_at + 3600),

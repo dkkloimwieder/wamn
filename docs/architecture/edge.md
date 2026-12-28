@@ -127,6 +127,8 @@ A message that JetStream refused does not.
 With store and forward, the edge commits each message to `pending_request` before `publish` returns success. This needs no connection.
 If the store is full or the commit fails, `publish` returns `unavailable`.
 One sender sends all topic messages. It selects them in the same order as the sender of an [HTTP connection](#http-connections).
+The `path` column holds the complete NATS subject. Before each send, the edge parses the subject for the organization, project and environment of the login and checks the device name.
+It checks even offline, before the size check. It sends the original subject only if all names match.
 Each attempt has the same message ID, depth and trace. The edge deletes the message only after the acknowledgement.
 If an acknowledgement is lost, the topic stream can store the message twice. A [handler with a transaction](platform-services.md#data-change-handlers) commits once for each message ID.
 
@@ -134,20 +136,24 @@ A stored message can arrive late and out of order, so the app puts the capture t
 
 | Result of an attempt | What the edge does |
 | --- | --- |
-| Disconnected, no acknowledgement or no topic stream | It counts no attempt and delays all messages. The delay ends early when NATS connects again. |
+| Disconnected, no acknowledgement or no topic stream | It counts no attempt and delays all messages. The delay ends early when NATS connects again or the user retries a failed message. |
 | JetStream refuses the message | It counts one attempt and delays only this message. Later messages go first. This delay does not end early. |
+| The subject belongs to another device or project, or the saved message is invalid | The edge refuses the message and counts one attempt. Later messages can go out. |
 | The message is over the size limit of the server | The same as a refusal. This occurs if the edge saved the message before it knew the limit. |
 
 After `max_attempts`, the message stays in the store as failed.
 
 ## Status
 
-The edge serves `GET /status` on `status.sock` beside the database.
+The edge serves `GET /status` and `POST /requests` on `status.sock` beside the database.
 After it takes the process lock, it removes a stale socket and binds a new one.
 It sets mode `0600` before listening. It removes the socket on shutdown.
 The socket uses its own accept loop and has no TCP port.
 
-The JSON answer contains `started_at`, `device`, `platform` and `connections`.
+`POST /requests` accepts a JSON command of at most 4 KiB. It runs the same list, retry or delete operation as the stopped edge.
+It returns text with status 200 for success, 400 for a bad command, 404 for a missing row or 500 for a store error.
+
+The JSON answer to `GET /status` contains `started_at`, `device`, `platform` and `connections`.
 With `[platform]`, `platform` contains `up`, `last_success` and `last_error`. If the edge saves topic messages, or its store held some at start, it also contains `topics`.
 Without `[platform]`, `platform` contains only `topics` if the store held topic messages at start. Otherwise it is null.
 Without a device, `device` is null. Otherwise it contains `dropped_frames` and `failed_calls`.

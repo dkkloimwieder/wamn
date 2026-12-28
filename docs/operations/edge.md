@@ -44,7 +44,7 @@ It answers waiting calls with 503 `device-busy` if their deadlines have not pass
 
 ## Upgrade
 
-The edge accepts [bundle format 4](../architecture/components.md#edge-bundle) and SQLite schema 5. Neither has an in-place upgrade.
+The edge accepts [bundle format 4](../architecture/components.md#edge-bundle) and SQLite schema 6. Neither has an in-place upgrade.
 The edge refuses to start with a store of an older schema. The `requests` commands refuse it too.
 Follow this order. The platform comes first for these reasons:
 
@@ -53,7 +53,7 @@ Follow this order. The platform comes first for these reasons:
 - An older host cannot read a message that names a device, so it ends the delivery of that message.
 
 1. [Upgrade the platform](queued-automation.md#upgrade-data-change-workflows), with the identity service and the hosts. Then build and deploy each package with a handler again.
-2. On the device, stop new work. Use the old binary to send the [stored requests](#manage-stored-requests), because the new binary cannot send them. Resolve failed requests and outstanding commands.
+2. On the device, stop new work. Use the old binary to send or delete all [stored requests](#manage-stored-requests), including topic messages. The old binary supports `requests` only while the edge is stopped. Stop the edge to list, retry or delete rows. Start it again to send the rows you retry. Resolve outstanding commands.
 3. Stop the old binary. Keep the old store for reference and choose a new, unused `store.db` path. A new store has no record of earlier commands.
 4. If you use `[platform]`, [create the device login again](#connect-to-the-platform) and install both files.
 5. If the bundle has an older format, install a format 4 bundle. Set `release.dir` and pin the SHA-256 digest of its `edge-release.json` in `release.digest`.
@@ -150,7 +150,9 @@ Install both new files and restart the edge. The edge reads the credentials file
 
 The edge refuses to start if the login belongs to another organization, environment or project than `[target]`.
 It also refuses a login from an earlier version. The error tells you to run `wamn edge-device create` again.
-Stored topic messages go out under the device name of the current login. Before you give the device the login of another device, let the [stored messages](#manage-stored-requests) drain.
+Each stored topic message keeps its original device and project. With a different login, the edge refuses messages for another device or project, even offline.
+Each refusal counts as an attempt. After `max_attempts`, the message stays in the store as failed. Messages for the current device can still go out.
+Restore the original login and restart the edge. Waiting messages go out automatically. [Retry failed messages](#manage-stored-requests) with that login. Each message keeps its message ID.
 
 To grant or remove access without rotating credentials, run the appropriate command as a project admin.
 The change applies on the next call without a deploy. Remove grants before reusing an app name.
@@ -333,6 +335,7 @@ For stored topic messages, `platform.topics` gives the state of their sender. It
 - `last_success` is the time of the last message that JetStream accepted.
 - `last_error` is the latest cause of failure. It stays after a later success.
 
+If `platform.topics.last_error` reports another device or project, check the login. At the attempt limit, `platform.topics.failed` includes these messages.
 If `platform.up` is true but `waiting` grows, read `platform.topics.last_error`. A missing topic stream shows there, not in `platform.last_error`.
 [Stored messages](../architecture/edge.md#stored-messages) explains which results count as attempts.
 
@@ -355,7 +358,7 @@ If the new request still cannot fit, the edge refuses it and rolls back the dele
 
 ## Manage stored requests
 
-Stop the edge first. Set `WAMN_EDGE_CONFIG` or use `--config` before `requests`.
+Use these commands while the edge runs or while it is stopped. Set `WAMN_EDGE_CONFIG` or use `--config` before `requests`.
 
 ```bash
 wamn-edge requests list
@@ -365,10 +368,15 @@ wamn-edge requests retry --all
 wamn-edge requests delete 42
 ```
 
-Use the row ID from the list. The columns show ID, connection, method, path, creation time, attempts, next attempt and last error.
-For a topic message, the connection is empty, the method is `publish` and the path is the topic. The list never shows a body.
-Retry resets the attempt count for one failed request or all failed requests. Restart the edge to send them.
-Delete permanently removes one waiting or failed request.
+Use the row ID from the list. The store never uses a row ID again. The columns show ID, connection, method, path, creation time, attempts, next attempt and last error.
+For a topic message, the connection is empty, the method is `publish` and the path is the complete NATS subject. The list omits bodies and headers.
+Retry resets the attempt count for one failed request or all failed requests. On a running edge, each affected sender starts at once, even during a reconnect delay. On a stopped edge, the sender starts at the next start of the edge.
+Delete permanently removes one waiting or failed request. It cannot stop a message that the edge is sending.
+
+The command tries `status.sock` first. It opens the store directly only if the socket is absent or refuses the connection.
+If the file is busy, the edge can be starting or stopping, or another command can hold the file. Try again.
+After a connection succeeds, the command never tries the file. If the connection fails during retry or delete, the result is unknown. Check `requests list` before you repeat the command.
+If the edge reports an unknown ID or no failed request for that ID, check the current list.
 
 The platform remembers a request key for 30 days.
 If the platform stored a write but its answer was lost, delivery after 30 days offline can store the write twice.

@@ -1,32 +1,78 @@
 //! Exercise the sender across process restarts and platform failures.
+#[path = "support/commands.rs"]
+mod commands;
 #[path = "support/platform.rs"]
 mod platform;
 mod support;
 
+use commands::{command, output};
 use platform::Platform;
 use serde_json::json;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
 use support::{Edge, ROLE, copy_bundle, pseudo_terminal, write_config};
 
-fn command(config: &Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_wamn-edge"))
-        .arg("--config")
-        .arg(config)
-        .args(args)
-        .output()
-        .unwrap()
+fn requests_config(directory: &std::path::Path) -> std::path::PathBuf {
+    let path = directory.join("edge.toml");
+    let config = format!(
+        r#"
+[target]
+org = "{}"
+project = "{}"
+env = "{}"
+[release]
+dir = "."
+digest = "{}"
+[store]
+db = "{}"
+"#,
+        support::ORG,
+        support::PROJECT,
+        support::ENV,
+        wamn_digest::bytes_sha256(&[]),
+        directory.join("edge.db").display()
+    );
+    std::fs::write(&path, config).unwrap();
+    path
 }
 
-fn output(config: &Path, args: &[&str]) -> String {
-    let response = command(config, args);
-    assert!(
-        response.status.success(),
-        "{}",
-        String::from_utf8_lossy(&response.stderr)
-    );
-    String::from_utf8(response.stdout).unwrap()
+#[test]
+fn list_reports_a_busy_store_without_a_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = requests_config(dir.path());
+    let lock = std::fs::File::create(dir.path().join("edge.db.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let result = command(&path, &["requests", "list"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("starting or stopping"));
+}
+
+#[tokio::test]
+async fn retry_without_an_answer_reports_an_unknown_result_and_leaves_the_store_alone() {
+    use http_body_util::BodyExt as _;
+    use hyper::{Request, Response, body::Incoming, service::service_fn};
+    use hyper_util::rt::TokioIo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = requests_config(dir.path());
+    let listener = tokio::net::UnixListener::bind(dir.path().join("status.sock")).unwrap();
+    let client =
+        tokio::task::spawn_blocking(move || command(&path, &["requests", "retry", "--all"]));
+    let (stream, _) = tokio::time::timeout(support::STEP, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let service = service_fn(|request: Request<Incoming>| async move {
+        request.into_body().collect().await.unwrap();
+        Err::<Response<http_body_util::Empty<bytes::Bytes>>, _>(std::io::Error::other("disconnect"))
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+    let result = client.await.unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("result is not known"));
+    assert!(!dir.path().join("edge.db").exists());
 }
 
 #[tokio::test]
@@ -110,7 +156,7 @@ async fn token_replacement_recovers_and_counted_failures_do_not_block_later_writ
             & 0o777,
         0o600
     );
-    assert!(!command(&path, &["requests", "list"]).status.success());
+    assert!(command(&path, &["requests", "list"]).status.success());
     input.write_all(b"fails\nrecovers\n").unwrap();
     let bad = server.next().await;
     assert!(!bad.authorized);
@@ -323,4 +369,69 @@ async fn retry_all_resets_failed_requests_and_delete_removes_one_request() {
     );
     let remaining = output(&path, &["requests", "list"]);
     assert_eq!(remaining.lines().nth(1), Some(second));
+}
+
+#[tokio::test]
+async fn live_retry_ends_reconnect_delay_and_deleted_ids_stay_unused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, _token) = Platform::new(dir.path()).await;
+    server.start();
+    let (mut input, device) = pseudo_terminal();
+    // The reconnect delay exceeds the wait for server.next().
+    let settings = server
+        .config
+        .replace("max_attempts=2", "max_attempts=1")
+        .replace("wait_seconds=1", "wait_seconds=120");
+    let path = write_config(
+        dir.path(),
+        copy_bundle(dir.path()),
+        &device,
+        ROLE,
+        &settings,
+    );
+    let mut edge = Edge::start(&path).await;
+    input.write_all(b"retry\nremove\n").unwrap();
+    let first = server.next().await;
+    let request_id = first.body[0]["request_id"].clone();
+    first.answer(503, json!({}));
+    server.next().await.answer(401, json!({}));
+    edge.wait_for(|s| s["connections"]["readings"]["last_error"] == "HTTP 401")
+        .await;
+    let list = output(&path, &["requests", "list"]);
+    let mut ids = list
+        .lines()
+        .skip(1)
+        .map(|line| line.split_once('\t').unwrap().0);
+    let retry = ids.next().unwrap();
+    let removed = ids.next().unwrap();
+    output(&path, &["requests", "delete", removed]);
+    assert!(
+        !command(&path, &["requests", "delete", removed])
+            .status
+            .success()
+    );
+    output(&path, &["requests", "retry", retry]);
+    let call = server.next().await;
+    assert_eq!(call.body[0]["request_id"], request_id);
+    call.accept();
+    edge.wait_for(|s| s["connections"]["readings"]["waiting"] == 0)
+        .await;
+    input.write_all(b"before\n").unwrap();
+    server.next().await.answer(503, json!({}));
+    edge.wait_for(|s| s["connections"]["readings"]["failed"] == 1)
+        .await;
+    let list = output(&path, &["requests", "list", "--failed"]);
+    let newest = list.lines().nth(1).unwrap().split_once('\t').unwrap().0;
+    assert!(newest.parse::<i64>().unwrap() > removed.parse::<i64>().unwrap());
+    output(&path, &["requests", "delete", newest]);
+    edge.stop().await;
+
+    let edge = Edge::start(&path).await;
+    input.write_all(b"new\n").unwrap();
+    let call = server.next().await;
+    let list = output(&path, &["requests", "list"]);
+    let new = list.lines().nth(1).unwrap().split_once('\t').unwrap().0;
+    assert!(new.parse::<i64>().unwrap() > newest.parse::<i64>().unwrap());
+    call.accept();
+    edge.stop().await;
 }

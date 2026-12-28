@@ -152,8 +152,9 @@ impl TopicMessage {
         })
     }
 
-    pub fn topic(&self) -> &EventTopic {
-        &self.topic
+    /// The complete NATS subject.
+    pub fn subject(&self) -> &str {
+        &self.subject
     }
 
     /// The headers by name.
