@@ -13,15 +13,16 @@ interface HostOperation {
   "x-wamn-contract": ResponseContract & { authority: HostAuthority };
 }
 
-type HostAuthority = "member" | "org-admin" | "org-or-project-admin" | "project-admin" | "admin" | "granted";
+type HostAuthority =
+  "member" | "org-admin" | "org-or-project-admin" | "project-admin" | "any-env-admin" | "admin" | "granted";
 
 interface ControlPermissions {
   readonly org_admin: boolean;
-  readonly projects: readonly { project: string; project_admin: boolean }[];
+  readonly projects: readonly { project: string; admin_envs: readonly string[] }[];
 }
 
 export function canAdministerControl(mine: ControlPermissions): boolean {
-  return mine.org_admin || mine.projects.some((entry) => entry.project_admin);
+  return mine.org_admin || mine.projects.some((entry) => entry.admin_envs.length > 0);
 }
 
 type HostDocument = { paths: Record<string, Record<string, HostOperation>> };
@@ -105,19 +106,28 @@ export function hostOperations(document: unknown) {
     return Object.assign(invoke, { route });
   }
 
-  function controlHolds(mine: ControlPermissions): (operation: string, project?: string) => boolean {
-    return (operation, project) => {
-      switch (authorities.get(operation)) {
+  function controlHolds(mine: ControlPermissions): (operation: string, project?: string, env?: string) => boolean {
+    return (operation, project, env) => {
+      const authority = authorities.get(operation);
+      switch (authority) {
         case "member":
           return true;
         case "org-admin":
           return mine.org_admin;
         case "org-or-project-admin":
           return canAdministerControl(mine);
+        case "any-env-admin":
+        case "granted":
         case "project-admin":
           return (
             mine.org_admin ||
-            mine.projects.some((entry) => entry.project_admin && (project === undefined || entry.project === project))
+            mine.projects.some(
+              (entry) =>
+                (project === undefined || entry.project === project) &&
+                (authority === "any-env-admin" || !project || !env
+                  ? entry.admin_envs.length > 0
+                  : entry.admin_envs.includes(env)),
+            )
           );
         default:
           return false;

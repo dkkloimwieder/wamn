@@ -33,8 +33,8 @@ export const CONTROL = "urn:wamn:org:acme";
 const ORG_ADMIN = {
   org_admin: true,
   projects: [
-    { project: "gadgets", project_admin: true },
-    { project: "widgets", project_admin: true },
+    { project: "gadgets", admin_envs: ["dev"] },
+    { project: "widgets", admin_envs: ["dev"] },
   ],
 };
 

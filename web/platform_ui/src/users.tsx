@@ -1,23 +1,22 @@
 import { createEffect, createSignal, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { Button, FieldError, Input } from "@wfe/components/fields";
-import { Icon, ValueDisplay } from "@wfe/components";
+import { ValueDisplay } from "@wfe/components";
 import { FormView, type CustomFieldProps, type FormDescription } from "@wfe/generator";
 import { StateBadge, createLoad, createServerPage, createWrite, Records } from "./records";
 import { emailError } from "./email";
 import { createForm } from "@wfe/form";
 import {
   controlFields,
+  envRoutes,
   member,
   orgAdmin,
-  projectAdmin,
   user,
   type UserAccessResult,
   type UserListResultUsers,
 } from "./control-client";
 import { RecordPage, MissingPage, Page, RecordLink } from "./page";
-import { GrantMembership } from "./membership";
-import { envSegment } from "./address";
+import { AccessTable, GrantMembership } from "./membership";
 import { outcomeMessage } from "./host-client";
 import { errorMessage, schemaErrorPointer, value } from "./outcome";
 import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
@@ -283,7 +282,7 @@ function ProjectAccessTable(props: ScreenProps): JSX.Element {
         <Records
           refresh={refresh}
           paging={projectPage}
-          alignment={{ org_admin: "center", project_admin: "center" }}
+          alignment={{ org_admin: "center" }}
           title="Project access"
           rows={projectPage.rows()}
           rowKey={(entry) => entry.project}
@@ -319,9 +318,9 @@ function ProjectAccessTable(props: ScreenProps): JSX.Element {
               size: 100,
             },
             {
-              id: "project_admin",
-              header: controlFields.member.project_admin.title,
-              accessorKey: "project_admin",
+              id: "admin_envs",
+              header: controlFields.member.admin_envs.title,
+              accessorFn: (entry) => entry.envs.filter((env) => env.admin).length,
             },
             {
               id: "memberships",
@@ -333,7 +332,6 @@ function ProjectAccessTable(props: ScreenProps): JSX.Element {
             state: "badge",
             principal_id: "short-hash",
             org_admin: "boolean-symbol",
-            project_admin: "boolean-symbol",
           }}
           cells={{
             project: (cell) => (
@@ -379,96 +377,24 @@ function MembershipTable(props: ScreenProps): JSX.Element {
                 ] as const)
               : []),
           ]}
-          actions={
-            <Show when={access()}>
-              {(entry) => (
-                <Show
-                  when={
-                    entry().state === "active" &&
-                    props.holds(
-                      entry().project_admin ? projectAdmin.revoke.route.operation : projectAdmin.grant.route.operation,
-                      entry().project,
-                    )
-                  }
-                >
-                  <Button
-                    disabled={pending()}
-                    onClick={() =>
-                      void write(() =>
-                        (entry().project_admin ? projectAdmin.revoke : projectAdmin.grant)(props.transport, [
-                          { project: entry().project, principal_id: principalId() },
-                        ]),
-                      )
-                    }
-                  >
-                    {entry().project_admin ? "Revoke project admin" : "Grant project admin"}
-                  </Button>
-                </Show>
-              )}
-            </Show>
-          }
         />
-        <Records
+        <AccessTable
+          screen={props}
           refresh={refresh}
-          alignment={{ revoke: "center" }}
-          formats={{ state: "badge" }}
+          pending={pending}
+          write={write}
           title="Memberships"
-          create={
-            (props.params.project === undefined || access()?.state === "active") &&
-            props.holds(member.grant.route.operation, props.params.project)
-              ? { label: "Grant membership", run: () => props.open(`${membershipPath()}/grant`) }
-              : undefined
+          grantPath={
+            props.params.project === undefined || access()?.state === "active" ? `${membershipPath()}/grant` : undefined
           }
           rows={projects().flatMap((entry) =>
             entry.envs
-              .filter((env) => env.member)
-              .map(({ name, state }) => ({
-                project: entry.project,
-                name,
-                state,
-              })),
+              .filter(
+                (env) =>
+                  !props.params.project || props.holds(envRoutes.status.route.operation, entry.project, env.name),
+              )
+              .map((env) => ({ ...env, project: entry.project, inactive: entry.state !== "active" })),
           )}
-          rowKey={(env) => JSON.stringify([env.project, env.name])}
-          columns={[
-            { id: "project", header: controlFields.current.projects.items.properties.project.title },
-            { id: "env", header: controlFields.grantMember.env.title },
-            { id: "state", header: controlFields.env.state.title, accessorKey: "state" },
-            { id: "revoke", header: "Action", size: 80 },
-          ]}
-          cells={{
-            project: (cell) => (
-              <RecordLink screen={props} path={`projects/${encodeURIComponent(cell.row.project)}`}>
-                {cell.row.project}
-              </RecordLink>
-            ),
-            env: (cell) => (
-              <RecordLink
-                screen={props}
-                path={`projects/${encodeURIComponent(cell.row.project)}/${envSegment(cell.row.name)}`}
-              >
-                {cell.row.name}
-              </RecordLink>
-            ),
-            revoke: (cell) => (
-              <Show when={props.holds(member.revoke.route.operation, cell.row.project)}>
-                <Button
-                  class="ui-icon-button"
-                  aria-label="Revoke membership"
-                  title="Revoke membership"
-                  disabled={pending()}
-                  onClick={() =>
-                    void write(() =>
-                      member.revoke(props.transport, [
-                        { project: cell.row.project, env: cell.row.name, principal_id: principalId() },
-                      ]),
-                    )
-                  }
-                >
-                  <Icon name="cross" />
-                </Button>
-              </Show>
-            ),
-          }}
         />
       </Show>
     </Show>

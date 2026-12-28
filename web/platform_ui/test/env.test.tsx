@@ -91,16 +91,29 @@ function fixture(initial: "active" | "inactive" = "active", digest: string | nul
 function mount(data: ReturnType<typeof fixture>, orgAdmin = true) {
   renderControl("projects/widgets/dev", controlSections, data.fetch, {
     org_admin: orgAdmin,
-    projects: [{ project: "widgets", project_admin: true }],
+    projects: [{ project: "widgets", admin_envs: ["dev"] }],
   });
 }
 
 describe("Environment", () => {
+  it.each(["", "/members", "/members/alex", "/members/grant"])(
+    "blocks a dev admin from prod%s before loading data",
+    async (suffix) => {
+      const data = fixture();
+      renderControl(`projects/widgets/prod${suffix}`, controlSections, data.fetch, {
+        org_admin: false,
+        projects: [{ project: "widgets", admin_envs: ["dev"] }],
+      });
+      await screen.findByRole("link", { name: "Go to audience home" });
+      expect(data.calls).toEqual([]);
+    },
+  );
+
   it("opens an environment from its project", async () => {
     const data = fixture();
     renderControl("projects/widgets/envs", controlSections, data.fetch, {
       org_admin: false,
-      projects: [{ project: "widgets", project_admin: true }],
+      projects: [{ project: "widgets", admin_envs: ["dev"] }],
     });
     const table = await screen.findByRole("table", { name: "Environments" });
     fireEvent.click(await within(table).findByRole("link", { name: "dev" }));
@@ -227,7 +240,7 @@ describe("Environment", () => {
     async (path) => {
       const session = identity(true, {
         org_admin: false,
-        projects: [{ project: "widgets", project_admin: true }],
+        projects: [{ project: "widgets", admin_envs: ["dev"] }],
       });
       window.history.pushState({}, "", `/${CONTROL}/projects/other/dev${path}`);
       vi.stubGlobal("fetch", session.fetch);
@@ -596,7 +609,7 @@ function operationsFixture(options: { refuse?: boolean; states?: string[] } = {}
   };
   const mounted = renderControl("projects/widgets/dev", controlSections, fetch, {
     org_admin: false,
-    projects: [{ project: "widgets", project_admin: true }],
+    projects: [{ project: "widgets", admin_envs: ["dev"] }],
   });
   return { writes, reads, statuses, ...mounted };
 }

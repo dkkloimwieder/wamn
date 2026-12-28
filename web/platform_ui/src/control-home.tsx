@@ -13,7 +13,8 @@ export function ControlHome(props: ScreenProps) {
     untrack(() =>
       props.controlMine?.org_admin
         ? []
-        : (props.controlMine?.projects.filter((entry) => entry.project_admin).map((entry) => entry.project) ?? []),
+        : (props.controlMine?.projects.filter((entry) => entry.admin_envs.length > 0).map((entry) => entry.project) ??
+          []),
     ),
   );
   const { trouble, run } = createLoad();
@@ -35,7 +36,12 @@ function ProjectStatus(props: { screen: ScreenProps; project: string }) {
   const { trouble, run } = createLoad();
   run(async (current) => {
     const result = await envRoutes.list(props.screen.transport, [{ project: props.project }]);
-    if (current()) setEnvs(value(result).envs);
+    if (current())
+      setEnvs(
+        value(result).envs.filter((entry) =>
+          props.screen.holds(envRoutes.status.route.operation, props.project, entry.name),
+        ),
+      );
   });
   return (
     <section aria-label={props.project}>

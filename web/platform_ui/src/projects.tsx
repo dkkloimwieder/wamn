@@ -1,6 +1,5 @@
 import { createEffect, createSignal, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { Icon } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
 import { FormView, type FormDescription } from "@wfe/generator";
 import { StateBadge, createLoad, createServerPage, createWrite, Records } from "./records";
@@ -11,14 +10,13 @@ import {
   envRoutes,
   member,
   project,
-  projectAdmin,
   type ControlMineResult,
   type EnvListResultEnvs,
   type MemberListResultMembers,
   type ProjectListResultProjects,
 } from "./control-client";
 import { RecordPage, MissingPage, Page, RecordLink } from "./page";
-import { GrantMembership } from "./membership";
+import { AccessTable, GrantMembership } from "./membership";
 import { errorMessage, value } from "./outcome";
 import { ControlHome } from "./control-home";
 import { Environment } from "./env";
@@ -26,7 +24,7 @@ import { envSegment } from "./address";
 import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
 
 type ProjectRow = Pick<ProjectListResultProjects, "name"> &
-  Partial<Pick<ProjectListResultProjects, "active"> & Pick<ControlMineResult["projects"][number], "project_admin">>;
+  Partial<Pick<ProjectListResultProjects, "active"> & Pick<ControlMineResult["projects"][number], "admin_envs">>;
 
 function projectState(active: boolean) {
   return active ? "active" : "inactive";
@@ -39,8 +37,8 @@ function Projects(props: ScreenProps): JSX.Element {
       return {
         ...mine,
         rows: mine.projects
-          .filter((entry) => entry.project_admin)
-          .map((entry) => ({ name: entry.project, project_admin: entry.project_admin })),
+          .filter((entry) => entry.admin_envs.length > 0)
+          .map((entry) => ({ name: entry.project, admin_envs: entry.admin_envs })),
       };
     }
     const result = value(await project.list(props.transport, [input]));
@@ -48,7 +46,7 @@ function Projects(props: ScreenProps): JSX.Element {
       ...result,
       rows: result.projects.map((entry) => ({
         ...entry,
-        project_admin: props.controlMine?.projects.find((held) => held.project === entry.name)?.project_admin,
+        admin_envs: props.controlMine?.projects.find((held) => held.project === entry.name)?.admin_envs,
       })),
     };
   });
@@ -67,7 +65,7 @@ function Projects(props: ScreenProps): JSX.Element {
       <Records
         refresh={refresh}
         paging={page}
-        alignment={{ project_admin: "center", org_admin: "center" }}
+        alignment={{ org_admin: "center" }}
         title="Projects"
         create={
           props.holds(project.create.route.operation)
@@ -89,9 +87,9 @@ function Projects(props: ScreenProps): JSX.Element {
               ]
             : []),
           {
-            id: "project_admin",
-            header: controlFields.current.projects.items.properties.project_admin.title,
-            accessorKey: "project_admin",
+            id: "admin_envs",
+            header: controlFields.current.projects.items.properties.admin_envs.title,
+            accessorFn: (entry) => entry.admin_envs?.join(", "),
           },
           {
             id: "org_admin",
@@ -99,7 +97,7 @@ function Projects(props: ScreenProps): JSX.Element {
             accessorFn: () => props.controlMine?.org_admin,
           },
         ]}
-        formats={{ state: "badge", project_admin: "boolean-symbol", org_admin: "boolean-symbol" }}
+        formats={{ state: "badge", org_admin: "boolean-symbol" }}
         cells={{
           project: (cell) => (
             <RecordLink screen={props} path={`projects/${encodeURIComponent(cell.row.name)}`}>
@@ -216,7 +214,14 @@ async function listProjectMembers(props: ScreenProps, current: () => boolean) {
   }
   const listed = value(envs).envs;
   if (filter.env && !listed.some((env) => env.name === filter.env)) return;
-  return value(listedMembers).members;
+  return {
+    members: value(listedMembers).members,
+    envs: listed.filter(
+      (entry) =>
+        (!filter.env || entry.name === filter.env) &&
+        props.holds(envRoutes.status.route.operation, filter.project, entry.name),
+    ),
+  };
 }
 
 function ProjectPage(props: ScreenProps): JSX.Element {
@@ -274,7 +279,12 @@ function EnvTable(props: ScreenProps): JSX.Element {
   });
   const envPage = createServerPage<EnvListResultEnvs>(async (input) => {
     const result = value(await envRoutes.list(props.transport, [{ project: props.params.project!, ...input }]));
-    return { ...result, rows: result.envs };
+    return {
+      ...result,
+      rows: result.envs.filter((entry) =>
+        props.holds(envRoutes.status.route.operation, props.params.project, entry.name),
+      ),
+    };
   });
   const { state, missing, trouble, refresh } = createProjectLoad(
     props,
@@ -355,7 +365,7 @@ function MemberTable(props: ScreenProps): JSX.Element {
         <Records
           refresh={refresh}
           paging={memberPage}
-          alignment={{ org_admin: "center", project_admin: "center" }}
+          alignment={{ org_admin: "center" }}
           title="Members"
           rows={memberPage.rows()}
           rowKey={(entry) => entry.principal_id}
@@ -380,9 +390,9 @@ function MemberTable(props: ScreenProps): JSX.Element {
             },
             { id: "org_admin", header: controlFields.member.org_admin.title, accessorKey: "org_admin", size: 100 },
             {
-              id: "project_admin",
-              header: controlFields.member.project_admin.title,
-              accessorKey: "project_admin",
+              id: "admin_envs",
+              header: controlFields.member.admin_envs.title,
+              accessorFn: (entry) => entry.admin_envs.length,
               size: 120,
             },
             {
@@ -391,7 +401,7 @@ function MemberTable(props: ScreenProps): JSX.Element {
               accessorFn: (entry) => entry.envs.length,
             },
           ]}
-          formats={{ principal_id: "short-hash", org_admin: "boolean-symbol", project_admin: "boolean-symbol" }}
+          formats={{ principal_id: "short-hash", org_admin: "boolean-symbol" }}
           cells={{
             display_name: (cell) => (
               <RecordLink screen={props} path={`${base()}/members/${encodeURIComponent(cell.row.principal_id)}`}>
@@ -407,13 +417,14 @@ function MemberTable(props: ScreenProps): JSX.Element {
 
 function MemberPage(props: ScreenProps): JSX.Element {
   const name = () => props.params.project!;
-  const projectBase = () => projectPath(name());
+  const [envs, setEnvs] = createSignal<EnvListResultEnvs[]>([]);
   const base = () => projectPath(name(), props.params.env);
   const [members, setMembers] = createSignal<readonly MemberListResultMembers[]>([]);
   const load = createProjectLoad(props, async (current) => {
     const listed = await listProjectMembers(props, current);
     if (!current() || !listed) return false;
-    setMembers(listed);
+    setMembers(listed.members);
+    setEnvs(listed.envs);
     return true;
   });
   const { active, state, missing, loaded, trouble, refresh } = load;
@@ -438,73 +449,22 @@ function MemberPage(props: ScreenProps): JSX.Element {
                 [controlFields.member.email.title, current().email],
                 [controlFields.member.principal_id.title, current().principal_id],
                 ["Project", name()],
-                [controlFields.member.project_admin.title, current().project_admin ? "Yes" : "No"],
               ]}
-              actions={
-                <Show
-                  when={props.holds(
-                    current().project_admin ? projectAdmin.revoke.route.operation : projectAdmin.grant.route.operation,
-                  )}
-                >
-                  <Button
-                    disabled={pending()}
-                    onClick={() =>
-                      void write(() =>
-                        (current().project_admin ? projectAdmin.revoke : projectAdmin.grant)(props.transport, [
-                          { project: name(), principal_id: current().principal_id },
-                        ]),
-                      )
-                    }
-                  >
-                    {current().project_admin ? "Revoke project admin" : "Grant project admin"}
-                  </Button>
-                </Show>
-              }
             />
-            <Records
+            <AccessTable
+              screen={props}
               refresh={refresh}
-              alignment={{ revoke: "center" }}
+              pending={pending}
+              write={write}
               title={`Memberships for ${current().email}`}
-              rows={current().envs}
-              rowKey={(env) => env}
-              create={
-                props.holds(member.grant.route.operation)
-                  ? {
-                      label: "Grant membership",
-                      run: () => props.open(`${base()}/members/${encodeURIComponent(current().principal_id)}/grant`),
-                    }
-                  : undefined
-              }
-              columns={[
-                { id: "env", header: controlFields.grantMember.env.title },
-                { id: "revoke", header: "Action", size: 80 },
-              ]}
-              cells={{
-                env: (cell) => (
-                  <RecordLink screen={props} path={`${projectBase()}/${envSegment(cell.row)}`}>
-                    {cell.row}
-                  </RecordLink>
-                ),
-                revoke: (cell) => (
-                  <Show when={props.holds(member.revoke.route.operation)}>
-                    <Button
-                      class="ui-icon-button"
-                      aria-label="Revoke membership"
-                      title="Revoke membership"
-                      disabled={pending()}
-                      onClick={() =>
-                        void write(() =>
-                          member.revoke(props.transport, [
-                            { project: name(), env: cell.row, principal_id: current().principal_id },
-                          ]),
-                        )
-                      }
-                    >
-                      <Icon name="cross" />
-                    </Button>
-                  </Show>
-                ),
-              }}
+              grantPath={`${base()}/members/${encodeURIComponent(current().principal_id)}/grant`}
+              rows={envs().map(({ name: env, state }) => ({
+                project: name(),
+                name: env,
+                state,
+                member: current().envs.includes(env),
+                admin: current().admin_envs.includes(env),
+              }))}
             />
           </>
         )}

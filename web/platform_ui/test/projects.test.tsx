@@ -31,7 +31,7 @@ describe("Projects and Project", () => {
                 email: `${label}@example.invalid`,
                 display_name: label,
                 org_admin: false,
-                project_admin: false,
+                admin_envs: [],
                 envs: [],
               },
             ];
@@ -71,7 +71,7 @@ describe("Projects and Project", () => {
         email: `${name}@example.invalid`,
         display_name: name,
         org_admin: false,
-        project_admin: false,
+        admin_envs: [],
         envs: index === 0 ? ["dev", "prod"] : [],
       }));
       return new Response(JSON.stringify([{ value: { members, next_cursor: null, total: 2 } }]));
@@ -95,8 +95,8 @@ describe("Projects and Project", () => {
     const session = identity(true, {
       org_admin: false,
       projects: [
-        { project: "widgets", project_admin: true },
-        { project: "gadgets", project_admin: false },
+        { project: "widgets", admin_envs: ["dev"] },
+        { project: "gadgets", admin_envs: [] },
       ],
     });
     window.history.pushState({}, "", `/${CONTROL}/projects`);
@@ -112,7 +112,7 @@ describe("Projects and Project", () => {
     expect(screen.queryByRole("button", { name: "Create project" })).toBeNull();
     const table = within(screen.getByRole("table", { name: "Projects" }));
 
-    expect(table.getByRole("img", { name: "Yes" })).toBeTruthy();
+    expect(table.getByRole("cell", { name: "dev" })).toBeTruthy();
     expect(table.getByRole("img", { name: "No" })).toBeTruthy();
     {
       const observed = session.state.calls;
@@ -253,7 +253,7 @@ describe("Projects and Project", () => {
                   display_name: "Alex",
                   email: "alex@example.invalid",
                   org_admin: true,
-                  project_admin: true,
+                  admin_envs: ["envs"],
                   envs: ["envs"],
                 },
               ],
@@ -306,6 +306,65 @@ describe("Project page errors", () => {
 });
 
 describe("Project member", () => {
+  it.each([false, true])("changes admin for one environment at a time (org admin: %s)", async (orgAdmin) => {
+    const principal_id = "12345678-1234-4000-8000-000000000001";
+    const writes: unknown[] = [];
+    let admin = false;
+    const fetch: typeof globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url), "http://fixture").pathname;
+      if (path.endsWith("/project/list"))
+        return Response.json([{ value: { projects: [{ name: "widgets", active: true }] } }]);
+      if (path.endsWith("/env/list"))
+        return Response.json([{ value: { envs: ["dev", "prod"].map((name) => ({ name, state: "active" })) } }]);
+      if (path.endsWith("/member/list"))
+        return Response.json([
+          {
+            value: {
+              members: [
+                {
+                  principal_id,
+                  display_name: "Alex",
+                  email: "alex@example.invalid",
+                  org_admin: false,
+                  admin_envs: admin ? ["dev"] : [],
+                  envs: ["dev"],
+                },
+              ],
+            },
+          },
+        ]);
+      const [request] = JSON.parse(String(init?.body));
+      writes.push({ path, value: request.value });
+      admin = path.endsWith("/grant");
+      return Response.json([{ request_id: request.request_id, value: { ...request.value, project_admin: admin } }]);
+    };
+    renderControl(`projects/widgets/members/${principal_id}`, controlSections, fetch, {
+      org_admin: orgAdmin,
+      projects: [{ project: "widgets", admin_envs: ["dev"] }],
+    });
+    const table = within(await screen.findByRole("table", { name: "Memberships for alex@example.invalid" }));
+    const dev = within((await table.findByRole("link", { name: "dev" })).closest("tr")!);
+    expect(dev.getByRole("button", { name: "Revoke membership" })).toBeTruthy();
+    if (orgAdmin) {
+      const prod = within(table.getByRole("link", { name: "prod" }).closest("tr")!);
+      expect(prod.getByRole("button", { name: "Grant project admin" })).toBeTruthy();
+      expect(prod.getByRole("button", { name: /Grant membership/ })).toBeTruthy();
+    } else {
+      expect(screen.queryByRole("link", { name: "prod" })).toBeNull();
+      expect(table.getByRole("button", { name: "Grant project admin" })).toBeTruthy();
+    }
+    fireEvent.click(dev.getByRole("button", { name: "Grant project admin" }));
+    const revoke = await table.findByRole<HTMLButtonElement>("button", { name: "Revoke project admin" });
+    await waitFor(() => expect(revoke.disabled).toBe(false));
+    fireEvent.click(revoke);
+    await waitFor(() => expect(table.queryByRole("button", { name: "Revoke project admin" })).toBeNull());
+    const value = { project: "widgets", env: "dev", principal_id };
+    expect(writes).toEqual([
+      { path: "/wamn_control/project_admin/grant", value },
+      { path: "/wamn_control/project_admin/revoke", value },
+    ]);
+  });
+
   it.each(["Revoke membership", "Revoke project admin"])(
     "returns to Members when %s removes the member from the project",
     async (action) => {
@@ -313,7 +372,7 @@ describe("Project member", () => {
       let removed = false;
       const session = identity(true, {
         org_admin: false,
-        projects: [{ project: "widgets", project_admin: true }],
+        projects: [{ project: "widgets", admin_envs: ["dev"] }],
       });
       const fetch: typeof globalThis.fetch = async (url, init) => {
         const path = new URL(String(url), "http://localhost").pathname;
@@ -332,7 +391,7 @@ describe("Project member", () => {
                           display_name: "Alex",
                           email: "alex@example.invalid",
                           org_admin: false,
-                          project_admin: action === "Revoke project admin",
+                          admin_envs: action === "Revoke project admin" ? ["dev"] : [],
                           envs: action === "Revoke membership" ? ["dev"] : [],
                         },
                       ],
@@ -375,7 +434,7 @@ describe("Project member", () => {
     const writes: unknown[] = [];
     const session = identity(true, {
       org_admin: false,
-      projects: [{ project: "widgets", project_admin: true }],
+      projects: [{ project: "widgets", admin_envs: ["dev"] }],
     });
     const fetch: typeof globalThis.fetch = async (url, init) => {
       const path = new URL(String(url), "http://localhost").pathname;
@@ -392,7 +451,7 @@ describe("Project member", () => {
                     display_name: "Alex",
                     email: "alex@example.invalid",
                     org_admin: false,
-                    project_admin: false,
+                    admin_envs: [],
                     envs,
                   },
                 ],

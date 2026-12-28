@@ -12,7 +12,7 @@ const member = {
   display_name: "Alex",
   email: "alex@example.invalid",
   org_admin: false,
-  project_admin: false,
+  admin_envs: [],
   envs: ["dev"],
 };
 function mount(path: string, missing = false) {
@@ -33,8 +33,7 @@ function mount(path: string, missing = false) {
               {
                 project: "widgets",
                 state: "active",
-                project_admin: false,
-                envs: [{ name: "dev", state: "active", member: true }],
+                envs: [{ name: "dev", state: "active", admin: false, member: true }],
               },
             ],
         next_cursor: null,

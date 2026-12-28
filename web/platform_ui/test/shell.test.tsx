@@ -80,7 +80,7 @@ describe("the control shell", () => {
   it("reloads control permissions only when renewal changes the user", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
-      const mine = { org_admin: true, projects: [{ project: "widgets", project_admin: true }] };
+      const mine = { org_admin: true, projects: [{ project: "widgets", admin_envs: ["dev"] }] };
       const { state, fetch } = identity(true, mine);
       const reads = () => state.calls.filter((path) => path === "/wamn_control/control/mine");
       open(`/${CONTROL}/org`, fetch);
@@ -108,7 +108,7 @@ describe("the control shell", () => {
   });
 
   it("shows a project-admin only the projects it administers", async () => {
-    const mine = { org_admin: false, projects: [{ project: "widgets", project_admin: true }] };
+    const mine = { org_admin: false, projects: [{ project: "widgets", admin_envs: ["dev"] }] };
     const { fetch } = identity(true, mine);
     open(`/${CONTROL}`, fetch);
     expect(await screen.findByText("members of widgets")).toBeDefined();

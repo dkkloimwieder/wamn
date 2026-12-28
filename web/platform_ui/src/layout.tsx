@@ -1,6 +1,7 @@
 import { createEffect, onCleanup, untrack, createSignal, createMemo, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { Breadcrumbs } from "@wfe/components";
+import { envRoutes } from "./control-client";
 import { ControlNavigation } from "./control-navigation";
 import type { Transport } from "@wamn/web-runtime";
 import { AccountMenu } from "./appearance";
@@ -36,11 +37,14 @@ export default function Layout(props: {
   const root = () => `/${props.aud}`;
   const base = () => `${root()}/`;
   const path = () => props.address.url().pathname.slice(base().length);
+  const allowed = (operation: string, params: Record<string, string>) =>
+    props.holds(operation, params.project, params.env) &&
+    (!params.env || props.holds(envRoutes.status.route.operation, params.project, params.env));
   const selected = createMemo(() => {
     for (const section of props.routes)
       for (const route of [...section.screens, ...(section.routes ?? [])]) {
         const params = matchPath(route.path, path());
-        if (!params || !props.holds(route.operation, params.project)) continue;
+        if (!params || !allowed(route.operation, params)) continue;
         params.aud = props.aud;
         return { route, params };
       }
@@ -61,7 +65,7 @@ export default function Layout(props: {
           setPrincipal({ id: params.principal!, name: record.display_name.trim() || record.email })
         }
         transport={props.transport}
-        holds={(operation, project) => props.holds(operation, project ?? params.project)}
+        holds={(operation, project, env) => props.holds(operation, project ?? params.project, env ?? params.env)}
         controlMine={mine}
         params={params}
         search={queryValues(props.address.url().searchParams)}
@@ -81,7 +85,7 @@ export default function Layout(props: {
         const params = matchPath(route.path, path);
         return (
           params &&
-          props.holds(route.operation, params.project) &&
+          allowed(route.operation, params) &&
           (!destination || destination.path === route.path || destination.path.startsWith(`${route.path}/`))
         );
       });

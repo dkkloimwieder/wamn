@@ -1,11 +1,12 @@
 import { createSignal, Show, untrack } from "solid-js";
-import { FieldError } from "@wfe/components/fields";
+import { Button, FieldError } from "@wfe/components/fields";
 import { createForm } from "@wfe/form";
 import { FormView, type FormDescription } from "@wfe/generator";
-import { controlFields, envRoutes, member, user } from "./control-client";
-import { MissingPage, Page } from "./page";
+import { controlFields, envRoutes, member, projectAdmin, user, type UserAccessResult } from "./control-client";
+import { MissingPage, Page, RecordLink } from "./page";
 import { errorMessage, schemaErrorPointer, value } from "./outcome";
-import { createLoad } from "./records";
+import { envSegment } from "./address";
+import { createLoad, type createWrite, Records } from "./records";
 import type { ScreenProps } from "./shell";
 
 export function GrantMembership(props: ScreenProps & { returnTo: string }) {
@@ -24,7 +25,14 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
     let choices;
     if (project) {
       const { envs } = value(await envRoutes.list(props.transport, [{ project }]));
-      choices = [{ name: project, envs: envs.map((env) => env.name) }];
+      choices = [
+        {
+          name: project,
+          envs: envs
+            .filter((env) => props.holds(member.grant.route.operation, project, env.name))
+            .map((env) => env.name),
+        },
+      ];
     } else {
       const outcome = await user.access(props.transport, [{ principal_id: defaults.principal_id }]);
       const result = schemaErrorPointer(outcome) === "/0/principal_id" ? undefined : value(outcome);
@@ -108,5 +116,91 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
         />
       </Show>
     </Page>
+  );
+}
+
+type AccessRow = UserAccessResult["projects"][number]["envs"][number] & { project: string; inactive?: boolean };
+
+export function AccessTable(
+  props: ReturnType<typeof createWrite> & {
+    screen: ScreenProps;
+    title: string;
+    rows: AccessRow[];
+    grantPath?: string;
+    refresh: () => Promise<unknown>;
+  },
+) {
+  function Action(cell: { row: AccessRow; right: "member" | "admin" }) {
+    const held = () => cell.row[cell.right];
+    const routes = cell.right === "member" ? member : projectAdmin;
+    const command = () => (held() ? routes.revoke : routes.grant);
+    const label = () => (held() ? "Revoke " : "Grant ") + (cell.right === "admin" ? "project admin" : "membership");
+    return (
+      <Show
+        when={
+          !cell.row.inactive &&
+          (held() || cell.row.state === "active") &&
+          props.screen.holds(command().route.operation, cell.row.project, cell.row.name)
+        }
+        fallback={held() ? "Yes" : "No"}
+      >
+        <Button
+          disabled={props.pending()}
+          aria-label={cell.right === "member" && !held() ? `${label()} in ${cell.row.name}` : label()}
+          onClick={() =>
+            void props.write(() =>
+              command()(props.screen.transport, [
+                {
+                  project: cell.row.project,
+                  env: cell.row.name,
+                  principal_id: props.screen.params.principal!,
+                },
+              ]),
+            )
+          }
+        >
+          {label()}
+        </Button>
+      </Show>
+    );
+  }
+  return (
+    <Records
+      title={props.title}
+      refresh={props.refresh}
+      rows={props.rows}
+      rowKey={(row) => JSON.stringify([row.project, row.name])}
+      create={
+        props.grantPath &&
+        props.screen.holds(member.grant.route.operation, props.screen.params.project, props.screen.params.env)
+          ? { label: "Grant membership", run: () => props.screen.open(props.grantPath!) }
+          : undefined
+      }
+      formats={{ state: "badge" }}
+      columns={[
+        { id: "project", header: controlFields.current.projects.items.properties.project.title },
+        { id: "env", header: controlFields.grantMember.env.title },
+        { id: "state", header: controlFields.env.state.title, accessorKey: "state" },
+        { id: "member", header: controlFields.member.envs.title, size: 200 },
+        { id: "admin", header: controlFields.member.admin_envs.title, size: 220 },
+      ]}
+      cells={{
+        project: (cell) => (
+          <RecordLink screen={props.screen} path={`projects/${encodeURIComponent(cell.row.project)}`}>
+            {cell.row.project}
+          </RecordLink>
+        ),
+        env: (cell) => (
+          <RecordLink
+            screen={props.screen}
+            path={`projects/${encodeURIComponent(cell.row.project)}/${envSegment(cell.row.name)}`}
+          >
+            {cell.row.name}
+          </RecordLink>
+        ),
+        member: (cell) => <Action row={cell.row} right="member" />,
+        admin: (cell) => <Action row={cell.row} right="admin" />,
+      }}
+    />
   );
 }

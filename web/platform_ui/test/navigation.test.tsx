@@ -17,7 +17,7 @@ import { CONTROL, identity, input } from "./fixtures";
 function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"]) {
   const session = identity(true, {
     org_admin: orgAdmin,
-    projects: projects.map((project) => ({ project, project_admin: true })),
+    projects: projects.map((project) => ({ project, admin_envs: ["dev", "prod"] })),
   });
   const calls: string[] = [];
   const writes: unknown[] = [];
@@ -27,7 +27,7 @@ function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"])
       display_name: "Alex",
       email: "alex@example.invalid",
       org_admin: false,
-      project_admin: false,
+      admin_envs: [],
       envs: ["dev", "prod"],
     },
     {
@@ -35,7 +35,7 @@ function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"])
       display_name: "Sam",
       email: "sam@example.invalid",
       org_admin: false,
-      project_admin: true,
+      admin_envs: ["prod"],
       envs: ["prod"],
     },
   ];
@@ -67,8 +67,12 @@ function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"])
           ? projects.map((project) => ({
               project,
               state: "active",
-              project_admin: selected.project_admin,
-              envs: selected.envs.map((name) => ({ name, state: "active", member: true })),
+              envs: selected.envs.map((name) => ({
+                name,
+                state: "active",
+                admin: selected.admin_envs.includes(name),
+                member: true,
+              })),
             }))
           : [],
         next_cursor: null,
@@ -125,7 +129,7 @@ function mountNavigation(path: string) {
         aud={CONTROL}
         mine={{
           org_admin: true,
-          projects: ["widgets", "gadgets"].map((project) => ({ project, project_admin: true })),
+          projects: ["widgets", "gadgets"].map((project) => ({ project, admin_envs: ["dev", "prod"] })),
         }}
         holds={() => true}
         params={params}
