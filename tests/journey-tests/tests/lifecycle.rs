@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::host::{FIXTURE, FIXTURE_PACKAGE, control, fixture, ready, role_list_status, runtime};
+use common::host::{
+    FIXTURE, FIXTURE_PACKAGE, control, fixture, ready, runtime, workflow_list_status,
+};
 use common::nats::capture_messages;
 use common::request::{delete_host, until, wait_host_restarted, wamn};
 use common::{
@@ -1101,14 +1103,14 @@ common::journey! {
         let client = &platform.client;
         let old = delete_host(client, env, None).await?;
         wait_host_restarted(client, env, &old).await?;
-        // The new host reads the mounted data user.creds at startup before it can serve role.list.
+        // The new host reads the mounted data user.creds at startup before it can serve workflow.list.
         let status = within(
             CALL_DEADLINE,
-            "list fixture roles through web",
-            role_list_status(env, &org.token().await?),
+            "list fixture workflows through web",
+            workflow_list_status(env, &org.token().await?),
         )
         .await?;
-        ensure!(status == StatusCode::OK, "listing fixture roles answered {status}");
+        ensure!(status == StatusCode::OK, "listing fixture workflows answered {status}");
 
         // org_install.rs::OrgInstaller::reload_control starts a new control pod
         // that mounts wamn-control-db and waits for the rollout.

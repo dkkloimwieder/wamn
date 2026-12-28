@@ -53,10 +53,12 @@ Use the [screen topic declaration](building.md#add-a-screen-topic) to follow rea
 ```
 
 For an app package named `monitor`, grant the operation to the screen user's role.
-Replace `viewer` with your role and check its permission list.
+[Sign in as an admin](deployment.md#user-roles) for the target environment.
+Replace `fixture`, `env.yaml` and `viewer` with your project, environment file and role.
 
 ```bash
-wamn grant-permission --app-url "$WAMN_APP_URL" --role viewer --operation monitor:reading/live
+wamn grant-permission --project fixture --env env.yaml --role viewer --operation monitor:reading/live
+wamn list-permissions --project fixture --env env.yaml --role viewer
 ```
 
 Pass the generated reference to the tab's shared `updates` instance.

@@ -339,10 +339,12 @@ The time range is at most 7 days. `--connection-id`, `--run` and `--trace-id` li
 If the result is incomplete, the command prints the rows, names the reason, and exits with an error.
 To let a user read logs without admin rights, give one of the user's roles the `log.read` operation in the project environment.
 The grant covers every app of that project environment.
+Use the [role commands](#user-roles) to find the role and principal ID.
+Replace `fixture`, `env.yaml` and `viewer` with your project, environment file and role.
 
 ```bash
-wamn grant-permission --app-url "$WAMN_APP_URL" --role <role> --operation wamn-control:log/read
-wamn grant-role --app-url "$WAMN_APP_URL" --role <role> --user-id <principal id>
+wamn grant-permission --project fixture --env env.yaml --role viewer --operation wamn-control:log/read
+wamn grant-role --project fixture --env env.yaml --role viewer --user-id "$PRINCIPAL_ID"
 ```
 
 `wamn revoke-permission` with the same operation removes the permission.
@@ -1707,24 +1709,33 @@ The route bodies and limits are in [password enrollment](../architecture/executi
 `admin` has no permission rows and holds every operation that the serving release serves.
 Every other role is authored in the project and grants its stable operation references `<package>:<interface>/<operation>` while active.
 
-Give a role with `wamn grant-role`, and take it away with `wamn revoke-role`.
-[Sign in with the CLI](#sign-in-with-the-cli) for the org that owns the application.
-Set `WAMN_APP_URL` to the HTTPS application API base URL, including `/<project>/<app>/api`.
-The target user is named by principal UUID:
+[Sign in with the CLI](#sign-in-with-the-cli) as an org admin or a project admin of the target environment.
+Control accepts only browser and CLI sessions. A personal access token (PAT) cannot administer roles.
+Each command takes the project name and the environment file. Replace `fixture` and `env.yaml` with your values.
 
 ```bash
-wamn grant-role --app-url "$WAMN_APP_URL" \
-  --user-id <principal UUID> --role <authored role>
+wamn list-roles --project fixture --env env.yaml
+wamn list-role-users --project fixture --env env.yaml
 ```
 
-The verbs refuse direct assignment or removal of `admin`.
+The first command lists active and inactive roles. The second lists active users and service principals with their roles.
+Set `PRINCIPAL_ID` to the UUID of the user or service.
+To assign an active role, replace `viewer` with its name and run the first command.
+To remove the assignment, run the second command. You can also remove an inactive role.
+
+```bash
+wamn grant-role --project fixture --env env.yaml --user-id "$PRINCIPAL_ID" --role viewer
+wamn revoke-role --project fixture --env env.yaml --user-id "$PRINCIPAL_ID" --role viewer
+```
+
+Control refuses direct assignment or removal of `admin`.
 Grant or revoke `project-admin` for one project environment or `org-admin` for the entire org.
 Control records `admin` in each project environment that the grant covers.
 Revoking the last grant that covers the user removes that assignment.
 The target needs an existing application user or service row.
-The HTTP owner refuses unknown and disabled users. A grant also refuses a missing or inactive role.
+Control refuses unknown principals and inactive users. A grant also refuses a missing or inactive role.
 Service principal email addresses use `<subject>@<platform domain>`.
-Create an API service and its PAT through control with `wamn create-api-service`.
+Create an API service and its access token through control with `wamn create-api-service`.
 
 ### Project environment membership
 
@@ -1758,26 +1769,36 @@ wamn revoke-project-env-membership --project fixture --env env.yaml --principal-
 
 ### Authored roles
 
-Create an authored role with `wamn create-role`.
-Use `wamn deactivate-role` to suspend its grants and `wamn activate-role` to restore them.
-Deactivation keeps the role's assignments and permissions.
-It takes effect for route calls within `revocation_seconds`, or on the next call when the value is zero.
-The verbs use the same application URL and session environment variable as `grant-role`.
-The `--role` argument names the role.
-A role name has lowercase letters, digits, and hyphens after the first character, and at most 64 bytes.
-The verbs refuse `admin`.
-
-Select an operation for an authored role with `wamn grant-permission`:
+Use a name of up to 64 bytes. Start with a lowercase letter or a digit.
+Use lowercase letters, digits and hyphens for the rest of the name. Control reserves `admin`.
 
 ```bash
-wamn grant-permission --app-url "$WAMN_APP_URL" \
-  --role <role> \
-  --operation <package>:<interface>/<operation>
+wamn create-role --project fixture --env env.yaml --role viewer
+wamn list-permissions --project fixture --env env.yaml --role viewer
 ```
 
-The grant stores the operation even when the serving release does not serve it.
-`wamn revoke-permission` removes the operation, and it refuses an operation that the role does not hold.
+The list shows which apps serve each operation and which permissions the role holds.
+To grant a permission, use its stable reference.
+One grant covers all apps in the project environment that serve the operation.
+If no app serves an application operation, the grant takes effect when an app serves it.
 
+```bash
+wamn grant-permission --project fixture --env env.yaml --role viewer --operation monitor:reading/live
+```
+
+To suspend the role without removing assignments or permissions, deactivate it.
+Activate it to restore its grants.
+
+```bash
+wamn deactivate-role --project fixture --env env.yaml --role viewer
+wamn activate-role --project fixture --env env.yaml --role viewer
+```
+
+To remove the permission, use the same reference. Control refuses the request if the role lacks that permission.
+
+```bash
+wamn revoke-permission --project fixture --env env.yaml --role viewer --operation monitor:reading/live
+```
 
 ## Mailbox-loss recovery
 

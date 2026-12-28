@@ -274,11 +274,10 @@ async fn authorize_upgraded_caller(app: &mut App, source: &Path) -> anyhow::Resu
     let current: Value = serde_json::from_slice(&common::compiled_manifest(source)?)?;
     let tokens = common::fixture_operation_tokens(source)?;
     let env = &app.env;
-    let app_url = env.app_api_url(APP)?;
     for operation in current["compiled_operations"].as_object().context("current operations")?.keys() {
         let token = tokens(operation)?;
-        request::wamn(&env.org, &[
-            "grant-permission", "--app-url", &app_url, "--role", common::CALLER_ROLE,
+        env.role_command(&[
+            "grant-permission", "--role", common::CALLER_ROLE,
             "--operation", sealed_operation_reference(token.as_str()),
         ]).await?;
     }
@@ -334,10 +333,9 @@ async fn exercise_inventory(
     let (_, set_pattern) = HostRouteSet::App.attachments()
         .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberSequenceSet)
         .context("number_sequence.set attachment")?;
-    let app_url = app.env.app_api_url(APP)?;
     for attachment in [set_counter, set_pattern] {
-        request::wamn(&app.env.org, &[
-            "grant-permission", "--app-url", &app_url,
+        app.env.role_command(&[
+            "grant-permission",
             "--role", common::CALLER_ROLE, "--operation", &attachment.reference,
         ]).await?;
     }
@@ -1219,7 +1217,6 @@ async fn assert_denied_writes(
     destination: &Value,
 ) -> anyhow::Result<()> {
     let env = &app.env;
-    let app_url = env.app_api_url(APP)?;
     let routes = &app.routes;
     let operations = manifest["compiled_operations"].as_object().context("compiled operations")?;
     let defective = &row_by_code(&master.labels.statuses, "defective")?["id"];
@@ -1277,9 +1274,9 @@ async fn assert_denied_writes(
     for (name, operation, path, input) in requests {
         let reference = sealed_operation_reference(operation);
         let permission_command = |verb| [
-            verb, "--app-url", &app_url, "--role", common::CALLER_ROLE, "--operation", reference,
+            verb, "--role", common::CALLER_ROLE, "--operation", reference,
         ];
-        request::wamn(&env.org, &permission_command("revoke-permission")).await?;
+        env.role_command(&permission_command("revoke-permission")).await?;
         let response = routes.client.post(format!("{}{path}", routes.endpoint))
             .header("Host", &routes.host)
             .bearer_auth(&routes.bearer)
@@ -1290,7 +1287,7 @@ async fn assert_denied_writes(
         assert_eq!(status, hyper::StatusCode::FORBIDDEN, "{name}");
         assert_eq!(answer["error"]["code"], "permission-denied", "{name}");
         assert_eq!(answer["error"]["operation"], operation);
-        request::wamn(&env.org, &permission_command("grant-permission")).await?;
+        env.role_command(&permission_command("grant-permission")).await?;
     }
     assert_eq!(inventory_records(database).await?, stock_before);
     assert_eq!(select_master().fetch_one(&mut database.connection).await?, master_before);
@@ -2022,7 +2019,6 @@ async fn exercise_read_permissions(
     inventory_id: &str,
     transaction_id: &str,
 ) -> anyhow::Result<()> {
-    let app_url = app.env.app_api_url(APP)?;
     let inputs = BTreeMap::from([
         ("inventory.current", json!({"id": inventory_id})),
         ("inventory.history", json!({"inventory_id": inventory_id})),
@@ -2075,8 +2071,8 @@ async fn exercise_read_permissions(
 
     for (index, (read_type, operation, paths, input)) in reads.iter().enumerate() {
         let reference = sealed_operation_reference(operation);
-        request::wamn(&app.env.org, &[
-            "revoke-permission", "--app-url", &app_url,
+        app.env.role_command(&[
+            "revoke-permission",
             "--role", common::CALLER_ROLE, "--operation", reference,
         ]).await?;
         let reader = format!("inventory-reader-{index}");
@@ -2100,8 +2096,8 @@ async fn exercise_read_permissions(
             }
         }
 
-        request::wamn(&app.env.org, &[
-            "grant-permission", "--app-url", &app_url,
+        app.env.role_command(&[
+            "grant-permission",
             "--role", common::CALLER_ROLE, "--operation", reference,
         ]).await?;
     }

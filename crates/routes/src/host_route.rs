@@ -11,7 +11,7 @@
 
 use crate::host_wire::{
     ApiServiceCreateRequest, ApiServiceCreateResult, AppChoice, AppDeployRequest, AppDeployResult,
-    AppMineResult, AppRollbackRequest, AppStopRequest, AppUserListResult, CaptureGapCloseRequest,
+    AppMineResult, AppRollbackRequest, AppStopRequest, CaptureGapCloseRequest,
     ConnectionActivateRequest, ConnectionAppRequest, ConnectionAuthorizeRequest,
     ConnectionAuthorizeResult, ConnectionCopyRequest, ConnectionGetResult, ConnectionListResult,
     ConnectionSetCredentialRequest, ConnectionStatusResult, ConnectionSummary, ConnectionTest,
@@ -33,8 +33,9 @@ use crate::host_wire::{
     ServicePrincipalCreateResult, ServicePrincipalDisableResult, UserAccessRequest,
     UserAccessResult, UserActivateResult, UserCreateRequest, UserCreateResult, UserInviteRequest,
     UserInviteResult, UserListResult, UserRoleGrantRequest, UserRoleGrantResult,
-    UserRoleRevokeResult, WorkflowAuthorRequest, WorkflowAuthorResult, WorkflowDisableRequest,
-    WorkflowRunRequest, WorkflowRunResult, env_file_components, schema, schemas,
+    UserRoleListResult, UserRoleRevokeResult, WorkflowAuthorRequest, WorkflowAuthorResult,
+    WorkflowDisableRequest, WorkflowRunRequest, WorkflowRunResult, env_file_components, schema,
+    schemas,
 };
 use crate::host_wire::{
     AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, FileLookupRequest,
@@ -310,7 +311,14 @@ const INTEGRATION_REFUSALS: &[RefusalSource] = &[
 
 const PERMISSION_REFUSALS: &[RefusalSource] = &[PermissionDenied];
 
+const ROLE_LIST_REFUSALS: &[RefusalSource] = &[
+    TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+    MalformedInput("invalid_input", None),
+    PermissionDenied,
+];
+
 const ROLE_REFUSALS: &[RefusalSource] = &[
+    TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
     TransactionInvariant("admin_fixed", Some(ADMIN_FIXED_TEXT)),
     MalformedInput("invalid_input", None),
     PermissionDenied,
@@ -540,50 +548,51 @@ host_routes! {
     PermissionMine(PERMISSION_MINE, Empty, PermissionMineResult):
         App, "permission.mine", Get, "GET", Member,
         PERMISSION_REFUSALS;
-    AppUserList(APP_USER_LIST, Empty, AppUserListResult):
-        App, "user.list", Get, "GET", Admin,
-        PERMISSION_REFUSALS;
+    UserRoleList(USER_ROLE_LIST, CaptureGapCloseRequest, UserRoleListResult):
+        Control, "user_role.list", Get, "GET", ProjectAdmin,
+        ROLE_LIST_REFUSALS;
     AppUserLookup(APP_USER_LOOKUP, Empty, AppUserLookupResult):
         App, "user.lookup", Get, "GET", Granted,
         PERMISSION_REFUSALS;
-    RoleList(ROLE_LIST, Empty, RoleListResult):
-        App, "role.list", Get, "GET", Admin,
-        PERMISSION_REFUSALS;
+    RoleList(ROLE_LIST, CaptureGapCloseRequest, RoleListResult):
+        Control, "role.list", Get, "GET", ProjectAdmin,
+        ROLE_LIST_REFUSALS;
     RoleCreate(ROLE_CREATE, PermissionListRequest, RoleCreateResult):
-        App, "role.create", Command, "POST", Admin,
+        Control, "role.create", Command, "POST", ProjectAdmin,
         ROLE_REFUSALS;
     RoleDeactivate(ROLE_DEACTIVATE, PermissionListRequest, RoleDeactivateResult):
-        App, "role.deactivate", Command, "POST", Admin,
+        Control, "role.deactivate", Command, "POST", ProjectAdmin,
         ROLE_REFUSALS;
     RoleActivate(ROLE_ACTIVATE, PermissionListRequest, RoleActivateResult):
-        App, "role.activate", Command, "POST", Admin,
+        Control, "role.activate", Command, "POST", ProjectAdmin,
         ROLE_REFUSALS;
     PermissionList(PERMISSION_LIST, PermissionListRequest, PermissionListResult):
-        App, "permission.list", Get, "GET", Admin,
+        Control, "permission.list", Get, "GET", ProjectAdmin,
         &[
+            TransactionInvariant("app_operations_unavailable", Some("The environment workloads or their app configurations could not be read.")),
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("role_not_found", Some(ROLE_NOT_FOUND_TEXT)),
         ];
     PermissionGrant(PERMISSION_GRANT, PermissionGrantRequest, PermissionGrantResult):
-        App, "permission.grant", Command, "POST", Admin,
+        Control, "permission.grant", Command, "POST", ProjectAdmin,
         &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             TransactionInvariant("admin_fixed", Some(ADMIN_FIXED_TEXT)),
             MalformedInput("invalid_input", None),
             TransactionInvariant(
                 "operation_not_grantable",
                 Some("This operation is fixed to admin or to every member, so no role takes it."),
             ),
-            TransactionInvariant(
-                "operation_not_served",
-                Some("The current release does not serve this operation."),
-            ),
             PermissionDenied,
             TransactionInvariant("role_not_found", Some(ROLE_MISSING_OR_INACTIVE_TEXT)),
         ];
     PermissionRevoke(PERMISSION_REVOKE, PermissionGrantRequest, PermissionRevokeResult):
-        App, "permission.revoke", Command, "POST", Admin,
+        Control, "permission.revoke", Command, "POST", ProjectAdmin,
         &[
+            TransactionInvariant("admin_fixed", Some(ADMIN_FIXED_TEXT)),
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant(
@@ -593,16 +602,19 @@ host_routes! {
             TransactionInvariant("role_not_found", Some(ROLE_NOT_FOUND_TEXT)),
         ];
     UserRoleGrant(USER_ROLE_GRANT, UserRoleGrantRequest, UserRoleGrantResult):
-        App, "user_role.grant", Command, "POST", Admin,
+        Control, "user_role.grant", Command, "POST", ProjectAdmin,
         &[
+            TransactionInvariant("admin_covered", Some(ADMIN_COVERED_TEXT)),
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("role_not_found", Some(ROLE_MISSING_OR_INACTIVE_TEXT)),
             TransactionInvariant("user_not_found", Some(APP_USER_NOT_FOUND_TEXT)),
         ];
     UserRoleRevoke(USER_ROLE_REVOKE, UserRoleGrantRequest, UserRoleRevokeResult):
-        App, "user_role.revoke", Command, "POST", Admin,
+        Control, "user_role.revoke", Command, "POST", ProjectAdmin,
         &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             TransactionInvariant(
                 "admin_covered",
                 Some(

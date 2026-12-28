@@ -4,7 +4,7 @@ mod sql;
 
 pub use sql::{
     ProjectAuthority, VersionedProjectAuthority, app_users, project_administration,
-    read_project_authority, require_platform_rows, role_names, user_lookup, write_env_status,
+    read_project_authority, require_platform_rows, roles, user_lookup, write_env_status,
 };
 
 use std::fmt;
@@ -122,6 +122,7 @@ pub struct PermissionGrantOutcome {
 /// One application user with the roles it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppUserRow {
+    pub r#type: String,
     pub id: PrincipalId,
     pub email: String,
     pub display_name: Option<String>,
@@ -299,21 +300,6 @@ pub async fn mutate_grant(
                 reference: reference.to_owned(),
             }
             .into());
-        }
-        if grant && let GrantAuthority::User(actor) = authority {
-            let admin = sql::is_admin(client, actor).await?;
-            if !admin {
-                let required = match change {
-                    GrantChange::Permission { reference, .. } => vec![reference.to_owned()],
-                    GrantChange::UserRole { role, .. } => permission_rows(client, role).await?,
-                };
-                for reference in required {
-                    let held = sql::holds_permission(client, actor, &reference).await?;
-                    if !held || !permission_is_grantable(&reference) {
-                        return Err(AdministrationRefusal::NotGrantable { reference }.into());
-                    }
-                }
-            }
         }
         let rows_added = match change {
             GrantChange::UserRole {

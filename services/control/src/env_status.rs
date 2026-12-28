@@ -28,12 +28,7 @@ pub(crate) async fn read(
         deployments.list(&params),
     )
     .await??;
-    let workload_api = workloads(api.client(), namespace);
-    let workload_list = tokio::time::timeout(
-        wamn_kubernetes_client::client::REQUEST_TIMEOUT,
-        workload_api.list(&params),
-    )
-    .await??;
+    let workload_list = read_workloads(api, namespace).await?;
     let deployments = deployments.items.iter().map(|deployment| {
         let env = deployment
             .spec
@@ -62,11 +57,25 @@ pub(crate) async fn read(
         project,
         env,
         deployments,
-        workload_list.items.iter().map(workload_data),
+        workload_list.iter().map(workload_data),
     )
 }
 
-fn workload_data(item: &DynamicObject) -> Workload<'_> {
+pub(crate) async fn read_workloads(
+    api: &KubernetesApi,
+    namespace: &str,
+) -> anyhow::Result<Vec<DynamicObject>> {
+    let params = ListParams::default();
+    let workload_api = workloads(api.client(), namespace);
+    let workload_list = tokio::time::timeout(
+        wamn_kubernetes_client::client::REQUEST_TIMEOUT,
+        workload_api.list(&params),
+    )
+    .await??;
+    Ok(workload_list.items)
+}
+
+pub(crate) fn workload_data(item: &DynamicObject) -> Workload<'_> {
     Workload {
         name: item.metadata.name.as_deref(),
         annotations: item.metadata.annotations.as_ref(),

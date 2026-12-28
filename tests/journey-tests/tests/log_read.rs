@@ -73,13 +73,14 @@ async fn exercise() -> Result<()> {
         .await?;
     }
     let log_read = host::control_route(HostOperation::LogRead.name())?;
-    let app_url = env.app_api_url(FIXTURE)?;
     let role = "log-reader";
     let reader_id = reader.to_string();
     let role_command = async |verb: &str, args: &[&str]| {
         let mut command = org.command().await?;
         command
-            .args([verb, "--app-url", &app_url, "--role", role])
+            .args([verb, "--project", project, "--env"])
+            .arg(&env.file)
+            .args(["--role", role])
             .args(args);
         common::cluster::run(command).await
     };
@@ -187,14 +188,8 @@ async fn exercise() -> Result<()> {
 }
 
 async fn guest_event(env: &Env, app: &str, code: &str) -> Result<String> {
-    let (_, bearer) = common::prepare_caller(
-        &env.org,
-        &env.triple,
-        &env.file,
-        &host::fixture(),
-        &env.app_api_url(app)?,
-    )
-    .await?;
+    let (_, bearer) =
+        common::prepare_caller(&env.org, &env.triple, &env.file, &host::fixture()).await?;
     let routes = Routes::for_app(env, app, bearer)?;
     let id = Uuid::now_v7().to_string();
     let widget = routes.create("create", &id, &id, code).await?;

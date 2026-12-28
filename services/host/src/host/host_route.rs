@@ -158,18 +158,8 @@ impl HostRouteDelivery {
                 )
                 .await
                 .map_err(|error| file_refusal(attachment, error)),
-            HostOperation::AppUserList
-            | HostOperation::AppUserLookup
+            HostOperation::AppUserLookup
             | HostOperation::FileLookup
-            | HostOperation::RoleList
-            | HostOperation::RoleCreate
-            | HostOperation::RoleDeactivate
-            | HostOperation::RoleActivate
-            | HostOperation::PermissionList
-            | HostOperation::PermissionGrant
-            | HostOperation::PermissionRevoke
-            | HostOperation::UserRoleGrant
-            | HostOperation::UserRoleRevoke
             | HostOperation::NumberCounterSet
             | HostOperation::NumberSequenceSet => {
                 AppRoutes {
@@ -208,6 +198,16 @@ impl HostRouteDelivery {
             | HostOperation::ExternalSystemWrite
             | HostOperation::ExternalSystemList
             | HostOperation::ExternalSystemDelete
+            | HostOperation::RoleList
+            | HostOperation::RoleCreate
+            | HostOperation::RoleDeactivate
+            | HostOperation::RoleActivate
+            | HostOperation::PermissionList
+            | HostOperation::PermissionGrant
+            | HostOperation::PermissionRevoke
+            | HostOperation::UserRoleGrant
+            | HostOperation::UserRoleRevoke
+            | HostOperation::UserRoleList
             | HostOperation::ConnectionWrite
             | HostOperation::ConnectionAuthorize
             | HostOperation::ConnectionTest

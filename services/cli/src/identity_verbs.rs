@@ -66,9 +66,9 @@ pub async fn create_api_service(args: ApiServiceArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Arguments that name one existing user and one existing project environment.
+/// Project and environment for access and role commands.
 #[derive(Debug, Args)]
-pub struct ProjectAccessArgs {
+pub struct ProjectEnvArgs {
     /// Project within the organization.
     #[arg(long)]
     pub project: wamn_registry::ProjectId,
@@ -76,6 +76,29 @@ pub struct ProjectAccessArgs {
     /// The target environment file.
     #[arg(long)]
     pub env: PathBuf,
+}
+
+impl ProjectEnvArgs {
+    pub(crate) async fn run(
+        self,
+        operation: &str,
+        mut value: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let target = project_coordinate(&self.env, self.project)?;
+        let host = ControlHost::for_org_from_env(&target.org)?;
+        value["project"] = json!(target.project);
+        value["env"] = json!(target.env);
+        let result = host.call(operation, &value).await?;
+        println!("{result}");
+        Ok(())
+    }
+}
+
+/// Arguments that name one existing user and one existing project environment.
+#[derive(Debug, Args)]
+pub struct ProjectAccessArgs {
+    #[command(flatten)]
+    pub target: ProjectEnvArgs,
 
     /// Existing user principal UUID from the system database.
     #[arg(long)]
@@ -84,14 +107,7 @@ pub struct ProjectAccessArgs {
 
 /// Change membership or administration in the environment from the file.
 pub async fn change_access(args: ProjectAccessArgs, operation: &str) -> anyhow::Result<()> {
-    let target = project_coordinate(&args.env, args.project)?;
-    let host = ControlHost::for_org_from_env(&target.org)?;
-    let result = host
-        .call(
-            operation,
-            &json!({"project": target.project, "env": target.env, "principal_id": args.principal_id}),
-        )
-        .await?;
-    println!("{result}");
-    Ok(())
+    args.target
+        .run(operation, json!({"principal_id": args.principal_id}))
+        .await
 }

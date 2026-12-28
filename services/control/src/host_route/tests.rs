@@ -867,8 +867,15 @@ pub(crate) async fn control_sessions(
     Ok((ControlRouteAuthenticator::new(verifier), tokens))
 }
 
+#[derive(Default)]
+struct KubernetesResponses {
+    workloads: Option<(u16, Value)>,
+    missing_secret: bool,
+}
+
 pub(crate) struct TestServer {
     tasks: JoinSet<anyhow::Result<()>>,
+    responses: Arc<tokio::sync::Mutex<KubernetesResponses>>,
     requests: Arc<std::sync::atomic::AtomicUsize>,
     created: tokio::sync::mpsc::UnboundedReceiver<Value>,
 }
@@ -909,6 +916,8 @@ async fn serve_kubernetes(
     let mut tasks = JoinSet::new();
     let (sender, created) = tokio::sync::mpsc::unbounded_channel();
     let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let responses = Arc::new(tokio::sync::Mutex::new(KubernetesResponses::default()));
+    let replies = Arc::clone(&responses);
     let count = Arc::clone(&requests);
     tasks.spawn(async move {
         let objects = tokio::sync::Mutex::new(std::collections::HashMap::new());
@@ -938,8 +947,15 @@ async fn serve_kubernetes(
                         return Ok(wamn_http::native_routes::json_response(200, object));
                     }
                 }
+                let replies = replies.lock().await;
+                if request.uri.path().ends_with("/workloaddaemonsets")
+                    && let Some((status, body)) = &replies.workloads
+                {
+                    return Ok(wamn_http::native_routes::json_response(*status, body));
+                }
                 let resource = resources
                     .iter()
+                    .filter(|_| !replies.missing_secret)
                     .find(|(path, _)| request.method == Method::GET && request.uri.path() == path);
                 let response: hyper::Response<crate::body::HttpBody> = match resource {
                     Some((_, body)) => wamn_http::native_routes::json_response(200, body),
@@ -967,6 +983,7 @@ async fn serve_kubernetes(
         kubernetes,
         TestServer {
             tasks,
+            responses,
             requests,
             created,
         },
@@ -979,8 +996,15 @@ pub(crate) async fn serve_control_http(
     identity_issuer: &str,
     authenticator: ControlRouteAuthenticator,
 ) -> anyhow::Result<(SocketAddr, TestServer)> {
-    let (delivery, mut server) =
+    let (delivery, server) =
         control_delivery(database, org, identity_issuer, authenticator).await?;
+    listen(Arc::new(delivery), server).await
+}
+
+async fn listen(
+    delivery: Arc<HostRouteDelivery>,
+    mut server: TestServer,
+) -> anyhow::Result<(SocketAddr, TestServer)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     server.tasks.spawn(async move {

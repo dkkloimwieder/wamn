@@ -4,7 +4,11 @@ use wamn_identity::identity::{create_or_reuse_user, org};
 use wamn_identity_protocol::records::MemberGrants;
 use wamn_test_infrastructure::database;
 
+#[path = "roles.rs"]
+mod roles;
+
 pub(crate) struct Environments {
+    delivery: Arc<HostRouteDelivery>,
     system: System,
     server: TestServer,
     address: SocketAddr,
@@ -72,10 +76,13 @@ impl Environments {
         .await?;
         let login = &system.control_login;
         let url = system.login_url(login.login.as_str(), &login.password)?;
-        let (address, server) =
-            serve_control_http(url.to_string(), org, &system.identity_issuer, authenticator)
+        let (delivery, server) =
+            control_delivery(url.to_string(), org, &system.identity_issuer, authenticator)
                 .await?;
+        let delivery = Arc::new(delivery);
+        let (address, server) = listen(Arc::clone(&delivery), server).await?;
         Ok(Self {
+            delivery,
             system,
             server,
             address,

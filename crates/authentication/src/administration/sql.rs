@@ -81,19 +81,19 @@ const DROP_PERMISSION_SQL: &str = "DELETE FROM platform.permission \
 const LOCK_GRANT_RECIPIENT_SQL: &str = "SELECT 1 FROM platform.\"user\" \
     WHERE id = $1 AND (type = 'service' OR (type = 'user' AND active)) FOR SHARE";
 
-const USER_LIST_SQL: &str = "SELECT u.id, u.email, u.display_name, \
+const USER_LIST_SQL: &str = "SELECT u.id, u.email, u.display_name, u.type, \
     COALESCE(array_agg(r.role_name ORDER BY r.role_name) \
              FILTER (WHERE r.role_name IS NOT NULL), '{}') \
     FROM platform.\"user\" u \
-    LEFT JOIN (platform.user_role r JOIN platform.role a ON a.name = r.role_name AND a.active) \
+    LEFT JOIN platform.user_role r \
         ON r.user_id = u.id \
-    WHERE u.type = 'user' AND u.active \
+    WHERE u.type = 'service' OR (u.type = 'user' AND u.active) \
     GROUP BY u.id, u.email, u.display_name ORDER BY u.email, u.id";
 
 const USER_LOOKUP_SQL: &str =
     "SELECT id, type, email, display_name, active FROM platform.\"user\" ORDER BY email, id";
 
-const ROLE_LIST_SQL: &str = "SELECT name FROM platform.role WHERE active ORDER BY name";
+const ROLE_LIST_SQL: &str = "SELECT name, active FROM platform.role ORDER BY name";
 
 const PERMISSION_LIST_SQL: &str = "SELECT permission FROM platform.permission \
     WHERE role_name = $1 ORDER BY permission";
@@ -115,7 +115,8 @@ pub async fn app_users(
                 ),
                 email: row.get(1),
                 display_name: row.get(2),
-                roles: row.get(3),
+                r#type: row.get(3),
+                roles: row.get(4),
             })
         })
         .collect()
@@ -147,17 +148,12 @@ pub async fn user_lookup(
         .collect())
 }
 
-/// The active role names of the database, `admin` included.
-pub async fn role_names(
-    client: &mut sqlx::PgConnection,
-) -> Result<Vec<String>, AdministrationError> {
-    Ok(sqlx::query(ROLE_LIST_SQL)
-        .fetch_all(&mut *client)
+/// Every project role, including inactive roles, ordered by name.
+pub async fn roles(client: &mut PgConnection) -> Result<Vec<(String, bool)>, AdministrationError> {
+    Ok(sqlx::query_as(ROLE_LIST_SQL)
+        .fetch_all(client)
         .await
-        .map_err(|error| database_error(&error))?
-        .iter()
-        .map(|row| row.get(0))
-        .collect())
+        .map_err(|error| database_error(&error))?)
 }
 
 pub(super) async fn set_role_active(
@@ -208,41 +204,6 @@ pub(super) async fn lock_grant_recipient(
         .await
         .map_err(|error| database_error(&error))?
         .is_some())
-}
-
-pub(super) async fn is_admin(
-    client: &mut PgConnection,
-    actor: &PrincipalId,
-) -> Result<bool, IdentityError> {
-    Ok(sqlx::query(
-        "SELECT EXISTS (SELECT 1 FROM platform.user_role r \
-         JOIN platform.role a ON a.name = r.role_name AND a.active \
-         WHERE r.user_id = $1 AND r.role_name = 'admin')",
-    )
-    .bind(Uuid::from(*actor))
-    .fetch_one(client)
-    .await
-    .map_err(|error| database_error(&error))?
-    .get(0))
-}
-
-pub(super) async fn holds_permission(
-    client: &mut PgConnection,
-    actor: &PrincipalId,
-    reference: &str,
-) -> Result<bool, IdentityError> {
-    Ok(sqlx::query(
-        "SELECT EXISTS (SELECT 1 FROM platform.user_role r \
-         JOIN platform.role a ON a.name = r.role_name AND a.active \
-         JOIN platform.permission p ON p.role_name = r.role_name \
-         WHERE r.user_id = $1 AND p.permission = $2)",
-    )
-    .bind(Uuid::from(*actor))
-    .bind(reference)
-    .fetch_one(client)
-    .await
-    .map_err(|error| database_error(&error))?
-    .get(0))
 }
 
 pub(super) async fn permissions(

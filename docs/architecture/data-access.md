@@ -1135,7 +1135,7 @@ It checks the application and operation in the same order.
 Both functions refuse a missing sequence with SQLSTATE `42501`.
 Both functions compare the operation name without its version suffix.
 The `wamn_platform` role holds project administration grants. History triggers record changes to the base tables. [Project grants](../../deploy/sql/project-platform-grants.sql)
-Role commands use the application host's `wamn_platform` grants of `SELECT`, `INSERT`, and `UPDATE` on `role`. The next authorization read sees changes to role activity.
+For role commands, control uses the `wamn_platform` login with `SELECT`, `INSERT` and `UPDATE` grants on `role`. The next authorization read sees changes to role activity.
 Identity password login reads active org membership in the system database and needs no project role reader.
 The retention task skips these history tables because their retention is `unlimited`.
 Foreign keys refuse deletion of a referenced user or role. Explicit grant revocations record the actor and operation in history.
@@ -1426,7 +1426,7 @@ A user who works in two organizations holds one principal and two memberships.
 A user row carries the email of that user from `identity.principal`.
 When an admin grant changes, control runs the same projection with the administration login bound to the caller and the route's sealed operation id.
 Control also runs the projection periodically under the provisioning identity.
-The application host writes roles, permissions and user roles through its [host routes](execution.md#host-run-routes) with the same login and the same binding.
+Control writes roles, permissions and role assignments through its [role routes](execution.md#host-run-routes). It binds the caller and operation ID in the project transaction.
 The bootstrap invitation writes system membership. The environment lifecycle projects it when the application database is initialized.
 A session requires an active `platform."user"` row in the project environment.
 The caller sees `permission-denied`.

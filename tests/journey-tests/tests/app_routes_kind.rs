@@ -350,13 +350,14 @@ common::journey! {
     }
 }
 
-/// Run the role verb `args` on the application host with the org owner session, because
+/// Run the role verb `args` on control with the org owner session, because
 /// the role routes need `admin` and an API service cannot hold it.
 async fn owner(app: &App, args: &[&str]) -> anyhow::Result<()> {
     let mut command = app.env.org.command().await?;
     command
         .args(args)
-        .args(["--app-url", &app.env.app_api_url(common::host::FIXTURE)?]);
+        .args(["--project", app.env.triple.project.as_str(), "--env"])
+        .arg(&app.env.file);
     let output = tokio::process::Command::from(command)
         .kill_on_drop(true)
         .output()

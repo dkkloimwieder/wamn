@@ -249,9 +249,9 @@ pub async fn control_response_as(
         .await?)
 }
 
-/// Return the status of role.list and require a role list on success.
-pub async fn role_list_status(env: &Env, token: &str) -> anyhow::Result<hyper::StatusCode> {
-    let operation = "role.list";
+/// Return the status of workflow.list and require a workflow list on success.
+pub async fn workflow_list_status(env: &Env, token: &str) -> anyhow::Result<hyper::StatusCode> {
+    let operation = "workflow.list";
     let (_, attachment) = wamn_routes::HostRouteSet::App
         .attachments()
         .find(|(_, attachment)| attachment.route.operation.name() == operation)
@@ -274,8 +274,8 @@ pub async fn role_list_status(env: &Env, token: &str) -> anyhow::Result<hyper::S
     if status == hyper::StatusCode::OK {
         let [result]: [Value; 1] = serde_json::from_slice(&super::response_body(response).await?)?;
         ensure!(
-            result["value"]["roles"].is_array(),
-            "role.list returned no roles array"
+            result["value"]["result"].is_array(),
+            "workflow.list returned no workflow array"
         );
     }
     Ok(status)

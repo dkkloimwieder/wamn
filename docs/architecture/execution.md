@@ -106,7 +106,7 @@ For example, `permission.mine` is `wamn-control:permission/mine@0.10.0`, at `/wa
 There are two sets.
 The application host serves the `app` set.
 Its routes admit a PAT or a session and read the project environment database of the release.
-The control serving root serves only the set `control`, whose routes admit a browser session only.
+Control serves only the `control` set. It accepts a browser or CLI session.
 Native ingress serves the control routes directly. Control loads no HTTP guest.
 Control roots have no release record.
 Deployment refuses an authored attachment under `/wamn_control/`.
@@ -115,8 +115,9 @@ Deployment refuses an authored attachment under `/wamn_control/`.
 [`HostRouteDelivery` in control](../../services/control/src/host_route.rs) serves the control route set.
 It refuses an attachment outside the native platform endpoints.
 The caller must match the attachment, and the route makes sure of its operation grant as any route does.
-A route of authority `Admin` passes only `admin`.
-A route of authority `Granted` passes `admin` and any role that holds the operation of the route as a stored permission row.
+An application route with `Admin` authority requires the active application role `admin`.
+A control route with `ProjectAdmin` authority requires an org admin or a project admin of the target environment.
+An application route with `Granted` authority accepts `admin` or an active role with a permission row for that operation.
 `permission.grant` writes such a row, and `permission.list` marks the operation `grantable`.
 A JSON host route takes one request item and returns one outcome.
 A read carries its input as the item, and a write carries `request_id` and its input under `value`.
@@ -131,25 +132,34 @@ The host returns HTTP 403 `permission-denied` for a route grant refusal.
 
 Native file upload uses `POST /api/<app>/files` with a byte stream and requires the `wamn-control:file/put` permission.
 
-| Route | Answer |
+| Application route | Answer |
 | --- | --- |
 | `wamn-control:permission/mine@0.10.0` | `admin`, and the stable references the caller holds. An `admin` holds every operation the release serves. |
-| `wamn-control:user/list@0.10.0` (app) | Lists active project users. Each entry in `users` has `id`, `email`, `display_name`, active `roles` and `admin_covered`. `admin_covered` is true when the user holds `admin`. |
-| `wamn-control:role/list@0.10.0` | `roles` contains the active roles of the project, including `admin`. |
-| `wamn-control:role/create@0.10.0` | Takes `role` and creates the empty authored role. Answers `created`. |
-| `wamn-control:role/deactivate@0.10.0` | Takes `role` and suspends its grants while keeping assignments and permissions. Answers `deactivated`. |
-| `wamn-control:role/activate@0.10.0` | Takes `role` and restores its stored grants. Answers `activated`. |
-| `wamn-control:permission/list@0.10.0` | Takes `role`. Answers `operations`: each operation the release serves and each stored row of the role, with `served`, `grantable`, `admin_only` and `selected`. |
-| `wamn-control:permission/grant@0.10.0` | Takes `role` and `operation`, and writes one permission row. Answers `rows_added`. |
-| `wamn-control:permission/revoke@0.10.0` | Takes `role` and `operation`, and removes that permission row. Answers an empty object. |
-| `wamn-control:user-role/grant@0.10.0` | Takes `user_id` of an application user and `role`, and gives the role. Answers `granted`. |
-| `wamn-control:user-role/revoke@0.10.0` | Takes `user_id` and `role`, and takes the role. Direct `admin` grants and revokes refuse. Administration comes from the system project or org role. Answers `revoked`. |
+| `wamn-control:user/lookup@0.10.0` | Returns all project users and services, including inactive entries. Each entry has `id`, `type`, `email`, `display_name` and `active`. |
 | `wamn-control:number-counter/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, `counter`, `key` and the `int64` `value`, and sets that counter. Returns `value`. Declared refusals include `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `idempotency_conflict`, and `permission_denied`. |
 | `wamn-control:number-sequence/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, and `pattern`. Returns the stored `pattern`. See [Changing a pattern](data-access.md#changing-a-pattern) for the declared refusals. |
 | `workflow.author` | Application admin. Takes a format 0.3 `graph` and optional `execution_role`. Stores a disabled immutable version. |
 | `workflow.enable`, `workflow.disable` | Application admin. Take `workflow_id` and `version`. Change which version accepts new runs. |
 | `workflow.list` | Application admin. Lists workflow versions for the application. |
 | `workflow.run` | Application admin. Takes `workflow_id`, `run_as`, `input_json` and `idempotency_key`. Admits a durable run and returns `run_id`. |
+
+All ten role routes require `ProjectAdmin` authority. Each request includes `project` and `env`.
+
+| Control route | Additional input | Result |
+| --- | --- | --- |
+| `wamn-control:role/list@0.10.0` | None | `roles` contains every role in name order. Each entry has `name`, `active` and `admin`. |
+| `wamn-control:role/create@0.10.0` | `role` | Creates an empty role and returns `created`. |
+| `wamn-control:role/deactivate@0.10.0` | `role` | Suspends grants but keeps assignments and permissions. Returns `deactivated`. |
+| `wamn-control:role/activate@0.10.0` | `role` | Restores grants and returns `activated`. |
+| `wamn-control:permission/list@0.10.0` | `role` | Returns `role`, `admin` and `operations`. |
+| `wamn-control:permission/grant@0.10.0` | `role`, `operation` | Stores one permission and returns `rows_added`. |
+| `wamn-control:permission/revoke@0.10.0` | `role`, `operation` | Removes one permission and returns an empty object. |
+| `wamn-control:user-role/list@0.10.0` | None | `users` contains active users and all service principals in order by email and ID. |
+| `wamn-control:user-role/grant@0.10.0` | `user_id`, `role` | Assigns the role to a user or service and returns `granted`. |
+| `wamn-control:user-role/revoke@0.10.0` | `user_id`, `role` | Removes the assignment and returns `revoked`. |
+
+| Other control route | Answer |
+| --- | --- |
 | `wamn-control:connection/authorize@0.10.0` | ProjectAdmin authority. Takes `project`, `env`, and `name`. Returns `authorization_url` for an authorization code connection. |
 | `wamn-control:control/mine@0.10.0` | Takes optional `limit` and `cursor`. Returns `org_admin` and `projects`. Each entry has `project` and `admin_envs`, the active environments that the caller administers. An org admin sees all active environments. Other callers see only projects with at least one such environment. |
 | `wamn-control:app/mine@0.10.0` | Lists browser apps the caller can open in every active environment and returns the current eligible default. |
@@ -199,13 +209,52 @@ The content revision stays the same after a rollback restores that revision's sa
 
 An application route runs under the administration credential, in a host-owned READ COMMITTED transaction that binds the caller and the sealed operation id.
 A host-run write stamps that sealed operation id in its history entries.
-A role or permission write first takes the project lock that `wamn` and release reconciliation take.
-The writes are the functions of [`wamn_authentication::administration`](../../crates/authentication/src/administration.rs), which the role verbs of `wamn` also call.
-`user_role.grant` and `user_role.revoke` refuse direct changes to `admin`. Control assigns that role to org admins in every project environment and to project admins only in the environments that their grants name.
-`permission.grant` writes one permission row. A row the serving release does not serve grants nothing.
-An application refusal is a declared error of its route, with `field` in its detail: `admin_fixed`, `invalid_input`, `role_not_found`, `operation_not_served`, `operation_not_grantable`, `permission_not_held`, `user_not_found` or `admin_covered`.
-The [application route contracts](../../crates/routes/src/host_route.rs) define the request and result schemas.
-Use the `wamn` role commands to manage application roles, user assignments, and permissions.
+
+The system database decides who can administer roles.
+Control checks the caller before each role request and again in the system transaction.
+It commits that transaction and releases the writer lock before it calls Kubernetes.
+A copy of `admin` in the project database cannot authorize a role change.
+
+Only `permission.list` reads workloads. Control lists WorkloadDaemonSets in the environment namespace.
+It selects those whose `wamn.env` annotation matches the host status name for the org, project and environment.
+It decodes each component's `localResources.config["wamn.app"]` value as `AppConfig`.
+Each matching workload must supply at least one configuration.
+If Kubernetes fails to return the workloads, control returns `app_operations_unavailable` before it opens the project transaction.
+Control also refuses the list if a workload lacks an app configuration or a configuration is unreadable.
+It gives the same refusal if the org, project or environment differs from the target.
+The detail names `env` in `field`. The message identifies the failed read or the affected workload.
+Control never returns a partial list.
+
+For each role request, control reads the environment's platform login Secret from Kubernetes through `ProjectLogins`.
+The seven writes read only this Secret. Control does not cache the login.
+If it cannot read the Secret, it returns `app_write_incomplete` without changing the project database.
+Control uses the login to open one project transaction and binds the caller and the sealed operation ID.
+Only the seven writes take the same operation grant lock as release reconciliation.
+The three lists take no grant lock. No role request takes the deployment lock.
+
+`user_role.list` returns `id`, `type` (`user` or `service`), `email`, `display_name`, `roles` and `admin_covered` for each principal.
+The list includes inactive roles because control can revoke them.
+`admin_covered` means that the project database contains the projected `admin` assignment.
+Only org and project admin grants determine that assignment. Role commands cannot change `admin` directly.
+
+`permission.list` returns one entry per stable reference in reference order.
+It combines public operations from all deployed apps, enabled request workflows in the project database, all application host routes,
+control routes with `Granted` authority (`log.read`) and the role's stored permissions.
+An unknown role returns `role_not_found`. For `admin`, the `admin` flag is true and no permission rows exist.
+
+| Field | Meaning |
+| --- | --- |
+| `operation` | The stable reference. |
+| `apps` | The names of all deployed apps that serve the operation, in name order. Every deployed app serves each application host route. Only the workflow's own app serves a request workflow. |
+| `host_route` | The reference identifies a native route. |
+| `served` | At least one app serves the operation or control serves it. |
+| `grantable` | An authored role can receive the permission. |
+| `admin_only` | The host route requires `Admin` authority. |
+| `selected` | The role has a stored permission row for this reference. |
+
+Role routes can also refuse a request with `admin_fixed`, `admin_covered`, `invalid_input`, `operation_not_grantable`, `permission_not_held` or `user_not_found`.
+See the [route contracts](../../crates/routes/src/host_route.rs) for declared refusals and the [role commands](../operations/deployment.md#user-roles) for examples.
+
 The control reads `project.list`, `user.list`, `user.access`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.
 Either member starts paging. `limit` accepts integers from 1 through 100 and defaults to 100 in paging mode.
 An explicit null or a wrong JSON type returns HTTP 400 `schema-invalid`. A request with neither member returns every row.
@@ -250,12 +299,12 @@ For `user.list` and `user.access`, one environment of any project in the org suf
 Control checks the caller's authority before the command.
 Control opens a system transaction on a second `control` login, which holds one write at a time.
 The transaction sets the caller and sealed operation id in its [caller settings](data-access.md#actors), then checks the same authority for the same targets again.
-For connection, service, token and device writes, control commits this second check before opening the project database transaction.
-Membership and administration writes use [`wamn_identity::identity::org`](../../crates/identity/src/identity/org.rs).
+For role, connection, service, token and device writes, control commits this second check before opening the project database transaction.
+Changes to membership, org admins and project admins use [`wamn_identity::identity::org`](../../crates/identity/src/identity/org.rs).
 [`wamn_env::env_org`](../../crates/env/src/env_org.rs) owns project creation, environment enumeration, and environment status writes.
 A refusal is a declared error of its route, with the input member it names in `field`: `invalid_input`, `project_not_found`, `env_not_found`, `user_not_active`, `user_not_found`, `admin_covered` or `user_refused`.
 A write that changes administrative authority or membership also changes the application rows of each environment it covers, one transaction per environment, with the project's administration login.
-Native control reads a public connection file per `<env>--<project>` at each write. The login directory holds `tls.crt`, `tls.key`, and the server's `ca.crt`.
+Control reads the project login Secret from the environment namespace.
 Every authority mutation commits its system rows before application projection.
 Route projection locks `identity.org_membership` for the principal and org, then reads current authority and its version.
 It commits the system read before opening the project database.
@@ -294,7 +343,7 @@ The service submits Jobs through the shared runner. Control and its workers appe
 [Deployment routes](../operations/deployment.md#application-and-schema-operations) defines inputs, credential target, deadlines, and result bounds.
 
 The [native route types](../../crates/routes/src/host_wire.rs) define the request and result schemas. The platform UI generates its request and result types from the control OpenAPI document.
-Both route sets serve `user.list`.
+Only control serves `user.list`. It lists org members. Use `user_role.list` for role assignments in one project environment.
 
 The native control service has no application release or guest connection.
 `wamn-control` serves it for one org.
@@ -1199,7 +1248,10 @@ platform.permission
 
 No guest component writes an authorization relation. No guest component receives a `wamn_system` connection.
 
-`permission.grant X` requires an active authored role and an operation `X` that the current serving release serves. It inserts one row. The operation is idempotent.
+`permission.grant X` requires an active authored role and a grantable operation reference `X`.
+It stores one row even if no app serves `X`. A repeat adds no row.
+For an application operation, that row grants nothing until an app serves `X`.
+One grant covers every app that serves the same reference in the project environment.
 
 `permission.revoke X` deletes that row.
 
@@ -1217,7 +1269,7 @@ A service principal has no user active role, even when it holds an application p
 
 Every other role:
 
-- is authored per project;
+- belongs to one project environment;
 - starts empty;
 - is identified by a role slug;
 - contains stable operation references, not package-version-sealed operation ids;

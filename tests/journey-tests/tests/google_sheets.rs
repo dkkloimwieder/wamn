@@ -311,8 +311,7 @@ async fn deploy(parameters: Value, credential: &SecretString) -> Result<(Env, St
         .join("../../packages/integrations")
         .join(APP);
     env.deploy(&source, APP).await.map_err(failed("deploy"))?;
-    let url = env.app_api_url(APP).map_err(failed("app URL"))?;
-    let (_, bearer) = common::prepare_caller(org, &env.triple, &env.file, &source, &url)
+    let (_, bearer) = common::prepare_caller(org, &env.triple, &env.file, &source)
         .await
         .map_err(failed("prepare caller"))?;
     let routes = Routes::for_app(&env, APP, bearer).map_err(failed("app routes"))?;

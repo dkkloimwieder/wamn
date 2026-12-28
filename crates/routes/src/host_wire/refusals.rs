@@ -16,6 +16,10 @@ pub enum DeclaredRefusal {
     AdminFixed {
         field: Value,
     },
+    AppOperationsUnavailable {
+        field: Value,
+        message: String,
+    },
     AppWriteIncomplete {
         env: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,9 +82,6 @@ pub enum DeclaredRefusal {
         field: Value,
     },
     OperationNotGrantable {
-        field: Value,
-    },
-    OperationNotServed {
         field: Value,
     },
     PatternCounterChanged {

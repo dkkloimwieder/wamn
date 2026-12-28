@@ -194,6 +194,16 @@ impl HostRouteDelivery {
             | HostOperation::ExternalSystemWrite
             | HostOperation::ExternalSystemList
             | HostOperation::ExternalSystemDelete
+            | HostOperation::RoleList
+            | HostOperation::RoleCreate
+            | HostOperation::RoleDeactivate
+            | HostOperation::RoleActivate
+            | HostOperation::PermissionList
+            | HostOperation::PermissionGrant
+            | HostOperation::PermissionRevoke
+            | HostOperation::UserRoleGrant
+            | HostOperation::UserRoleRevoke
+            | HostOperation::UserRoleList
             | HostOperation::ConnectionWrite
             | HostOperation::ConnectionAuthorize
             | HostOperation::ConnectionTest
@@ -242,17 +252,7 @@ impl HostRouteDelivery {
                 .handle(attachment, principal, payload)
                 .await
             }
-            HostOperation::AppUserList
-            | HostOperation::AppUserLookup
-            | HostOperation::RoleList
-            | HostOperation::RoleCreate
-            | HostOperation::RoleDeactivate
-            | HostOperation::RoleActivate
-            | HostOperation::PermissionList
-            | HostOperation::PermissionGrant
-            | HostOperation::PermissionRevoke
-            | HostOperation::UserRoleGrant
-            | HostOperation::UserRoleRevoke
+            HostOperation::AppUserLookup
             | HostOperation::NumberCounterSet
             | HostOperation::NumberSequenceSet
             | HostOperation::PermissionMine

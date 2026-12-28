@@ -170,6 +170,10 @@ pub struct NumberSequenceSetResult<P = String> {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionGrantRequest {
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     pub role: String,
     #[schemars(with = "String")]
     pub operation: wamn_package::canonical_name::CanonicalName,
@@ -185,6 +189,10 @@ pub struct PermissionGrantResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionListRequest {
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     #[schemars(title = "Role")]
     pub role: String,
 }
@@ -198,9 +206,12 @@ pub struct PermissionListRequest {
 pub struct PermissionListResultOperation {
     #[schemars(title = "Operation")]
     pub operation: String,
+    pub apps: Vec<String>,
+    pub host_route: bool,
     pub served: bool,
     pub grantable: bool,
     pub admin_only: bool,
+    #[schemars(title = "Selected")]
     pub selected: bool,
 }
 
@@ -244,19 +255,31 @@ pub struct RoleActivateResult {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RoleListResult {
-    #[schemars(title = "Role")]
-    pub roles: Vec<String>,
+pub struct RoleListResultRole {
+    pub name: String,
+    #[schemars(title = "State")]
+    pub active: bool,
+    #[schemars(title = "Admin")]
+    pub admin: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct AppUserListResultUser {
+pub struct RoleListResult {
+    #[schemars(title = "Role")]
+    pub roles: Vec<RoleListResultRole>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserRoleListResultUser {
     #[schemars(regex(
         pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     ))]
     #[schemars(title = "User ID")]
     pub id: String,
+    #[schemars(title = "Type")]
+    pub r#type: String,
     #[schemars(title = "Email")]
     pub email: String,
     #[schemars(schema_with = "nullable::<String>")]
@@ -269,8 +292,8 @@ pub struct AppUserListResultUser {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct AppUserListResult {
-    pub users: Vec<AppUserListResultUser>,
+pub struct UserRoleListResult {
+    pub users: Vec<UserRoleListResultUser>,
 }
 
 /// One project user, service principal, or platform principal.
@@ -297,6 +320,10 @@ pub struct AppUserLookupResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UserRoleGrantRequest {
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     #[schemars(regex(
         pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     ))]
