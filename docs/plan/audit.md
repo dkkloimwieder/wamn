@@ -160,7 +160,7 @@ Four fixes after edge step 3 merged on 2026-12-27 (`wamn-td0qk`):
 - An overlay can add only an event handler without SQL (`wamn-2aw70`).
 - `wamn-identity` alone defines the NATS permissions of a device login (`wamn-fef01`).
 
-As of 2026-12-27, branch `edge-stored-messages` has two fixes awaiting merge. The running edge accepts `requests` (`wamn-ai73r`) and stored messages keep their original subject (`wamn-bmtuk`). `wamn-35p11` closed without code.
+Three edge fixes merged on 2026-12-28. The running edge accepts `requests` (`wamn-ai73r`), stored messages keep their original subject (`wamn-bmtuk`) and the edge names its socket after the store file (`wamn-5n8z7`). `wamn-35p11` closed without code.
 
 Part 1 of the screens that update from Data change and topics merged on 2026-12-27 (`wamn-k42s9`).
 Section 29 records what is built.
@@ -994,7 +994,7 @@ Wildcards are allowed only in the operation and the topic part.
 - An overlay whose only operation is a handler that calls a base needs no model of its own.
 
 **Edge step 3.** Topic messages from an edge device merged on 2026-12-26 (`wamn-ycil1`). [Edge architecture](../architecture/edge.md#topic-messages) describes them.
-As of 2026-12-27, `edge-stored-messages` implements live request commands (`wamn-ai73r`) and checks the stored subject against the login (`wamn-bmtuk`). The branch awaits merge.
+Live request commands (`wamn-ai73r`) and the check of the stored subject against the login (`wamn-bmtuk`) merged on 2026-12-28. The socket has the name of the store file (`wamn-5n8z7`).
 `wamn-35p11` closed without code. The login allows only the topics of its own device and revocation ends the connection.
 
 ### 26. Operational configuration without a product build
