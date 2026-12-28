@@ -28,6 +28,7 @@ struct State {
 struct Sender {
     state: Mutex<State>,
     ready: Notify,
+    retry: Notify,
 }
 
 #[derive(Debug)]
@@ -41,7 +42,7 @@ pub(crate) struct Pending {
     topics: Option<Sender>,
 }
 
-/// One stored row. The path of a topic message is its topic.
+/// One stored row. The path of a topic message is its complete NATS subject.
 pub(crate) struct Saved {
     id: i64,
     created: String,
@@ -163,6 +164,18 @@ impl Pending {
             Some(name) => &self.senders[name],
             None => self.topics.as_ref().expect("topic messages have a sender"),
         }
+    }
+
+    pub(crate) async fn requests(
+        &self,
+        command: crate::requests::Command,
+    ) -> anyhow::Result<crate::requests::Answer> {
+        crate::requests::execute(command, &self.store, |connection| {
+            let sender = self.sender(connection);
+            sender.ready.notify_one();
+            sender.retry.notify_waiters();
+        })
+        .await
     }
 
     /// The state of each connection by name.
@@ -330,6 +343,7 @@ impl Pending {
         reconnect: &mut u32,
     ) -> anyhow::Result<()> {
         let sender = self.sender(connection);
+        let retried = sender.retry.notified();
         let pool = self.store.pool();
         let row = sqlx::query(
             "SELECT id,created_at,method,path,headers,body,attempts,next_attempt_at
@@ -406,6 +420,7 @@ impl Pending {
                             .saturating_mul(2)
                             .min(retry.max_reconnect_wait_seconds);
                     }
+                    () = retried => *reconnect = retry.retry_wait_seconds,
                     () = restored => *reconnect = retry.retry_wait_seconds,
                 }
                 return Ok(());

@@ -110,12 +110,22 @@ impl Publisher {
         wamn_event::topic_subject(&self.org, &self.project, &self.env, &self.source, topic)
     }
 
-    /// Build the message of a row and take its body. None means that the row is not readable.
-    fn restore(&self, row: &mut Saved) -> Option<TopicMessage> {
-        let topic = EventTopic::exact_topic(&row.path).ok()?;
-        let headers: Vec<(String, String)> = serde_json::from_str(&row.headers).ok()?;
-        let body = std::mem::take(&mut row.body);
-        TopicMessage::from_headers(self.subject(&topic), topic, &headers, body)
+    fn restore(&self, row: &mut Saved) -> Result<TopicMessage, RestoreError> {
+        let subject =
+            wamn_event::parse_topic_subject(&self.org, &self.project, &self.env, &row.path)
+                .ok_or(RestoreError::OtherLogin)?;
+        if subject.source != self.source {
+            return Err(RestoreError::OtherLogin);
+        }
+        let headers: Vec<(String, String)> =
+            serde_json::from_str(&row.headers).map_err(|_| RestoreError::Invalid)?;
+        TopicMessage::from_headers(
+            row.path.clone(),
+            subject.topic,
+            &headers,
+            std::mem::take(&mut row.body),
+        )
+        .ok_or(RestoreError::Invalid)
     }
 
     fn is_connected(&self) -> bool {
@@ -139,6 +149,11 @@ impl Publisher {
     }
 }
 
+enum RestoreError {
+    OtherLogin,
+    Invalid,
+}
+
 /// Sends the stored topic messages.
 pub(crate) struct StoredTopics {
     publisher: Publisher,
@@ -156,8 +171,14 @@ impl StoredTopics {
 
 impl Destination for StoredTopics {
     async fn deliver(&self, row: &mut Saved, limit: Instant) -> Delivery {
-        let Some(message) = self.publisher.restore(row) else {
-            return Delivery::Refused("invalid saved message".into());
+        let message = match self.publisher.restore(row) {
+            Ok(message) => message,
+            Err(RestoreError::OtherLogin) => {
+                return Delivery::Refused(
+                    "the message belongs to another device or project".into(),
+                );
+            }
+            Err(RestoreError::Invalid) => return Delivery::Refused("invalid saved message".into()),
         };
         // The client refuses such a message without an answer. It must not stop the later ones.
         if self.publisher.is_connected() && !self.publisher.fits(&message) {
@@ -278,14 +299,14 @@ async fn save(
     execution: &InvocationExecution,
     writes: &Writes,
 ) -> Result<(), Failure> {
-    let topic = message.topic().to_string();
+    let subject = message.subject().to_owned();
     let headers = serde_json::to_string(&message.headers().collect::<Vec<_>>())
         .expect("text headers serialize");
     let save = pending.save(
         writes.clone(),
         None,
         STORED_METHOD.into(),
-        topic,
+        subject,
         headers,
         message.into_body(),
     );

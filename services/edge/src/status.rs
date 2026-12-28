@@ -1,4 +1,4 @@
-//! `GET /status` reports edge status on a Unix socket beside the run-state file.
+//! `GET /status` and `POST /requests` serve local commands on a Unix socket beside the run-state file.
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Empty, Full};
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::header::{CONTENT_TYPE, HOST};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -21,19 +21,25 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::pending::Pending;
+use crate::requests::{Answer, Command};
 
-/// The file name of the socket, in the directory of the run-state file.
-const SOCKET_FILE: &str = "status.sock";
-/// The one path the socket answers.
+const REQUESTS_PATH: &str = "/requests";
 const STATUS_PATH: &str = "/status";
-/// How long one status connection lives. Each serves one request.
+/// How long the server allows for one status or requests connection.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Allow extra time in the socket backlog while the edge starts.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The wait after a failed accept, so a lack of descriptors does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 /// The status socket of the edge whose run-state file is `db`.
 pub fn socket_path(db: &Path) -> anyhow::Result<PathBuf> {
-    Ok(run_state_dir(db)?.join(SOCKET_FILE))
+    let mut name = db
+        .file_name()
+        .context("the run-state path has no file name")?
+        .to_owned();
+    name.push(".sock");
+    Ok(run_state_dir(db)?.join(name))
 }
 
 /// The absolute directory of the run-state file.
@@ -118,7 +124,7 @@ pub(crate) fn start(
             tokio::spawn(async move {
                 let service = service_fn(move |request| {
                     let facts = facts.clone();
-                    async move { Ok::<_, Infallible>(answer(&facts, &request).await) }
+                    async move { Ok::<_, Infallible>(answer(&facts, request).await) }
                 });
                 let served = tokio::time::timeout(
                     CONNECTION_TIMEOUT,
@@ -134,7 +140,32 @@ pub(crate) fn start(
     })
 }
 
-async fn answer<B>(facts: &Facts, request: &Request<B>) -> Response<Full<Bytes>> {
+async fn answer(facts: &Facts, request: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
+    if request.method() == Method::POST && request.uri().path() == REQUESTS_PATH {
+        let Ok(body) = Limited::new(request.into_body(), 4096).collect().await else {
+            return text(
+                StatusCode::BAD_REQUEST,
+                "invalid or oversized command\n".into(),
+            );
+        };
+        let Ok(command) = serde_json::from_slice(&body.to_bytes()) else {
+            return text(StatusCode::BAD_REQUEST, "invalid requests command\n".into());
+        };
+        // A disconnect or timeout must not cancel the wake after a retry commits.
+        let pending = Arc::clone(&facts.pending);
+        let result = tokio::spawn(async move { pending.requests(command).await })
+            .await
+            .context("run requests command")
+            .and_then(std::convert::identity);
+        return match result {
+            Ok(Answer::Output(output)) => text(StatusCode::OK, output),
+            Ok(Answer::Missing(message)) => text(StatusCode::NOT_FOUND, message),
+            Err(error) => text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("storage error: {error:#}"),
+            ),
+        };
+    }
     if request.method() != Method::GET || request.uri().path() != STATUS_PATH {
         return text(StatusCode::NOT_FOUND, "not found\n".to_owned());
     }
@@ -169,42 +200,58 @@ fn text(status: StatusCode, body: String) -> Response<Full<Bytes>> {
 ///
 /// Fails when no edge serves the socket or when the status request fails or times out.
 pub async fn read(db: &Path) -> anyhow::Result<Value> {
-    tokio::time::timeout(CONNECTION_TIMEOUT, async {
-        let path = socket_path(db)?;
-        let stream = UnixStream::connect(&path).await.with_context(|| {
-            format!(
-                "connect to {}; the edge serves the status only while it runs",
-                path.display()
-            )
-        })?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .context("open the status connection")?;
-        tokio::spawn(connection);
-        let request = Request::get(STATUS_PATH)
-            .header(HOST, "localhost")
-            .body(Empty::<Bytes>::new())
-            .context("build the status request")?;
-        let response = sender
-            .send_request(request)
-            .await
-            .context("send the status request")?;
+    let path = socket_path(db)?;
+    let stream = UnixStream::connect(&path).await.with_context(|| {
+        format!(
+            "connect to {}; the edge serves the status only while it runs",
+            path.display()
+        )
+    })?;
+    let request = Request::get(STATUS_PATH)
+        .header(HOST, "localhost")
+        .body(Full::default())?;
+    let body = send(stream, request, false).await?;
+    serde_json::from_str(&body).context("parse the status answer")
+}
+
+pub(crate) async fn requests(stream: UnixStream, command: &Command) -> anyhow::Result<String> {
+    let request = Request::post(REQUESTS_PATH)
+        .header(HOST, "localhost")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(command)?)))?;
+    send(stream, request, !matches!(command, Command::List { .. })).await
+}
+
+async fn send(
+    stream: UnixStream,
+    request: Request<Full<Bytes>>,
+    changes_store: bool,
+) -> anyhow::Result<String> {
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(connection);
+    let exchange = async {
+        let response = sender.send_request(request).await?;
         let status = response.status();
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .context("read the status answer")?
-            .to_bytes();
-        anyhow::ensure!(
-            status == StatusCode::OK,
-            "the edge answered {status}: {}",
-            String::from_utf8_lossy(&body).trim_end()
-        );
-        serde_json::from_slice(&body).context("parse the status answer")
-    })
-    .await
-    .context("timed out reading edge status")?
+        let bytes = response.into_body().collect().await?.to_bytes();
+        let body = String::from_utf8(bytes.into())?;
+        anyhow::Ok((status, body))
+    };
+    let result = tokio::time::timeout(CLIENT_TIMEOUT, exchange)
+        .await
+        .context("timed out waiting for the edge")
+        .and_then(std::convert::identity);
+    let (status, body) = if changes_store {
+        result.context("the result is not known. Check with requests list")?
+    } else {
+        result?
+    };
+    anyhow::ensure!(
+        status == StatusCode::OK,
+        "the edge answered {status}: {}",
+        body.trim_end()
+    );
+    Ok(body)
 }
 
 /// The text of one status answer.

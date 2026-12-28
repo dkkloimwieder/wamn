@@ -1,8 +1,11 @@
 //! Topic messages of a device, from the serial frame to the stream of the project.
+#[path = "support/commands.rs"]
+mod commands;
 #[allow(dead_code, reason = "the forward test uses the rest")]
 #[path = "support/platform.rs"]
 mod platform;
 mod support;
+use commands::output;
 
 use async_nats::jetstream::{self, message::StreamMessage, stream::Stream};
 use async_nats::{ConnectOptions, HeaderMap, RequestErrorKind};
@@ -88,6 +91,8 @@ struct Project {
     link: watch::Sender<Link>,
     /// The `[platform]` section of the edge.
     config: String,
+    creds: PathBuf,
+    other: PathBuf,
 }
 
 impl Project {
@@ -96,7 +101,9 @@ impl Project {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let mut creds = tempfile::NamedTempFile::new_in(private.path())?;
-        let environment = login::environment(creds.as_file_mut())?;
+        let mut other = tempfile::NamedTempFile::new_in(private.path())?;
+        let environment = login::environment(creds.as_file_mut(), other.as_file_mut())?;
+        let other = other.into_temp_path().keep()?;
         let creds = creds.into_temp_path().keep()?;
         let (ca, server, key) = platform::certificates();
         let ca_file = private.path().join("ca.pem");
@@ -170,6 +177,8 @@ max_reconnect_wait_seconds = {max_reconnect_wait_seconds}
             stream,
             link,
             config,
+            creds,
+            other,
         })
     }
 
@@ -225,6 +234,16 @@ fn publish_frames(config: &Path) {
     std::fs::write(config, text).unwrap();
 }
 
+fn subject(device: &str) -> String {
+    topic_subject(
+        &ORG.parse().unwrap(),
+        &PROJECT.parse().unwrap(),
+        &ENV.parse().unwrap(),
+        &TopicSource::Device(device.parse().unwrap()),
+        &TOPIC.parse().unwrap(),
+    )
+}
+
 fn has_frame(message: &StreamMessage, frame: &str) -> bool {
     let body: Value = serde_json::from_slice(&message.payload).unwrap();
     body["frame"] == frame && body["captured_at"].is_string()
@@ -250,13 +269,7 @@ async fn a_direct_message_arrives_once_or_fails_at_once() {
 
     input.write_all(b"first\n").unwrap();
     let first = project.message(1).await;
-    let subject = topic_subject(
-        &ORG.parse().unwrap(),
-        &PROJECT.parse().unwrap(),
-        &ENV.parse().unwrap(),
-        &TopicSource::Device("scale".parse().unwrap()),
-        &TOPIC.parse().unwrap(),
-    );
+    let subject = subject("scale");
     assert_eq!(first.subject.as_str(), subject);
     assert!(has_frame(&first, "first"));
     assert_eq!(header(&first.headers, DEPTH_HEADER), "0");
@@ -352,10 +365,8 @@ async fn stored_messages_survive_a_restart_and_arrive_when_the_link_returns() {
         .iter()
         .map(|row| (row[1], row[2], row[3], row[5]))
         .collect();
-    assert_eq!(
-        columns[1..],
-        [("", "publish", TOPIC, "0"), ("", "publish", TOPIC, "0")]
-    );
+    let path = subject("scale");
+    assert_eq!(columns[1..], [("", "publish", path.as_str(), "0"); 2]);
     assert_eq!((columns[0].0, columns[0].3), ("readings", "0"));
 
     let mut edge = Edge::start(&config).await;
@@ -428,4 +439,142 @@ async fn a_lost_acknowledgement_repeats_the_same_message_id() {
     assert_eq!(status["platform"]["topics"]["failed"], 0);
     assert_eq!(project.stored().await, 1);
     edge.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires: docker"]
+async fn failed_messages_can_be_retried_and_deleted_live_and_stopped() {
+    let mut project = Project::new(1).await.unwrap();
+    let js = jetstream::new(project.client.clone());
+    let normal = &project.stream.cached_info().config;
+    let mut small = normal.clone();
+    small.max_message_size = 1;
+    js.update_stream(&small).await.unwrap();
+    project.link.send_replace(Link::Up);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut input, device) = pseudo_terminal();
+    let settings = format!(
+        "{OFFLINE}{}store_and_forward = true\nmax_attempts = 1\nretry_wait_seconds = 1\n",
+        project.config
+    );
+    let config = configure(dir.path(), &device, &settings);
+    publish_frames(&config);
+    let mut edge = Edge::start(&config).await;
+    edge.wait_for(|s| s["platform"]["up"] == true).await;
+    input
+        .write_all(b"live\nremove\nstopped\ndiscard\n")
+        .unwrap();
+    edge.wait_for(|s| s["platform"]["topics"]["failed"] == 4)
+        .await;
+    js.update_stream(normal).await.unwrap();
+    let list = output(&config, &["requests", "list", "--failed"]);
+    let mut ids = list
+        .lines()
+        .skip(1)
+        .map(|line| line.split_once('\t').unwrap().0);
+    output(&config, &["requests", "retry", ids.next().unwrap()]);
+    output(&config, &["requests", "delete", ids.next().unwrap()]);
+    assert!(has_frame(&project.message(1).await, "live"));
+    edge.stop().await;
+    output(&config, &["requests", "delete", ids.nth(1).unwrap()]);
+    output(&config, &["requests", "retry", "--all"]);
+    let mut edge = Edge::start(&config).await;
+    assert!(has_frame(&project.message(2).await, "stopped"));
+    let status = edge
+        .wait_for(|s| s["platform"]["topics"]["waiting"] == 0)
+        .await;
+    assert_eq!(status["platform"]["topics"]["failed"], 0);
+    assert_eq!(project.stored().await, 2);
+    edge.stop().await;
+}
+
+async fn saved_message_id(directory: &Path) -> String {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(directory.join("edge.db"))
+        .read_only(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let saved: String =
+        sqlx::query_scalar("SELECT headers FROM pending_request WHERE connection IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    let headers: Vec<(String, String)> = serde_json::from_str(&saved).unwrap();
+    headers
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(MESSAGE_ID))
+        .unwrap()
+        .1
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires: docker"]
+async fn only_the_original_device_can_send_its_stored_message() {
+    let mut project = Project::new(300).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut input, device) = pseudo_terminal();
+    let settings = format!(
+        "{OFFLINE}{}store_and_forward = true\nretry_wait_seconds = 1\nmax_retry_wait_seconds = 1\n",
+        project.config
+    );
+    let config = configure(dir.path(), &device, &settings);
+    publish_frames(&config);
+    let original = std::fs::read_to_string(&config).unwrap();
+    let other = original
+        .replace(
+            project.creds.to_str().unwrap(),
+            project.other.to_str().unwrap(),
+        )
+        .replace("wait_seconds = 1", "wait_seconds = 300");
+    let mut sequence = 0;
+    for attempts in [1, 2] {
+        project.link.send_replace(Link::Down);
+        let mut edge = Edge::start(&config).await;
+        input.write_all(b"original\n").unwrap();
+        edge.wait_for(|s| s["platform"]["topics"]["waiting"] == 1)
+            .await;
+        edge.stop().await;
+        let id = saved_message_id(dir.path()).await;
+
+        std::fs::write(&config, format!("{other}\nmax_attempts = {attempts}\n")).unwrap();
+        let mut edge = Edge::start(&config).await;
+        let failed = attempts == 1;
+        let status = edge
+            .wait_for(|s| {
+                let topics = &s["platform"]["topics"];
+                topics["last_error"].is_string() && topics["failed"] == u32::from(failed)
+            })
+            .await;
+        assert_eq!(status["platform"]["topics"]["waiting"], u32::from(!failed));
+        let list = output(&config, &["requests", "list"]);
+        let row: Vec<_> = list.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(row[3], subject("scale"));
+        assert_eq!(row[5], "1");
+        project.link.send_replace(Link::Up);
+        edge.wait_for(|s| s["platform"]["up"] == true).await;
+        input.write_all(b"other\n").unwrap();
+        sequence += 1;
+        let message = project.message(sequence).await;
+        assert_eq!(message.subject.as_str(), subject("meter"));
+        assert!(has_frame(&message, "other"));
+        edge.wait_for(|s| s["platform"]["topics"]["waiting"] == u32::from(!failed))
+            .await;
+        edge.stop().await;
+        assert_eq!(project.stored().await, sequence);
+
+        // The original settings cap the long retry delay at one second.
+        std::fs::write(&config, &original).unwrap();
+        let mut edge = Edge::start(&config).await;
+        if failed {
+            output(&config, &["requests", "retry", row[0]]);
+        }
+        sequence += 1;
+        let message = project.message(sequence).await;
+        assert_eq!(message.subject.as_str(), subject("scale"));
+        assert!(has_frame(&message, "original"));
+        assert_eq!(header(&message.headers, MESSAGE_ID), id);
+        edge.wait_for(|s| s["platform"]["topics"]["waiting"] == 0)
+            .await;
+        edge.stop().await;
+    }
 }

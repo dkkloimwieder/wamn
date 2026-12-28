@@ -25,6 +25,6 @@ mod topic;
 mod writes;
 
 pub use config::{CONFIG_VARIABLE, EdgeConfig};
-pub use requests::{USAGE as REQUESTS_USAGE, run as run_requests};
+pub use requests::{Command as Requests, USAGE as REQUESTS_USAGE};
 pub use serve::serve;
 pub use status::{read as read_status, text_of as format_status};

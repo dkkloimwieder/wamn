@@ -158,7 +158,7 @@ ca_file = "{root}/ca.pem"
                 .arg(&config)
                 .spawn()
         };
-        let socket = dir.join("status.sock");
+        let socket = dir.join("edge.db.sock");
 
         // First the device loop publishes each reading as a topic message.
         fs::write(&config, settings.replace("reading-send-http", "reading-publish-http"))?;

@@ -12,7 +12,7 @@ use sqlx::sqlite::{
 };
 use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const SCHEMA: &str = "
 CREATE TABLE claim (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -25,12 +25,14 @@ CREATE TABLE claim (
     UNIQUE (partition, operation, idempotency_key)
 ) STRICT;
 CREATE INDEX claim_begun_at ON claim(begun_at);
--- A topic message has no connection. Its path is the topic.
+-- A topic message has no connection. Its path is the complete NATS subject.
 CREATE TABLE pending_request (
-    id INTEGER PRIMARY KEY, connection TEXT, method TEXT NOT NULL, path TEXT NOT NULL,
-    headers TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL,
+    id INTEGER PRIMARY KEY AUTOINCREMENT, connection TEXT, method TEXT NOT NULL, path TEXT NOT NULL,
+    headers TEXT NOT NULL, created_at TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL, last_error TEXT,
-    failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1))
+    failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1)),
+    -- Keep the body last so lists can skip its overflow pages.
+    body TEXT NOT NULL
 ) STRICT;
 CREATE INDEX pending_request_next ON pending_request
     (failed, connection, next_attempt_at, created_at);
