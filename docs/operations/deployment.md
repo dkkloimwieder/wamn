@@ -1484,9 +1484,15 @@ wamn connection authorize --file /private/target.json
 Open the returned `authorization_url` within ten minutes.
 The provider returns to `GET /oauth/callback` on the control host.
 A success page means that the connection can serve calls.
-Until then, calls return `unauthorized`.
+Without an authorized token, calls return `unauthorized`.
 The callback needs no session. Control checks the state signature before it reads the pending authorization.
-The pending row permits one exchange before expiry.
+Control checks the initiating user's admin rights before it claims the lease and again just before it saves the token.
+The user must still administer the project environment or the org.
+Loss of access returns `connection or authorization state unavailable` and records a refusal.
+If the system database fails or times out during either check, the callback fails.
+Control records the failure if the project database accepts it.
+In both cases the current token and pending authorization stay unchanged.
+A successful callback consumes the pending authorization.
 
 A failed provider exchange leaves the state available for another attempt.
 A replay, an expired state, or a generation change returns an error page.

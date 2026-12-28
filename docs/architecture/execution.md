@@ -1078,16 +1078,24 @@ The provider receives the payload plus an HMAC-SHA256 signature over the entire 
 The callback checks the signature once before any database, Kubernetes, or network work.
 Missing, duplicate, malformed, and incorrectly signed states all receive the same fixed response.
 Control uses the verified payload for routing, lookup, verifier decryption, and deletion.
-The pending row still determines whether the exchange can proceed.
+The pending row identifies the user who started authorization.
+Once the callback has a code, control checks that user in the system database.
+The user must administer the signed project and environment or the org.
 PKCE binds the authorization code to the verifier through a SHA-256 challenge.
 The authorization URL preserves existing query parameters and adds the state, callback address, scopes, and S256 challenge.
 
 The callback and token refresh share a lease in the project's OAuth token row.
-The callback opens its own connection through the control login.
+The callback uses the project environment's platform login.
+The first admin check precedes the lease claim and the provider request.
 A short transaction locks the connection before the pending state and claims the lease.
 The callback reads the encrypted credential after it commits the lease. It then closes the database connection.
 It decrypts the verifier and credential before it exchanges the code and encrypts the token.
-A second transaction checks the generation and lease and commits the token, state deletion, and success event together.
+Control opens a new project connection and repeats the admin check just before the publish transaction.
+Neither check holds a project transaction. Control releases the system connection after each check.
+The publish transaction checks the generation and lease and commits the token, state deletion, and success event together.
+Loss of admin rights returns `connection or authorization state unavailable` and records a refused callback.
+A system database error or timeout fails the callback. Control records a failed event if the project database accepts it.
+Both outcomes release any claimed lease and leave the token and pending state unchanged.
 A refused callback leaves the pending state in place.
 Expired or stale states remain until a generation write or deactivation removes them.
 A generation write deletes pending states, so a later callback refuses the old state.

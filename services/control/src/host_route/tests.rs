@@ -1071,8 +1071,12 @@ async fn oauth_callback_returns_fixed_text_for_unmatched_state() -> anyhow::Resu
     let (_, signed) = authorization
         .state_key
         .issue(&"billing".parse()?, &"dev".parse()?);
+    let control = sqlx::PgPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    control.close().await;
+    let org = "acme".parse()?;
     let error = authorization
         .callback(
+            (&control, &org),
             &login,
             platform,
             &envelope,
@@ -1143,8 +1147,12 @@ async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> 
     let login = fixture.login_url(wamn_role::PLATFORM_LOGIN)?;
     let login = wamn_postgres::connect_options(login.as_str()).await?;
     let platform = sqlx::PgConnection::connect_with(&login).await?;
+    let control = sqlx::PgPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    control.close().await;
+    let org = "acme".parse()?;
     let reply = authorization
         .callback(
+            (&control, &org),
             &login,
             platform,
             &envelope,

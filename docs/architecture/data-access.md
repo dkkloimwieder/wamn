@@ -360,7 +360,11 @@ The host owns begin, commit, rollback, and connection cleanup.
 An error, trap, cancellation, or deadline destroys unfinished transaction state before another request can acquire the connection.
 Queue lease renewal keeps a connection guard from the start of its transaction through commit or rollback.
 Shutdown cancellation destroys that connection, so the pool cannot retain its open transaction or row locks.
-OAuth refresh and the authorization callback commit a lease in the project token row and release the database connection before network I/O. A separate transaction verifies the claim and commits the token and event together.
+OAuth refresh and the authorization callback commit a lease in the project token row and release the database connection before provider I/O.
+The callback checks the initiating user's admin rights in the system database before the claim and again just before publication.
+Both checks run outside project transactions. Loss of admin rights causes a refusal. A database error or timeout fails the check.
+Neither outcome publishes a token.
+A separate transaction verifies the claim and commits the token and event together.
 Serialization and deadlock errors reach the caller without an automatic transaction retry.
 
 ### Application SQL trust

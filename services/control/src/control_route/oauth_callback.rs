@@ -1,4 +1,4 @@
-//! Public control callback pages. The pending state supplies all authority.
+//! Public control callback pages. Control checks the authority of the stored principal.
 
 use crate::body::{HttpBody, oauth_callback_page as page};
 
@@ -39,7 +39,9 @@ pub async fn response(
     let Ok(database) = wamn_postgres::connect(login.clone()).await else {
         return page(503, "callback database unavailable");
     };
-    let result = oauth.callback(&login, database, envelope, callback).await;
+    let result = oauth
+        .callback(logins.system(), &login, database, envelope, callback)
+        .await;
     match result {
         Ok(()) => page(200, "Authorization succeeded. You can close this page."),
         Err(error) => page(400, &error.reason),
