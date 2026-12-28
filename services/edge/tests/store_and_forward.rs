@@ -55,7 +55,7 @@ async fn retry_without_an_answer_reports_an_unknown_result_and_leaves_the_store_
 
     let dir = tempfile::tempdir().unwrap();
     let path = requests_config(dir.path());
-    let listener = tokio::net::UnixListener::bind(dir.path().join("status.sock")).unwrap();
+    let listener = tokio::net::UnixListener::bind(dir.path().join("edge.db.sock")).unwrap();
     let client =
         tokio::task::spawn_blocking(move || command(&path, &["requests", "retry", "--all"]));
     let (stream, _) = tokio::time::timeout(support::STEP, listener.accept())
@@ -149,7 +149,7 @@ async fn token_replacement_recovers_and_counted_failures_do_not_block_later_writ
     let log = tempfile::NamedTempFile::new().unwrap();
     let mut edge = Edge::start_with_log(&path, log.reopen().unwrap().into()).await;
     assert_eq!(
-        std::fs::metadata(dir.path().join("status.sock"))
+        std::fs::metadata(dir.path().join("edge.db.sock"))
             .unwrap()
             .permissions()
             .mode()
@@ -434,4 +434,46 @@ async fn live_retry_ends_reconnect_delay_and_deleted_ids_stay_unused() {
     assert!(new.parse::<i64>().unwrap() > newest.parse::<i64>().unwrap());
     call.accept();
     edge.stop().await;
+}
+
+#[tokio::test]
+async fn stores_in_one_directory_have_independent_status_and_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let digest = copy_bundle(dir.path());
+    let (mut first_input, first_device) = pseudo_terminal();
+    let (mut second_input, second_device) = pseudo_terminal();
+    let config = write_config(dir.path(), digest, &second_device, ROLE, support::OFFLINE);
+    let second = dir.path().join("second.toml");
+    std::fs::write(
+        &second,
+        std::fs::read_to_string(config)
+            .unwrap()
+            .replace("edge.db", "second.db"),
+    )
+    .unwrap();
+    let first = write_config(dir.path(), digest, &first_device, ROLE, support::OFFLINE);
+
+    let mut a = Edge::start(&first).await;
+    let mut b = Edge::start(&second).await;
+    first_input.write_all(b"one\n").unwrap();
+    second_input.write_all(b"two\nthree\n").unwrap();
+    b.wait_for(|s| s["connections"]["readings"]["waiting"] == 2)
+        .await;
+    a.wait_for(|s| s["connections"]["readings"]["waiting"] == 1)
+        .await;
+
+    let list = output(&first, &["requests", "list"]);
+    let id = list.lines().nth(1).unwrap().split_once('\t').unwrap().0;
+    let contains_id = |path: &std::path::Path| {
+        output(path, &["requests", "list"])
+            .lines()
+            .skip(1)
+            .any(|line| line.split_once('\t').unwrap().0 == id)
+    };
+    assert!(contains_id(&second));
+    output(&first, &["requests", "delete", id]);
+    assert!(!contains_id(&first));
+    assert!(contains_id(&second));
+    a.stop().await;
+    b.stop().await;
 }

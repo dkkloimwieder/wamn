@@ -59,6 +59,10 @@ Follow this order. The platform comes first for these reasons:
 5. If the bundle has an older format, install a format 4 bundle. Set `release.dir` and pin the SHA-256 digest of its `edge-release.json` in `release.digest`.
 6. If the configuration has an `[http]` section, remove it. Configure [platform calls](#call-a-device) if needed. Start the new binary and [read its status](#read-the-status-of-a-running-edge).
 
+The edge now appends `.sock` to the full store file name. For example, `edge.db` uses `edge.db.sock` in the same directory.
+Update tools that read `status.sock` to use the new path.
+If you killed the old edge, its `status.sock` file can still be there. You can leave it or delete it.
+
 ## Settings
 
 Omit `[device]` to run without the serial loop.
@@ -315,7 +319,7 @@ The frames that still wait are lost. The edge logs their number, and `dropped_fr
 
 ```bash
 wamn-edge --config /etc/wamn-edge/edge.toml status
-curl --unix-socket /var/lib/wamn-edge/status.sock http://localhost/status
+curl --unix-socket /var/lib/wamn-edge/edge.db.sock http://localhost/status
 ```
 
 The command prints one tab-separated name and value per line, such as `connection.readings.waiting` and its count.
@@ -373,7 +377,7 @@ For a topic message, the connection is empty, the method is `publish` and the pa
 Retry resets the attempt count for one failed request or all failed requests. On a running edge, each affected sender starts at once, even during a reconnect delay. On a stopped edge, the sender starts at the next start of the edge.
 Delete permanently removes one waiting or failed request. It cannot stop a message that the edge is sending.
 
-The command tries `status.sock` first. It opens the store directly only if the socket is absent or refuses the connection.
+The command first tries the socket for `store.db`, such as `edge.db.sock`. It opens the store directly only if the socket is absent or refuses the connection.
 If the file is busy, the edge can be starting or stopping, or another command can hold the file. Try again.
 After a connection succeeds, the command never tries the file. If the connection fails during retry or delete, the result is unknown. Check `requests list` before you repeat the command.
 If the edge reports an unknown ID or no failed request for that ID, check the current list.

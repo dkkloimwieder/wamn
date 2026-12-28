@@ -23,8 +23,6 @@ use tokio::task::JoinHandle;
 use crate::pending::Pending;
 use crate::requests::{Answer, Command};
 
-/// The file name of the socket, in the directory of the run-state file.
-const SOCKET_FILE: &str = "status.sock";
 const REQUESTS_PATH: &str = "/requests";
 const STATUS_PATH: &str = "/status";
 /// How long the server allows for one status or requests connection.
@@ -36,7 +34,12 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 /// The status socket of the edge whose run-state file is `db`.
 pub fn socket_path(db: &Path) -> anyhow::Result<PathBuf> {
-    Ok(run_state_dir(db)?.join(SOCKET_FILE))
+    let mut name = db
+        .file_name()
+        .context("the run-state path has no file name")?
+        .to_owned();
+    name.push(".sock");
+    Ok(run_state_dir(db)?.join(name))
 }
 
 /// The absolute directory of the run-state file.

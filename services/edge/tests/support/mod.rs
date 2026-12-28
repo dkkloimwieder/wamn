@@ -24,7 +24,7 @@ pub const PROJECT: &str = "plant";
 pub const ENV: &str = "edge";
 
 /// Copy the bundle and return its directory and digest.
-/// Use the system temporary directory to keep the `status.sock` path short.
+/// Use the system temporary directory to keep the `edge.db.sock` path short.
 #[allow(dead_code, reason = "only the device test uses a named directory")]
 pub fn bundle(test: &str) -> (PathBuf, wamn_digest::Digest) {
     let directory = std::env::temp_dir().join(format!("edge-{test}-{}", std::process::id()));
@@ -49,6 +49,7 @@ impl Edge {
     }
 
     pub async fn start_with_log(config: &Path, log: Stdio) -> Self {
+        let db = wamn_edge::EdgeConfig::load(config).unwrap().store.db;
         let child = Command::new(env!("CARGO_BIN_EXE_wamn-edge"))
             .arg("--config")
             .arg(config)
@@ -57,13 +58,7 @@ impl Edge {
             .stderr(log)
             .spawn()
             .expect("start wamn-edge");
-        let mut edge = Self {
-            child,
-            db: config
-                .parent()
-                .expect("configuration directory")
-                .join("edge.db"),
-        };
+        let mut edge = Self { child, db };
         edge.wait_for(|_| true).await;
         edge
     }

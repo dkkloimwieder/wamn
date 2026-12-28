@@ -145,7 +145,8 @@ After `max_attempts`, the message stays in the store as failed.
 
 ## Status
 
-The edge serves `GET /status` and `POST /requests` on `status.sock` beside the database.
+The edge serves `GET /status` and `POST /requests` on a Unix socket beside the database.
+It appends `.sock` to the full file name from `store.db`. For example, `edge.db` uses `edge.db.sock`.
 After it takes the process lock, it removes a stale socket and binds a new one.
 It sets mode `0600` before listening. It removes the socket on shutdown.
 The socket uses its own accept loop and has no TCP port.
