@@ -22,6 +22,7 @@ fn configure(
         env: env.parse().unwrap(),
         app: "app".parse().unwrap(),
         grant_cache_seconds,
+        screen_topics: std::collections::BTreeMap::new(),
         components: Vec::new(),
         connections: Vec::new(),
     };

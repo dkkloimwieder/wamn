@@ -15,6 +15,7 @@ async fn package_apply_refuses_excluding_an_enabled_data_change_source() -> anyh
         env: "dev".parse()?,
         app: "consumer".parse()?,
         grant_cache_seconds: 0,
+        screen_topics: std::collections::BTreeMap::new(),
         connections: Vec::new(),
         components: Vec::new(),
     };

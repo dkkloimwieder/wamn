@@ -30,7 +30,11 @@ struct PackageContract {
 fn operation_contracts(
     manifest: &wamn_component_policy::PackageManifest,
 ) -> impl Iterator<Item = PackageContract> + '_ {
-    manifest.compiled_operations.values().map(|description| {
+    let operations = manifest
+        .compiled_operations
+        .values()
+        .filter(|description| description.operation.type_ != OperationType::ScreenTopic);
+    operations.map(|description| {
         let contract = &description.operation;
         let reads = if contract.type_.is_read() {
             contract

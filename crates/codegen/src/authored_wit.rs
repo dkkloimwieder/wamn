@@ -114,7 +114,20 @@ impl Sources {
                 matched.insert(local.to_owned());
             }
         }
-        for local in manifest.custom_operations.keys() {
+        for (local, operation) in &manifest.custom_operations {
+            if operation.type_ == OperationType::ScreenTopic {
+                ensure!(
+                    !matched.contains(local)
+                        && operation.result.is_none()
+                        && operation.error_text.is_empty()
+                        && operation.input.labels.is_empty()
+                        && operation.input.revision_guards.is_empty()
+                        && operation.input.key.is_none()
+                        && operation.input.request_id.is_none(),
+                    "screen topic {local} cannot declare WIT, input, result or error text"
+                );
+                continue;
+            }
             ensure!(
                 matched.contains(local),
                 "KCL operation {local} has no authored WIT interface"

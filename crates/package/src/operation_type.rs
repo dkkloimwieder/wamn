@@ -16,6 +16,7 @@ pub enum OperationType {
     Command,
     Projection,
     EventHandler,
+    ScreenTopic,
 }
 
 impl OperationType {
@@ -26,6 +27,11 @@ impl OperationType {
     #[must_use]
     pub fn is_read(self) -> bool {
         Self::READ_TYPES.contains(&self)
+    }
+
+    /// Whether the operation subscribes to events instead of serving HTTP.
+    pub const fn subscribes(self) -> bool {
+        matches!(self, Self::EventHandler | Self::ScreenTopic)
     }
 
     /// The HTTP method of a route that calls an operation of this type.
@@ -50,6 +56,7 @@ impl OperationType {
             Self::Command => "command",
             Self::Projection => "projection",
             Self::EventHandler => "event_handler",
+            Self::ScreenTopic => "screen_topic",
         }
     }
 }

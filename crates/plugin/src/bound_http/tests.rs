@@ -281,6 +281,7 @@ async fn missing_binding_keeps_trusted_identity_only() {
         project: "shop".parse().unwrap(),
         app: "sales".parse().unwrap(),
         grant_cache_seconds: 60,
+        screen_topics: std::collections::BTreeMap::new(),
         connections: vec![],
         components: vec![],
     });

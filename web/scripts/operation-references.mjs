@@ -1,3 +1,4 @@
+import { operationReference, screenTopics } from "./screen-topics.mjs";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -59,10 +60,11 @@ const generatedRefusalSources = {
   cursor_expired: "transaction_invariant",
 };
 
-const operations = {};
+const operations = screenTopics(compiled_operations);
 const imports = [];
 const types = [];
 for (const [source, document] of Object.entries(documents)) {
+  if (!Object.keys(document.paths).length) continue;
   const folder = source.toLowerCase();
   await createClient({
     input: document,
@@ -73,7 +75,7 @@ for (const [source, document] of Object.entries(documents)) {
   for (const [template, methods] of Object.entries(document.paths)) {
     for (const [verb, description] of Object.entries(methods)) {
       const { operationId } = description;
-      const reference = operationId.slice(0, operationId.lastIndexOf("@"));
+      const reference = operationReference(operationId);
       const name = reference.split(":")[1].replace("/", ".").replaceAll("-", "_");
       const method = verb.toUpperCase();
       const compiled = compiled_operations[name];

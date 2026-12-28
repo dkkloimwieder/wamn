@@ -380,9 +380,9 @@ impl ServingManifest {
         for route in &self.routes {
             validate_package_member(package_versions, &route.package_id)?;
 
-            if route.type_ == OperationType::EventHandler {
+            if route.type_.subscribes() {
                 return invalid(format!(
-                    "route {}::{} operation {:?} is an event handler, and an event handler is not a route",
+                    "route {}::{} operation {:?} subscribes to events and cannot serve a route",
                     route.package_id, route.component, route.operation
                 ));
             }

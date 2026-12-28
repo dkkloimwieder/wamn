@@ -251,16 +251,9 @@ impl HostRouteDelivery {
     }
 }
 
-/// Public component operations and the Application host route contract.
+/// Public package operations and the Application host route contract.
 fn served_references(config: &AppConfig) -> BTreeSet<String> {
-    let registered = config
-        .components
-        .iter()
-        .flat_map(|component| &component.operations)
-        .filter(|(_, operation)| operation.public)
-        .map(|(operation, _)| {
-            wamn_package::sealed_operation_reference(operation.as_str()).to_owned()
-        });
+    let registered = config.public_references().map(str::to_owned);
     let host = HostRouteSet::App
         .attachments()
         .map(|(_, attachment)| attachment.reference.clone());

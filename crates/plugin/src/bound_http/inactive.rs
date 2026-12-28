@@ -127,6 +127,7 @@ fn probe_app(
         env: "dev".parse()?,
         app: "probe".parse()?,
         grant_cache_seconds: 60,
+        screen_topics: std::collections::BTreeMap::new(),
         connections: Vec::new(),
         components: vec![AppComponent {
             name: "probe".into(),

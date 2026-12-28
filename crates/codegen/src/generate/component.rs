@@ -304,6 +304,9 @@ fn emit_package_world(
     let mut exports = Vec::new();
     let mut postgres = !models.is_empty();
     for (local, operation) in &manifest.custom_operations {
+        if operation.type_ == wamn_package::OperationType::ScreenTopic {
+            continue;
+        }
         let (group, name) = local.as_str().split_once('.').ok_or_else(|| {
             GenerateError::new(
                 ManifestErrorType::InvalidOperation,

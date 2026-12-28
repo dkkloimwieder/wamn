@@ -465,6 +465,7 @@ mod tests {
                 env: "dev".parse().unwrap(),
                 app: "app".parse().unwrap(),
                 grant_cache_seconds: 0,
+                screen_topics: std::collections::BTreeMap::new(),
                 components: Vec::new(),
                 connections: Vec::new(),
             }))

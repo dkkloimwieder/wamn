@@ -48,6 +48,7 @@ async fn resolved_sibling_returns_begin_result() -> anyhow::Result<()> {
         env: "dev".parse()?,
         app: "probe".parse()?,
         grant_cache_seconds: 0,
+        screen_topics: std::collections::BTreeMap::new(),
         connections: vec![],
         components: vec![AppComponent {
             name: "probe".into(),

@@ -44,6 +44,7 @@ async fn failed_user_operation_permission_reads_retry_with_platform_authority() 
         env: "a".parse().unwrap(),
         app: "app".parse().unwrap(),
         grant_cache_seconds: 0,
+        screen_topics: std::collections::BTreeMap::new(),
         connections: Vec::new(),
         components: Vec::new(),
     };

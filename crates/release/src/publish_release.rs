@@ -197,8 +197,8 @@ pub fn deployment_routes(
         }
         signs_files.with_context(|| format!("attachment {id} has invalid signed file results"))?;
         ensure!(
-            contract.type_ != OperationType::EventHandler,
-            "attachment {id} names an event handler"
+            !contract.type_.subscribes(),
+            "attachment {id} names an event subscription"
         );
         routes.push(
             route.with_context(|| format!("attachment {id} has an invalid route definition"))?,

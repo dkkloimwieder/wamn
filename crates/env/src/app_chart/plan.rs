@@ -92,7 +92,21 @@ pub fn roles(
         ));
     }
     let mut captured = BTreeMap::new();
+    let mut screen_topics = BTreeMap::new();
     for (package, manifest) in package_manifests {
+        for (name, operation) in &manifest.custom_operations {
+            if operation.type_ == OperationType::ScreenTopic {
+                let identity =
+                    wamn_package::manifest::canonical_operation_identity(&manifest.package, name)?;
+                screen_topics.insert(
+                    identity.into(),
+                    operation
+                        .topics
+                        .clone()
+                        .context("screen topic requires topics")?,
+                );
+            }
+        }
         for (name, model) in wamn_package::package_schema::captured_models(manifest) {
             let table = model.table.as_str();
             let history = model
@@ -154,6 +168,7 @@ pub fn roles(
         app: app.clone(),
         grant_cache_seconds,
         connections,
+        screen_topics,
         components,
     };
     let mut config = Map::new();
@@ -447,7 +462,7 @@ fn component_operations<'a>(
         };
         let route = published_operations
             .and_then(|operations| operations.get(operation_name))
-            .filter(|route| route.type_ != OperationType::EventHandler);
+            .filter(|route| !route.type_.subscribes());
         let type_ = route.and_then(|route| AppOperationType::from_operation(route.type_));
         if type_.is_some() || handler.is_some() {
             ensure!(
@@ -894,6 +909,28 @@ mod tests {
             base.compiled_operations = serde_json::from_value(read(export, tables)).unwrap();
         }
         check_capture(&mut packages);
+    }
+
+    #[test]
+    fn screen_topic_reaches_the_application_without_a_component() {
+        use serde_json::json;
+        let mut packages = packages(&[]);
+        packages.values_mut().next().unwrap().custom_operations = serde_json::from_value(json!({
+            "reading.live":{"type":"screen_topic","visibility":"public","permission":"reading.live",
+            "input":{"fields":[]},"topics":["device.reading.*"]}
+        }))
+        .unwrap();
+        let role = render(&packages, &[]).unwrap();
+        let config: serde_json::Value = serde_json::from_str(
+            role.config[wamn_app::app_config::APP_CONFIG]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["screen-topics"]["source-fixture:reading/live@1.0.0"],
+            json!(["device.reading.*"])
+        );
     }
 
     #[test]

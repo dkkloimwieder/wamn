@@ -23,10 +23,26 @@ pub struct AppConfig {
     /// Bound package connections that no component lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connections: Vec<AppConnection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub screen_topics: BTreeMap<
+        wamn_package::canonical_name::CanonicalName,
+        Vec<wamn_package::event_topic::EventTopic>,
+    >,
     pub components: Vec<AppComponent>,
 }
 
 impl AppConfig {
+    /// Permission references for the public operations deployed with this app.
+    pub fn public_references(&self) -> impl Iterator<Item = &str> {
+        self.components
+            .iter()
+            .flat_map(|component| &component.operations)
+            .filter(|(_, operation)| operation.public)
+            .map(|(operation, _)| operation)
+            .chain(self.screen_topics.keys())
+            .map(|operation| wamn_package::sealed_operation_reference(operation.as_str()))
+    }
+
     pub fn has_component_connections(&self) -> bool {
         self.components
             .iter()
@@ -119,7 +135,7 @@ impl AppOperationType {
     pub fn from_operation(operation: wamn_package::OperationType) -> Option<Self> {
         use wamn_package::OperationType;
         match operation {
-            OperationType::EventHandler => None,
+            OperationType::EventHandler | OperationType::ScreenTopic => None,
             OperationType::Delete => Some(Self::Delete),
             read if read.is_read() => Some(Self::Read),
             _ => Some(Self::Write),
@@ -217,6 +233,7 @@ mod tests {
             env: "dev".parse().unwrap(),
             app: "app".parse().unwrap(),
             grant_cache_seconds: 60,
+            screen_topics: std::collections::BTreeMap::new(),
             connections: Vec::new(),
             components: exports
                 .iter()

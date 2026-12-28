@@ -10,6 +10,7 @@ fn app() -> AppConfig {
         env: "dev".parse().unwrap(),
         app: "sales".parse().unwrap(),
         grant_cache_seconds: 0,
+        screen_topics: std::collections::BTreeMap::new(),
         connections: vec![],
         components: vec![],
     }

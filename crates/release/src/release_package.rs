@@ -70,7 +70,12 @@ fn migrations_layer(entries: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<Packe
 }
 
 /// Pack the published package document with its migrations tar.
-fn pack_layers(manifest_bytes: Vec<u8>, migrations: PackedLayer) -> anyhow::Result<PackedPackage> {
+fn pack_layers(
+    package: &PackageManifest,
+    migrations: PackedLayer,
+) -> anyhow::Result<PackedPackage> {
+    validate_published(package)?;
+    let manifest_bytes = wamn_digest::canonical_json_bytes(&serde_json::to_value(package)?);
     let (package_id, version) = package_coordinate(&manifest_bytes)?;
     let layers = vec![
         PackedLayer {
@@ -455,11 +460,7 @@ async fn push_package(
             },
         );
     }
-    validate_published(&manifest)?;
-    let mut packed = pack_layers(
-        wamn_digest::canonical_json_bytes(&serde_json::to_value(manifest)?),
-        migrations,
-    )?;
+    let mut packed = pack_layers(&manifest, migrations)?;
     if let Some(created) = created {
         stamp_created(&mut packed, &created)?;
     }
@@ -751,6 +752,10 @@ mod tests {
             "models": {},
             "connections": {},
             "components": {},
+            "custom_operations": {"reading.live": {
+                "type":"screen_topic", "permission":"reading.live", "visibility":"public",
+                "input":{"fields":[]}, "topics":["device.reading.*"], "label":"Live"
+            }},
             "deploy": {"routes": {}}
         }"#;
         let manifest = PackageManifest::from_slice(document).unwrap();
@@ -763,7 +768,7 @@ mod tests {
             )
             .unwrap(),
         };
-        let packed = pack_layers(document.to_vec(), migrations).unwrap();
+        let packed = pack_layers(&manifest, migrations).unwrap();
         let pulled = PulledPackage {
             digest: packed.digest,
             layers: packed.layers,
@@ -779,6 +784,17 @@ mod tests {
             ]),
         };
         (manifest, pulled)
+    }
+
+    #[test]
+    fn publish_screen_topic_without_a_component() -> anyhow::Result<()> {
+        let (manifest, pulled) = package(&[]);
+        let opened = unpack_artifact(&manifest, &pulled)?;
+        let bytes = std::fs::read(opened.root().join(wamn_build_output::COMPILED_MANIFEST))?;
+        let published = PackageManifest::from_slice(&bytes)?;
+        assert!(published.deploy.unwrap().components.is_empty());
+        assert_eq!(published.custom_operations, manifest.custom_operations);
+        Ok(())
     }
 
     #[test]

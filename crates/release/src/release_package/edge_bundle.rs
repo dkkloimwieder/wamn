@@ -59,8 +59,8 @@ fn write_files(verified: VerifiedPackage, grants: &Path, directory: &Path) -> Re
         !manifest
             .custom_operations
             .values()
-            .any(|operation| operation.type_ == wamn_package::OperationType::EventHandler),
-        "package {id} declares event handlers, which the edge does not support"
+            .any(|operation| operation.type_.subscribes()),
+        "package {id} declares event handlers or screen topics, which the edge does not support"
     );
     let names = || {
         manifest

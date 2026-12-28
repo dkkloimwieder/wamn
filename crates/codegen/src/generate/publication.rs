@@ -73,6 +73,9 @@ pub(super) fn emit_package_publication(
     let mut components = component_declarations(manifest)?;
     let mut routes = BTreeMap::new();
     for (local, compiled) in operations {
+        if compiled.description.operation.type_ == wamn_package::OperationType::ScreenTopic {
+            continue;
+        }
         let (module, action) = local.as_str().split_once('.').ok_or_else(|| {
             GenerateError::new(
                 ManifestErrorType::InvalidOperation,
