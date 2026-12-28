@@ -79,7 +79,7 @@ const DROP_PERMISSION_SQL: &str = "DELETE FROM platform.permission \
     WHERE role_name = $1 AND permission = $2";
 
 const LOCK_GRANT_RECIPIENT_SQL: &str = "SELECT 1 FROM platform.\"user\" \
-    WHERE id = $1 AND (type = 'service' OR (type = 'user' AND active)) FOR SHARE";
+    WHERE id = $1 AND active AND type IN ('user', 'service') FOR SHARE";
 
 const USER_LIST_SQL: &str = "SELECT u.id, u.email, u.display_name, u.type, \
     COALESCE(array_agg(r.role_name ORDER BY r.role_name) \
@@ -87,7 +87,7 @@ const USER_LIST_SQL: &str = "SELECT u.id, u.email, u.display_name, u.type, \
     FROM platform.\"user\" u \
     LEFT JOIN platform.user_role r \
         ON r.user_id = u.id \
-    WHERE u.type = 'service' OR (u.type = 'user' AND u.active) \
+    WHERE u.active AND u.type IN ('user', 'service') \
     GROUP BY u.id, u.email, u.display_name ORDER BY u.email, u.id";
 
 const USER_LOOKUP_SQL: &str =

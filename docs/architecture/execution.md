@@ -232,7 +232,7 @@ Control uses the login to open one project transaction and binds the caller and 
 Only the seven writes take the same operation grant lock as release reconciliation.
 The three lists take no grant lock. No role request takes the deployment lock.
 
-`user_role.list` returns `id`, `type` (`user` or `service`), `email`, `display_name`, `roles` and `admin_covered` for each principal.
+`user_role.list` returns `id`, `type` (`user` or `service`), `email`, `display_name`, `roles` and `admin_covered` for each active user and active service principal.
 The list includes inactive roles because control can revoke them.
 `admin_covered` means that the project database contains the projected `admin` assignment.
 Only org and project admin grants determine that assignment. Role commands cannot change `admin` directly.
@@ -253,6 +253,8 @@ An unknown role returns `role_not_found`. For `admin`, the `admin` flag is true 
 | `selected` | The role has a stored permission row for this reference. |
 
 Role routes can also refuse a request with `admin_fixed`, `admin_covered`, `invalid_input`, `operation_not_grantable`, `permission_not_held` or `user_not_found`.
+`user_role.grant` and `user_role.revoke` return `user_not_found` with `detail.field` set to `user_id` for unknown principals, inactive users and disabled services.
+Control checks the role before the principal, so a refusal of the role comes first.
 See the [route contracts](../../crates/routes/src/host_route.rs) for declared refusals and the [role commands](../operations/deployment.md#user-roles) for examples.
 
 The control reads `project.list`, `user.list`, `user.access`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.

@@ -1718,7 +1718,7 @@ wamn list-roles --project fixture --env env.yaml
 wamn list-role-users --project fixture --env env.yaml
 ```
 
-The first command lists active and inactive roles. The second lists active users and service principals with their roles.
+The first command lists active and inactive roles. The second lists active users and active service principals with their roles.
 Set `PRINCIPAL_ID` to the UUID of the user or service.
 To assign an active role, replace `viewer` with its name and run the first command.
 To remove the assignment, run the second command. You can also remove an inactive role.
@@ -1733,7 +1733,7 @@ Grant or revoke `project-admin` for one project environment or `org-admin` for t
 Control records `admin` in each project environment that the grant covers.
 Revoking the last grant that covers the user removes that assignment.
 The target needs an existing application user or service row.
-Control refuses unknown principals and inactive users. A grant also refuses a missing or inactive role.
+Control refuses grants and revocations for unknown principals, inactive users and disabled services. A grant also refuses a missing or inactive role.
 Service principal email addresses use `<subject>@<platform domain>`.
 Create an API service and its access token through control with `wamn create-api-service`.
 

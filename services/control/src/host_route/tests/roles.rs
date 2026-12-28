@@ -68,8 +68,17 @@ impl Environments {
         &self,
         project: &database::Project,
         operation: HostOperation,
-        mut input: Value,
+        input: Value,
     ) -> anyhow::Result<Value> {
+        Ok(self.try_role(project, operation, input).await?.unwrap())
+    }
+
+    async fn try_role(
+        &self,
+        project: &database::Project,
+        operation: HostOperation,
+        mut input: Value,
+    ) -> anyhow::Result<Result<Value, Refusal>> {
         input["project"] = json!("alpha");
         input["env"] = json!("dev");
         let target: EnvTarget = wamn_app::native_routes::parse(&input).unwrap();
@@ -95,8 +104,7 @@ impl Environments {
             &input,
             &apps,
         )
-        .await
-        .unwrap())
+        .await)
     }
 
     async fn project_with_users(&self) -> anyhow::Result<database::Project> {
@@ -409,6 +417,28 @@ async fn inactive_roles_keep_users_and_services_and_activation_restores_access()
             .references
             .contains(SHARED)
     );
+
+    let mut client = dev.admin().await?;
+    let mut tx = provisioning_transaction(&mut client).await?;
+    wamn_identity::identity::app::service::disable(&mut tx, &service.into()).await?;
+    tx.commit().await?;
+    let users = f.run_role(&dev, UserRoleList, json!({})).await?;
+    let id = service.to_string();
+    assert!(
+        users["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u["id"] != id)
+    );
+    for operation in [UserRoleGrant, UserRoleRevoke] {
+        let refusal = f
+            .try_role(&dev, operation, json!({"role":"reader","user_id":id}))
+            .await?
+            .unwrap_err();
+        assert!(matches!(refusal, Refusal::Declared(error)
+            if matches!(*error, DeclaredRefusal::UserNotFound { ref field } if field == "user_id")));
+    }
     Ok(())
 }
 
