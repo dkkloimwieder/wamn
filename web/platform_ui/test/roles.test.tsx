@@ -10,7 +10,7 @@ const request = { ...scope, role: "editor" };
 const service = "00000000-0000-4000-8000-000000000002";
 const unavailable = "Cannot read the configuration of workload tracker.";
 
-function mount(path: string, options: { inactive?: boolean; unavailable?: boolean } = {}) {
+function mount(path: string, options: { inactive?: boolean; unavailable?: boolean; invalidRole?: boolean } = {}) {
   const writes: unknown[] = [];
   const roles = [
     { name: "editor", active: !options.inactive, admin: false },
@@ -73,6 +73,8 @@ function mount(path: string, options: { inactive?: boolean; unavailable?: boolea
     const [{ value, request_id }] = body;
     switch (route) {
       case "role/create":
+        if (options.invalidRole)
+          return Response.json([{ request_id, error: { code: "invalid_input", detail: { field: "role" } } }]);
         roles.push({ name: value.role, active: true, admin: false });
         break;
       case "role/activate":
@@ -103,6 +105,15 @@ it.each(["prod/roles", "prod/roles/details/editor"])("keeps a dev admin out of %
   mount(path);
   await screen.findByRole("heading", { name: "No page here" });
   expect(screen.queryByRole("link", { name: "Roles" })).toBeNull();
+});
+
+it("shows the role name rules when control refuses a name", async () => {
+  mount("dev/roles", { invalidRole: true });
+  input(await screen.findByRole("textbox", { name: "Role" }), "Reader");
+  fireEvent.click(screen.getByRole("button", { name: "Create role" }));
+  await screen.findByText(
+    "Use lowercase letters, digits and hyphens. Start with a letter or digit and use at most 64 bytes.",
+  );
 });
 
 it("creates roles in dev and changes state from the list and detail", async () => {

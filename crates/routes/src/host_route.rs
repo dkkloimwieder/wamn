@@ -258,6 +258,8 @@ const USER_WRITE_INCOMPLETE_TEXT: &str =
     "The membership changed. Retry the same request to finish updating the login and applications.";
 const APP_WRITE_INCOMPLETE_TEXT: &str =
     "The application rows stopped at this environment. The completed environments are done.";
+const ROLE_WRITE_INCOMPLETE_TEXT: &str =
+    "Control could not read the project database login. Nothing changed.";
 const ADMIN_FIXED_TEXT: &str =
     "The built-in admin role always stays active and holds every operation.";
 const ROLE_NOT_FOUND_TEXT: &str = "This role does not exist.";
@@ -312,13 +314,13 @@ const INTEGRATION_REFUSALS: &[RefusalSource] = &[
 const PERMISSION_REFUSALS: &[RefusalSource] = &[PermissionDenied];
 
 const ROLE_LIST_REFUSALS: &[RefusalSource] = &[
-    TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+    TransactionInvariant("app_write_incomplete", Some(ROLE_WRITE_INCOMPLETE_TEXT)),
     MalformedInput("invalid_input", None),
     PermissionDenied,
 ];
 
 const ROLE_REFUSALS: &[RefusalSource] = &[
-    TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+    TransactionInvariant("app_write_incomplete", Some(ROLE_WRITE_INCOMPLETE_TEXT)),
     TransactionInvariant("admin_fixed", Some(ADMIN_FIXED_TEXT)),
     MalformedInput("invalid_input", None),
     PermissionDenied,
@@ -559,7 +561,12 @@ host_routes! {
         ROLE_LIST_REFUSALS;
     RoleCreate(ROLE_CREATE, PermissionListRequest, RoleCreateResult):
         Control, "role.create", Command, "POST", ProjectAdmin,
-        ROLE_REFUSALS;
+        &[
+            TransactionInvariant("app_write_incomplete", Some(ROLE_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("admin_fixed", Some(ADMIN_FIXED_TEXT)),
+            MalformedInput("invalid_input", Some("Use lowercase letters, digits and hyphens. Start with a letter or digit and use at most 64 bytes.")),
+            PermissionDenied,
+        ];
     RoleDeactivate(ROLE_DEACTIVATE, PermissionListRequest, RoleDeactivateResult):
         Control, "role.deactivate", Command, "POST", ProjectAdmin,
         ROLE_REFUSALS;
@@ -570,7 +577,7 @@ host_routes! {
         Control, "permission.list", Get, "GET", ProjectAdmin,
         &[
             TransactionInvariant("app_operations_unavailable", Some("The environment workloads or their app configurations could not be read.")),
-            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("app_write_incomplete", Some(ROLE_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("role_not_found", Some(ROLE_NOT_FOUND_TEXT)),
@@ -578,7 +585,7 @@ host_routes! {
     PermissionGrant(PERMISSION_GRANT, PermissionGrantRequest, PermissionGrantResult):
         Control, "permission.grant", Command, "POST", ProjectAdmin,
         &[
-            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("app_write_incomplete", Some(ROLE_WRITE_INCOMPLETE_TEXT)),
             TransactionInvariant("admin_fixed", Some(ADMIN_FIXED_TEXT)),
             MalformedInput("invalid_input", None),
             TransactionInvariant(
@@ -592,7 +599,7 @@ host_routes! {
         Control, "permission.revoke", Command, "POST", ProjectAdmin,
         &[
             TransactionInvariant("admin_fixed", Some(ADMIN_FIXED_TEXT)),
-            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("app_write_incomplete", Some(ROLE_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant(
@@ -605,7 +612,7 @@ host_routes! {
         Control, "user_role.grant", Command, "POST", ProjectAdmin,
         &[
             TransactionInvariant("admin_covered", Some(ADMIN_COVERED_TEXT)),
-            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("app_write_incomplete", Some(ROLE_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("role_not_found", Some(ROLE_MISSING_OR_INACTIVE_TEXT)),
@@ -614,7 +621,7 @@ host_routes! {
     UserRoleRevoke(USER_ROLE_REVOKE, UserRoleGrantRequest, UserRoleRevokeResult):
         Control, "user_role.revoke", Command, "POST", ProjectAdmin,
         &[
-            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("app_write_incomplete", Some(ROLE_WRITE_INCOMPLETE_TEXT)),
             TransactionInvariant(
                 "admin_covered",
                 Some(
