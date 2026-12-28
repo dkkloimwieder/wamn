@@ -263,7 +263,9 @@ An active member can hold no project access, a membership of environments, appli
 A valid account with no effective access is not an authentication error.
 
 An org admin administers every environment, project and application in the org.
-A project admin administers the applications and connections of that project.
+Each `project-admin` grant names one org, one project and one environment. No project admin grant covers all environments.
+A project admin manages applications, connections, memberships and project admin grants in that project environment.
+A new environment starts with org admins only.
 The system stores each explicit grant in `identity.org_role` or `identity.project_role`.
 Projection records inherited administration as an `admin` assignment in each project environment database that the grant covers.
 First-owner setup projects the grant into each active project database with an applied configuration.

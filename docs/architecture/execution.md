@@ -151,32 +151,37 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `workflow.list` | Application admin. Lists workflow versions for the application. |
 | `workflow.run` | Application admin. Takes `workflow_id`, `run_as`, `input_json` and `idempotency_key`. Admits a durable run and returns `run_id`. |
 | `wamn-control:connection/authorize@0.10.0` | ProjectAdmin authority. Takes `project`, `env`, and `name`. Returns `authorization_url` for an authorization code connection. |
-| `wamn-control:control/mine@0.10.0` | `org_admin`, and projects reached by the current org or project grants. `project_admin` marks authority over the whole project. |
+| `wamn-control:control/mine@0.10.0` | Takes optional `limit` and `cursor`. Returns `org_admin` and `projects`. Each entry has `project` and `admin_envs`, the active environments that the caller administers. An org admin sees all active environments. Other callers see only projects with at least one such environment. |
 | `wamn-control:app/mine@0.10.0` | Lists browser apps the caller can open in every active environment and returns the current eligible default. |
 | `wamn-control:app/default@0.10.0` | Sets or clears the caller's default app. The choice must be in the caller's list. [HTTP contract](control.md) |
 | `wamn-control:user/list@0.10.0` | Each member has `principal_id`, `email`, `display_name`, the org membership `status`, the global `principal_status` and `org_admin`. Org admins and project admins in the org can read it. |
-| `wamn-control:user/access@0.10.0` | Takes `principal_id`. Returns the user and their access in the projects that the caller can administer. |
+| `wamn-control:user/access@0.10.0` | Takes `principal_id` and optional `project`. Returns `user`, `projects` and `restarted`. Each project has `project`, `state` and `envs`. Each environment has `name`, `state`, `member` and `admin`. |
 | `wamn-control:user/create@0.10.0` | Takes `email` and `display_name`. Creates or reuses a user and activates its org membership without sending mail. Answers `principal_id` and `enrolled`. |
-| `wamn-control:user/invite@0.10.0` | Takes `email`, `display_name` and the optional `org_admin`, `project_admins` and `memberships` (`project`, `env`). Answers `principal_id`, `enrolled` and `invited`. |
+| `wamn-control:user/invite@0.10.0` | Takes `email`, `display_name` and optional `org_admin`, `project_admins` and `memberships`. Both lists contain `{project, env}` entries. Returns `principal_id`, `enrolled` and `invited`. |
 | `wamn-control:user/activate@0.10.0` | Takes `principal_id` and reactivates the existing membership and enables sign-in. It restores no grants or revoked logins. |
 | `wamn-control:user/deactivate@0.10.0` | Takes `principal_id`, removes the member's environment memberships, project roles and org roles in the org, then makes the membership inactive. Identity turns off the login if no active membership remains. |
 | `wamn-control:project/list@0.10.0` | Lists the org's projects as `{name, active}`. `active` is a boolean. |
 | `wamn-control:org-admin/grant@0.10.0` | Takes `principal_id` of an active member and writes only the explicit `org-admin` grant. Authorization derives access below it. |
 | `wamn-control:org-admin/revoke@0.10.0` | Takes `principal_id` and removes only `org-admin`. Other explicit grants stay. |
-| `wamn-control:env/list@0.10.0` | Takes `project`. Answers `envs`: environments of the project as `{name, state}`. |
+| `wamn-control:env/list@0.10.0` | Takes `project`. Returns `envs` with `{name, state}` for each environment that the caller administers. |
 | `wamn-control:env/status@0.10.0` | Answers the shared host rollout, workload conditions, package digests, and revisions for one project of an environment. Adds nullable counts `users_with_role`, `roles`, and `memberships`. |
-| `wamn-control:log/read@0.10.0` | Granted authority, on the management origin only. An org admin, the admin of the named project, or a caller with current access to the named project environment and an active role with this operation there reads. Takes `project`, `env`, `app`, `start`, `end`, `lowest`, optional `connection_id`, `run` and `trace_id`, and `row_limit`. Answers `rows` and an optional `incomplete` reason. [Operations](../operations/deployment.md#read-application-logs) |
-| `wamn-control:connection/test@0.10.0` | Requires project-admin authority. Takes `project`, `env`, integration `name`, candidate `parameters`, optional `credential`, and optional `version`. Answers `{ok: true}` or `{ok: false, error}`. Writes nothing and stops after ten seconds. |
+| `wamn-control:log/read@0.10.0` | Granted authority, on the management origin only. Org admins and project admins of the named environment can read logs. Other callers need current access to that project environment and an active role with this permission there. Takes `project`, `env`, `app`, `start`, `end`, `lowest`, optional `connection_id`, `run` and `trace_id`, and `row_limit`. Answers `rows` and an optional `incomplete` reason. [Operations](../operations/deployment.md#read-application-logs) |
+| `wamn-control:connection/copy@0.10.0` | Takes `project`, `name`, `source_env` and destination `env`. The caller must administer both environments. Returns the destination connection summary (see below). |
+| `wamn-control:connection/test@0.10.0` | The caller must administer the named project environment. Takes `project`, `env`, integration `name`, candidate `parameters`, optional `credential`, and optional `version`. Answers `{ok: true}` or `{ok: false, error}`. Writes nothing and stops after ten seconds. |
 | `wamn-control:project/create@0.10.0` | Creates a project with no environment. An invalid project name returns `invalid_input` with `detail.field` set to `project`. |
-| `wamn-control:member/list@0.10.0` | Takes `project` and an optional `env`. Answers `members`: each user with a membership or `project-admin` in the project, with `principal_id`, `email`, `display_name`, `org_admin`, `project_admin` and `envs`. |
+| `wamn-control:member/list@0.10.0` | Takes `project` and optional `env`. Returns `members`. Each entry has `principal_id`, `email`, `display_name`, `org_admin`, `admin_envs` and `envs`. |
 | `wamn-control:member/grant@0.10.0` | Takes `project`, `env` and `principal_id` of an active member, and writes the membership of that environment. |
 | `wamn-control:member/revoke@0.10.0` | Takes `project`, `env` and `principal_id`, and removes the membership of that environment. It refuses while org or project administration covers the membership. |
-| `wamn-control:project-admin/grant@0.10.0` | Takes `project` and `principal_id` of an active member, and writes only the explicit `project-admin` grant. |
-| `wamn-control:project-admin/revoke@0.10.0` | Takes `project` and `principal_id`, and removes `project-admin` in the project. It refuses while the user holds `org-admin`. Memberships stay. |
+| `wamn-control:project-admin/grant@0.10.0` | Takes `project`, `env` and `principal_id`. Grants `project-admin` to an active member in that environment. Returns `principal_id`, `project`, `env` and `project_admin` (`true`). |
+| `wamn-control:project-admin/revoke@0.10.0` | Takes `project`, `env` and `principal_id`. Removes only that grant. Memberships stay. Control refuses the request if the user holds `org-admin`. Returns `principal_id`, `project`, `env` and `project_admin` (`false`). |
 | `wamn-control:env/activate@0.10.0` | Takes `project` and `env`, and makes the environment active. Answers `project`, `env` and `status`. |
 | `wamn-control:env/deactivate@0.10.0` | Takes `project` and `env`, and makes the environment inactive. Answers `project`, `env` and `status`. |
 | `wamn-control:project/activate@0.10.0` | Takes `project` and sets its active flag. Answers `project` and `status`. |
 | `wamn-control:project/deactivate@0.10.0` | Takes `project` and clears its active flag. Answers `project` and `status`. |
+
+The [connection summary](../../crates/routes/src/host_wire.rs) from `connection.copy` identifies the destination with `id`, `name`, `org`, `project` and `env`.
+It includes `integration_type`, `auth_type`, `external_system_id`, `target_id`, `authority`, `active_generation`, `service_principal_id`, `status` and `parameters`.
+It also includes `log_level`, `log_payload`, `credential_created_at`, `credential_created_by`, `refresh_status`, `expires_at`, `versions` and `deprecated_fields`.
 
 `env.status` also answers three nullable `int32` members.
 `users_with_role` counts each `platform."user"` row of type `user` with at least one active role.
@@ -196,7 +201,7 @@ An application route runs under the administration credential, in a host-owned R
 A host-run write stamps that sealed operation id in its history entries.
 A role or permission write first takes the project lock that `wamn` and release reconciliation take.
 The writes are the functions of [`wamn_authentication::administration`](../../crates/authentication/src/administration.rs), which the role verbs of `wamn` also call.
-`user_role.grant` and `user_role.revoke` refuse direct changes to `admin`. Control projects that role from org and project grants.
+`user_role.grant` and `user_role.revoke` refuse direct changes to `admin`. Control assigns that role to org admins in every project environment and to project admins only in the environments that their grants name.
 `permission.grant` writes one permission row. A row the serving release does not serve grants nothing.
 An application refusal is a declared error of its route, with `field` in its detail: `admin_fixed`, `invalid_input`, `role_not_found`, `operation_not_served`, `operation_not_grantable`, `permission_not_held`, `user_not_found` or `admin_covered`.
 The [application route contracts](../../crates/routes/src/host_route.rs) define the request and result schemas.
@@ -207,11 +212,14 @@ An explicit null or a wrong JSON type returns HTTP 400 `schema-invalid`. A reque
 Each answer adds nullable `next_cursor` and `total` members. `control.mine` repeats `org_admin` on every page.
 `total` is the full count only when a first page exhausts the set, or a whole-result request reads everything.
 Later pages return null totals, even on the last page. No list runs a count query.
-`member.list` also accepts an optional `env` member. With it, the answer keeps only the users with a membership in that environment of the project, and each row's `envs` names only that environment.
-The query applies the filter before the keyset and the limit. An unknown environment returns an empty list. An explicit null returns HTTP 400 `schema-invalid` at `/0/env`. A blank name returns `invalid_input` with `detail.field` set to `env`.
+`member.list` shows only users with access to at least one environment that the caller administers.
+For each user, `envs` lists those environments and `admin_envs` lists the ones that the user administers.
+If the caller supplies `env`, control restricts both lists and the users to that environment.
+The query applies the filter before the keyset and the limit. An org admin gets an empty list for an unknown environment. An explicit null returns HTTP 400 `schema-invalid` at `/0/env`. A blank name returns `invalid_input` with `detail.field` set to `env`.
 
 `user.access` reads one user and the projects the caller can administer. The optional `project` restricts the result to one project.
-Each active project includes its environments and the user's effective membership in each one.
+Each active project includes only the environments that the caller administers.
+For the selected user, `member` indicates effective access and `admin` includes administration through `org-admin`.
 An org admin can see inactive projects with empty environment lists.
 If the user does not belong to the org, the result contains a null user and an empty project list.
 
@@ -230,9 +238,19 @@ An org member can read this summary. The console shows administrative pages only
 
 Application hostnames serve control routes with `Member` authority for the landing page. App discovery uses current project access in each environment.
 Org administration routes need a current `org-admin` row of the caller in the token's org. They answer 403 `permission-denied` without it.
-A project route needs that row, or a current `project-admin` row of the caller in the project that the request names.
-A write runs in one transaction on a second `control` login, which holds one write at a time.
-The transaction sets the caller and sealed operation id in its [caller settings](data-access.md#actors), then checks the role again.
+An org admin can administer every project environment in the org.
+Other callers need a current `project-admin` grant for the named project and environment on each `ProjectAdmin` route.
+Control rejects a missing or invalid `env`. For `connection.copy`, control checks both `source_env` and `env`.
+Membership and project admin changes require administration in the environment of the grant.
+
+For `env.list`, `integration_type.list` and `member.list` without `env`, a project admin must administer at least one environment of the named project.
+With `env`, `member.list` requires administration in that environment.
+For `user.list` and `user.access`, one environment of any project in the org suffices.
+
+Control checks the caller's authority before the command.
+Control opens a system transaction on a second `control` login, which holds one write at a time.
+The transaction sets the caller and sealed operation id in its [caller settings](data-access.md#actors), then checks the same authority for the same targets again.
+For connection, service, token and device writes, control commits this second check before opening the project database transaction.
 Membership and administration writes use [`wamn_identity::identity::org`](../../crates/identity/src/identity/org.rs).
 [`wamn_env::env_org`](../../crates/env/src/env_org.rs) owns project creation, environment enumeration, and environment status writes.
 A refusal is a declared error of its route, with the input member it names in `field`: `invalid_input`, `project_not_found`, `env_not_found`, `user_not_active`, `user_not_found`, `admin_covered` or `user_refused`.
@@ -1439,7 +1457,7 @@ Its [package](../../web/platform_ui/package.json) uses wfe components, forms, an
 The [shell](../../web/platform_ui/src/shell.tsx) reuses `web/runtime` for the cookie session and transport.
 The console supplies its route table, grouped into sections.
 Each screen, route, and action names its operation through a generated route constant.
-The shell reads `control.mine` and filters screens and actions by the user's org and project access.
+The shell reads `control.mine` and filters screens and actions by the user's org role and the environments that the user administers in each project.
 This filtering controls presentation. The server remains the authority for each request.
 
 The [address owner](../../web/platform_ui/src/address.ts) keeps the audience in the first path segment and the record keys in later segments.

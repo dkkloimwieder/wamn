@@ -127,7 +127,7 @@ When configured, the edge reads the token before each send. Only the file owner 
 
 ## Connect to the platform
 
-As a project admin, select the environment file and an existing private output directory.
+As an org admin or a project admin of the target environment, select the environment file and an existing private output directory.
 Use the device name from your installation. Repeat `--role` for each application role.
 
 ```bash
@@ -158,7 +158,7 @@ Each stored topic message keeps its original device and project. With a differen
 Each refusal counts as an attempt. After `max_attempts`, the message stays in the store as failed. Messages for the current device can still go out.
 Restore the original login and restart the edge. Waiting messages go out automatically. [Retry failed messages](#manage-stored-requests) with that login. Each message keeps its message ID.
 
-To grant or remove access without rotating credentials, run the appropriate command as a project admin.
+To grant or remove access without rotating credentials, run the appropriate command as an admin of the device’s project environment.
 The change applies on the next call without a deploy. Remove grants before reusing an app name.
 
 ```bash
@@ -208,7 +208,7 @@ Three permissions control a call.
 | Permission | Who sets it | What to set |
 | --- | --- | --- |
 | May this user print? | App admin | Give the user a role in the calling app that allows printing. |
-| May this app use this device? | Project admin | [Allow the app](#connect-to-the-platform) with `wamn edge-device allow-app` in the same project and environment. |
+| May this app use this device? | Admin of the project environment | [Allow the app](#connect-to-the-platform) with `wamn edge-device allow-app` in the same project and environment. |
 | May the platform run this operation on the device? | Device operator | Set `platform.role` to a role that grants the operation in the bundle's `grants.json`. Restart the edge. Without this setting the edge receives no calls. |
 
 If the role is missing from `grants.json`, the edge logs one error naming the role, starts and continues to send readings.
