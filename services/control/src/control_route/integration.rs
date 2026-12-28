@@ -77,7 +77,17 @@ impl ControlRoutes<'_> {
         let operation = attachment.route.operation;
         let target = administration::request_target(operation, payload)?;
         let mut authorized = self
-            .begin_in(&mut writer, attachment, caller, Some(&target.project))
+            .begin_in(
+                &mut writer,
+                attachment,
+                caller,
+                match &target.env {
+                    Some(env) => {
+                        super::Admission::Envs(&target.project, env, target.source_env.as_ref())
+                    }
+                    None => super::Admission::Any(&target.project),
+                },
+            )
             .await?;
         if operation == HostOperation::IntegrationTypeList {
             let result = configure_integration_type(

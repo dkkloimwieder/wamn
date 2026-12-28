@@ -115,12 +115,12 @@ function OperationControls(props: ScreenProps) {
     setBusy(false);
   };
   return (
-    <Show when={Object.values(actions).some((entry) => props.holds(entry.route.operation, config.project))}>
+    <Show when={Object.values(actions).some((entry) => props.holds(entry.route.operation, config.project, config.env))}>
       <DashboardPanel role="region" aria-label="Deployment controls" title="Application and schema operations">
         <FormActions align="start">
           <For each={Object.entries(actions)}>
             {([key, entry]) => (
-              <Show when={props.holds(entry.route.operation, config.project)}>
+              <Show when={props.holds(entry.route.operation, config.project, config.env)}>
                 <Button disabled={busy()} onClick={() => setAction(key as keyof typeof actions)}>
                   {entry.label}
                 </Button>
@@ -142,7 +142,12 @@ function OperationControls(props: ScreenProps) {
             const releaseField = needsRelease ? controlFields[selected].release : undefined;
             const requiresRelease = selected === "deploy" || selected === "apply";
             const start = async (snapshot: typeof defaults) => {
-              if (busy() || controller.signal.aborted || !props.holds(entry.route.operation, config.project)) return;
+              if (
+                busy() ||
+                controller.signal.aborted ||
+                !props.holds(entry.route.operation, config.project, config.env)
+              )
+                return;
               setBusy(true);
               setTrouble(undefined);
               setJob(undefined);

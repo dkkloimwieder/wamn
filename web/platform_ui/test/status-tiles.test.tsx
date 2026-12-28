@@ -141,9 +141,9 @@ describe("Control splash", () => {
           controlMine={{
             org_admin: orgAdmin,
             projects: [
-              { project: "widgets", project_admin: true },
-              { project: "gadgets", project_admin: true },
-              { project: "unheld", project_admin: false },
+              { project: "widgets", admin_envs: ["dev", "prod"] },
+              { project: "gadgets", admin_envs: ["dev", "prod"] },
+              { project: "unheld", admin_envs: [] },
             ],
           }}
           params={{ aud: CONTROL }}

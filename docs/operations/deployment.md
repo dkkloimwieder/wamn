@@ -327,7 +327,7 @@ On GCS, control uses its pod credentials and reads no key file. The GCS check is
 
 ### Read application logs
 
-An org admin, the admin of the project, or a user with the `log.read` permission in the project environment reads the logs of one application with `wamn logs read`.
+An org admin, a project admin of the named environment, or a user with the `log.read` permission in the project environment reads the logs of one application with `wamn logs read`.
 The command prints one JSON object for each event.
 
 ```bash
@@ -533,6 +533,11 @@ A flat list that mixes span and span event contexts silently skips spans without
 Kubernetes and its operators own running resources. Helm owns release revisions.
 WAMN stores no generic installation-completion ConfigMaps and has no numbered resume steps.
 SQLx records the system migrations that ran. Every apply runs pending migrations and reapplies system grants. [Apply order](#platform-database-initialization)
+
+On upgrade, [migration 0013](../../deploy/sql/system/0013_project_admin_env.sql) replaces each project admin grant with one grant per active deployment of that project.
+A project with no active environment keeps no grant. The migration preserves existing access without recording a loss.
+Only org admins administer environments that you create later.
+
 If migration history is missing from an existing database, restore its matching backup.
 Before you reopen control or resume application traffic, restore [authority versions in the project databases](backup-and-recovery.md#recover-authority-after-a-system-database-restore).
 Rebuild old bootstrap databases on kind and in development. [Cleanup](#cleanup)
@@ -858,7 +863,7 @@ Sign in as an org administrator to apply the environment.
 
 The native control service starts application operations as Kubernetes Jobs.
 A Job runs one command to completion.
-These routes require a password session and administrator authority for the requested project.
+These routes require a password session and administrator authority for the requested project and environment.
 The host supplies the organization.
 Every request supplies `project` and `env`.
 POST requests put those members under `value`.
@@ -1331,7 +1336,7 @@ Use an explicitly selected cluster, namespace, and environment for the commands 
 
 ### Project integrations and environment connections
 
-[Sign in with the CLI](#sign-in-with-the-cli) as a project administrator for the org.
+[Sign in with the CLI](#sign-in-with-the-cli) as an org admin or a project admin of at least one environment of the project.
 
 To list the platform integration types, save `{"project":"fixture"}` in `/private/project.json`.
 Run `wamn integration-type list --file /private/project.json`.
@@ -1426,7 +1431,7 @@ Copy the project, environment, name, and parameters into `/private/connection-te
 wamn connection test --file /private/connection-test.json
 ```
 
-The command uses project administrator authority and answers `{"ok":true}` or `{"ok":false,"error":"..."}`.
+You must administer the named project environment. The command answers `{"ok":true}` or `{"ok":false,"error":"..."}`.
 It writes no connection generation or credential and stops after ten seconds.
 For the kind object store, it reports `storage health failed`.
 The control probe requires HTTPS and applies the cloud address rule, which refuses private addresses.
@@ -1479,9 +1484,15 @@ wamn connection authorize --file /private/target.json
 Open the returned `authorization_url` within ten minutes.
 The provider returns to `GET /oauth/callback` on the control host.
 A success page means that the connection can serve calls.
-Until then, calls return `unauthorized`.
+Without an authorized token, calls return `unauthorized`.
 The callback needs no session. Control checks the state signature before it reads the pending authorization.
-The pending row permits one exchange before expiry.
+Control checks the initiating user's admin rights before it claims the lease and again just before it saves the token.
+The user must still administer the project environment or the org.
+Loss of access returns `connection or authorization state unavailable` and records a refusal.
+If the system database fails or times out during either check, the callback fails.
+Control records the failure if the project database accepts it.
+In both cases the current token and pending authorization stay unchanged.
+A successful callback consumes the pending authorization.
 
 A failed provider exchange leaves the state available for another attempt.
 A replay, an expired state, or a generation change returns an error page.
@@ -1494,7 +1505,7 @@ Control removes a retired value after its replacement generation is five minutes
 Connection responses and CLI output include credential creation metadata.
 The first project migration creates the tables for connection credentials.
 
-The control routes use project administrator authority.
+You must administer the named project environment. To copy a connection, you must administer both the source and destination environments.
 The `external_system.*` and `connection.*` routes manage those records.
 The CLI sends each request to control with the session token.
 Each verb reads its JSON request from `--file`.
@@ -1707,7 +1718,7 @@ wamn grant-role --app-url "$WAMN_APP_URL" \
 ```
 
 The verbs refuse direct assignment or removal of `admin`.
-Grant or revoke system project-admin or org-admin to change application administration.
+Grant or revoke `project-admin` for one project environment or `org-admin` for the entire org.
 Control records `admin` in each project environment that the grant covers.
 Revoking the last grant that covers the user removes that assignment.
 The target needs an existing application user or service row.
@@ -1717,9 +1728,22 @@ Create an API service and its PAT through control with `wamn create-api-service`
 
 ### Project environment membership
 
-[Sign in with the CLI](#sign-in-with-the-cli) as a project administrator for the org in the environment file.
+[Sign in with the CLI](#sign-in-with-the-cli) as an org admin or a project admin of the target environment.
 Set `PRINCIPAL_ID` to the UUID of an active member of the organization.
 Replace `fixture` and `env.yaml` with the target project and environment file.
+
+To grant administration in that project environment, run this command.
+
+```bash
+wamn grant-project-admin --project fixture --env env.yaml --principal-id "$PRINCIPAL_ID"
+```
+
+To revoke that grant and keep explicit memberships, run this command.
+
+```bash
+wamn revoke-project-admin --project fixture --env env.yaml --principal-id "$PRINCIPAL_ID"
+```
+
 To grant membership, run this command.
 
 ```bash

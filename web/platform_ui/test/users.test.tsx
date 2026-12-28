@@ -199,12 +199,54 @@ describe("Users decisions", () => {
 });
 
 describe("User decisions", () => {
+  it("grants and revokes only dev admin from user project access", async () => {
+    const writes: unknown[] = [];
+    let admin = false;
+    const fetch: typeof globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url), "http://fixture").pathname;
+      if (path.endsWith(user.access.route.template))
+        return userAccess(invitedUser, [
+          {
+            project: "widgets",
+            state: "active",
+            envs: [
+              { name: "dev", state: "active", member: false, admin },
+              { name: "prod", state: "active", member: true, admin: true },
+            ],
+          },
+        ]);
+      const [request] = JSON.parse(String(init?.body));
+      writes.push({ path, value: request.value });
+      admin = path.endsWith("/grant");
+      return completed({ ...request.value, project_admin: admin }, request.request_id);
+    };
+    renderControl(`users/${principalId}/projects/widgets`, userSections, fetch, {
+      org_admin: false,
+      projects: [{ project: "widgets", admin_envs: ["dev"] }],
+    });
+    const table = within(await screen.findByRole("table", { name: "Memberships" }));
+    await table.findByRole("link", { name: "dev" });
+    expect(table.queryByRole("link", { name: "prod" })).toBeNull();
+    expect(table.queryByRole("button", { name: "Revoke membership" })).toBeNull();
+    expect(table.queryByRole("button", { name: "Revoke project admin" })).toBeNull();
+    fireEvent.click(table.getByRole("button", { name: "Grant project admin" }));
+    const revoke = await table.findByRole<HTMLButtonElement>("button", { name: "Revoke project admin" });
+    await waitFor(() => expect(revoke.disabled).toBe(false));
+    fireEvent.click(revoke);
+    await table.findByRole("button", { name: "Grant project admin" });
+    const value = { project: "widgets", env: "dev", principal_id: principalId };
+    expect(writes).toEqual([
+      { path: "/wamn_control/project_admin/grant", value },
+      { path: "/wamn_control/project_admin/revoke", value },
+    ]);
+  });
+
   it.each([true, false])("uses current project grants (org admin at sign-in: %s)", async (orgAdmin) => {
     const writes: unknown[] = [];
     const reads: string[] = [];
     const project = "widgets";
     const previousProject = "old-project";
-    const mine = { org_admin: orgAdmin, projects: [{ project: previousProject, project_admin: true }] };
+    const mine = { org_admin: orgAdmin, projects: [{ project: previousProject, admin_envs: ["dev"] }] };
     let revoked = false;
     const fetch: typeof globalThis.fetch = async (url, init) => {
       const { pathname: path, searchParams } = new URL(String(url), "http://localhost");
@@ -222,8 +264,7 @@ describe("User decisions", () => {
             {
               project: mine.org_admin ? previousProject : project,
               state: "active",
-              project_admin: false,
-              envs: [{ name: "dev", state: "active", member: writes.length > 0 }],
+              envs: [{ name: "dev", state: "active", admin: false, member: writes.length > 0 }],
             },
           ],
           mine.org_admin ? "next" : null,
@@ -244,8 +285,8 @@ describe("User decisions", () => {
     }
     mine.org_admin = false;
     mine.projects = [
-      { project, project_admin: true },
-      { project: previousProject, project_admin: false },
+      { project, admin_envs: ["dev"] },
+      { project: previousProject, admin_envs: [] },
     ];
     if (orgAdmin) fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     else fireEvent.click(screen.getByRole("link", { name: "Project access" }));
@@ -296,14 +337,12 @@ describe("User decisions", () => {
           {
             project: "gadgets",
             state: "active",
-            project_admin: false,
-            envs: [{ name: "preview", state: "active", member: true }],
+            envs: [{ name: "preview", state: "active", admin: false, member: true }],
           },
           {
             project: "widgets",
             state: "active",
-            project_admin: projectAdmin,
-            envs: [{ name: "dev", state: "active", member: envs.includes("dev") }],
+            envs: [{ name: "dev", state: "active", admin: projectAdmin, member: envs.includes("dev") }],
           },
         ];
         const project = searchParams.get("project");
@@ -337,7 +376,8 @@ describe("User decisions", () => {
     expect(row.getByRole("cell", { name: invitedUser.display_name })).toBeTruthy();
     expect(row.getByRole("cell", { name: invitedUser.email })).toBeTruthy();
     expect(row.getByRole("img", { name: principalId }).getAttribute("title")).toBe(principalId);
-    expect(row.getAllByRole("img", { name: "No" })).toHaveLength(2);
+    expect(row.getByRole("img", { name: "No" })).toBeTruthy();
+    expect(row.getByRole("cell", { name: "0" })).toBeTruthy();
     expect(calls.slice(before)).toEqual([user.access.route.template]);
     fireEvent.click(within(table).getByRole("link", { name: "widgets" }));
     await screen.findByRole("table", { name: "Memberships" });
@@ -371,11 +411,9 @@ describe("User decisions", () => {
       expect(observed).toHaveProperty(["0", "value", "project"], "widgets");
       expect(observed).toHaveProperty(["0", "value", "env"], "dev");
       expect(observed).toHaveProperty(["1", "path"], "/wamn_control/project_admin/grant");
-      expect(observed).toHaveProperty(["1", "value", "principal_id"], principalId);
-      expect(observed).toHaveProperty(["1", "value", "project"], "widgets");
+      expect(observed[1]?.value).toEqual({ principal_id: principalId, project: "widgets", env: "dev" });
       expect(observed).toHaveProperty(["2", "path"], "/wamn_control/project_admin/revoke");
-      expect(observed).toHaveProperty(["2", "value", "principal_id"], principalId);
-      expect(observed).toHaveProperty(["2", "value", "project"], "widgets");
+      expect(observed[2]?.value).toEqual({ principal_id: principalId, project: "widgets", env: "dev" });
       expect(observed).toHaveProperty(["3", "path"], "/wamn_control/member/revoke");
       expect(observed).toHaveProperty(["3", "value", "principal_id"], principalId);
       expect(observed).toHaveProperty(["3", "value", "project"], "widgets");

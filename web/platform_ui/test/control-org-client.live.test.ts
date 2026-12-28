@@ -87,13 +87,13 @@ describe.skipIf(baseUrl === undefined)("control requests for org and project rou
       expect(observed).toHaveProperty(["detail", "detail", "field"], "env");
     }
     {
-      const observed = await projectAdmin.grant(transport, [{ project: "nowhere", principal_id: annId }]);
+      const observed = await projectAdmin.grant(transport, [{ project: "nowhere", env: "dev", principal_id: annId }]);
       expect(observed).toHaveProperty(["status"], "refused");
       expect(observed).toHaveProperty(["code"], "project_not_found");
       expect(observed).toHaveProperty(["detail", "detail", "field"], "project");
     }
     {
-      const observed = await projectAdmin.revoke(transport, [{ project: "billing", principal_id: bossId }]);
+      const observed = await projectAdmin.revoke(transport, [{ project: "billing", env: "dev", principal_id: bossId }]);
       expect(observed).toHaveProperty(["status"], "refused");
       expect(observed).toHaveProperty(["code"], "admin_covered");
       expect(observed).toHaveProperty(["detail", "detail", "field"], "principal_id");

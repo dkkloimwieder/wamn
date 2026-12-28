@@ -75,7 +75,7 @@ It releases the database connection before sending the NATS request. The calling
 
 The project database retains an immutable history in `platform.connection_event`.
 The platform login can append events and read the history and its lookup tables.
-Project administrators read the history through `connection.events`.
+Admins of the project environment read the history through `connection.events`.
 An event contains connection and actor IDs, generation, time, a type code, and an outcome code.
 The actor ID references `platform."user"(id)`.
 
@@ -360,7 +360,11 @@ The host owns begin, commit, rollback, and connection cleanup.
 An error, trap, cancellation, or deadline destroys unfinished transaction state before another request can acquire the connection.
 Queue lease renewal keeps a connection guard from the start of its transaction through commit or rollback.
 Shutdown cancellation destroys that connection, so the pool cannot retain its open transaction or row locks.
-OAuth refresh and the authorization callback commit a lease in the project token row and release the database connection before network I/O. A separate transaction verifies the claim and commits the token and event together.
+OAuth refresh and the authorization callback commit a lease in the project token row and release the database connection before provider I/O.
+The callback checks the initiating user's admin rights in the system database before the claim and again just before publication.
+Both checks run outside project transactions. Loss of admin rights causes a refusal. A database error or timeout fails the check.
+Neither outcome publishes a token.
+A separate transaction verifies the claim and commits the token and event together.
 Serialization and deadlock errors reach the caller without an automatic transaction retry.
 
 ### Application SQL trust
@@ -1327,6 +1331,22 @@ Only `env.refresh` on an active environment sets the digests. It records both di
 Each column accepts `sha256:` followed by 64 lowercase hexadecimal digits.
 The environment history trigger includes the columns in its JSON row images.
 
+Each row in `identity.project_role` grants `project-admin` in one project environment.
+The primary key is `(principal_id, org, env, project, role)`.
+The foreign key `(org, env, project)` references `registry.project_env`.
+The trigger `identity.require_active_project_env` requires an active deployment for a new grant.
+The `login_org` policy applies the same limits as on `identity.project_env_membership`.
+It limits control and apply logins to their org. It also limits each `wamn_apply_env_` login to its environment.
+Inserts and updates require a caller identity.
+
+`wamn_control` can read, insert, update and delete grants. `wamn_apply` can read and delete them.
+`wamn_system_reader` can read the rows. `wamn_identity_issuer` can read the five key columns.
+The functions `identity.user_project_admin`, `identity.project_admin_grant` and `identity.is_project_admin` take the principal, org, environment and project in that order.
+
+Deactivation keeps the grants so that project admins can check `env.operation_status` and read retained logs through `log.read`.
+When provisioning reactivates a deployment, it first deletes that deployment's grants in the same transaction.
+Applying an active deployment again keeps its grants.
+
 The system database (`wamn_system`) stamps its identity authority relations.
 These relations are `identity.principal`, `identity.org_membership`, `identity.org_role`, `identity.project_role`, and `identity.project_env_membership`.
 Each relation carries the four stamp columns as `NOT NULL` with no default, and a static `wamn_record_history_stamp` trigger.
@@ -1397,7 +1417,7 @@ App deployment creates the `platform.number_sequence` row of each sequence that 
 `wamn env apply` runs the project migrations and writes the project platform rows.
 It writes or reactivates a user row for each eligible user with project environment membership or inherited administration.
 When the user loses access to that project environment, projection disables the retained row and removes its role assignments.
-`write_project_authority` uses the system admin grant to set or remove the user's `admin` assignment in `platform.user_role`.
+`write_project_authority` checks the org grant and the project grant for that environment to set or remove the user's `admin` assignment in `platform.user_role`.
 The system keeps the authority version for each principal and org after grants are removed.
 The project database records the applied version even when the user has no project row.
 The identity owner creates that user in `identity.principal`.

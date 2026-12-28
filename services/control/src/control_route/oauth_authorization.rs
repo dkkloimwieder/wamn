@@ -19,13 +19,24 @@ use wamn_connection::project_connections::{
 };
 use wamn_envelope::encryption::{Encrypted, Envelope};
 use wamn_http::{oauth, transport::HttpTransport};
-use wamn_registry::{EnvName, ProjectId};
+use wamn_identity_protocol::PrincipalId;
+use wamn_registry::{EnvName, OrgId, ProjectId};
 
 /// A refusal with a safe public reason. Sources never enter a callback page.
 pub struct Error {
     pub reason: String,
     source: Option<anyhow::Error>,
 }
+impl Error {
+    fn outcome(&self) -> EventOutcome {
+        if self.source.is_some() {
+            EventOutcome::Failed
+        } else {
+            EventOutcome::Refused
+        }
+    }
+}
+
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OAuthAuthorizationError")
@@ -49,6 +60,36 @@ fn refused(reason: impl Into<String>) -> Error {
         source: None,
     }
 }
+fn unavailable() -> Error {
+    refused("connection or authorization state unavailable")
+}
+
+async fn check_admin(
+    (control, org): (&sqlx::PgPool, &OrgId),
+    query: &VerifiedCallback,
+    principal: &PrincipalId,
+    deadline: Instant,
+) -> Result<(), Error> {
+    let check = async {
+        let mut database = control.acquire().await?;
+        wamn_identity::identity::control::is_project_admin(
+            &mut database,
+            principal,
+            org,
+            &query.project,
+            &query.env,
+        )
+        .await
+        .map_err(anyhow::Error::from)
+    };
+    let allowed = timeout_at(deadline, check)
+        .await
+        .map_err(anyhow::Error::from)
+        .flatten()
+        .map_err(|error| failed("administrator check failed", error))?;
+    if allowed { Ok(()) } else { Err(unavailable()) }
+}
+
 fn failed(reason: &'static str, source: impl Into<anyhow::Error>) -> Error {
     Error {
         reason: reason.into(),
@@ -179,16 +220,18 @@ impl Authorization {
     /// Exchange the code outside SQL using the connection's shared OAuth lease.
     pub async fn callback(
         &self,
+        system: (&sqlx::PgPool, &OrgId),
         login: &PgConnectOptions,
         mut database: PgConnection,
         envelope: &Envelope,
-        query: VerifiedCallback,
+        mut query: VerifiedCallback,
     ) -> Result<(), Error> {
         let state = &query.payload;
         let code = match query.error.as_deref() {
             Some(error) => Err(refused(format!("provider refused authorization: {error}"))),
             None => query
                 .code
+                .take()
                 .filter(|code| !code.is_empty())
                 .map(Zeroizing::new)
                 .ok_or_else(|| refused("missing authorization code")),
@@ -197,13 +240,14 @@ impl Authorization {
             .await
             .map_err(|error| failed("authorization state read failed", error))?;
         let Some((connection, generation, principal)) = pending else {
-            return Err(refused("connection or authorization state unavailable"));
+            return Err(unavailable());
         };
+        let principal = principal.into();
         let event = ConnectionEvent {
             connection,
             generation,
             event_type: EventType::OAuthCallback,
-            principal: Some(principal.into()),
+            principal: Some(principal),
         };
         let code = match code {
             Ok(code) => code,
@@ -225,6 +269,11 @@ impl Authorization {
                 return Err(error);
             }
         };
+        let deadline = Instant::now() + MAX_HOST_CALL_DURATION;
+        if let Err(error) = check_admin(system, &query, &principal, deadline).await {
+            record_refusal(&event, &mut database, error.outcome()).await;
+            return Err(error);
+        }
         let prepared = wait_for_callback_lease(login, database, state).await;
         let (database, context, authorization, lease) = match prepared {
             Ok(prepared) => prepared,
@@ -243,7 +292,16 @@ impl Authorization {
                 tracing::warn!(category = "timeout", "OAuth authorization exchange failed");
                 failed("authorization exchange timed out", error)
             })??;
-            publish_callback(login, state, &authorization, &event, &lease, &token).await
+            publish_callback(
+                system,
+                login,
+                &query,
+                &authorization,
+                &event,
+                &lease,
+                &token,
+            )
+            .await
         }
         .await;
         if let Err(error) = &result {
@@ -364,7 +422,7 @@ async fn claim_callback(
     let context = store::lock_connection(&mut tx, state)
         .await
         .map_err(|error| failed("connection unavailable", error))?
-        .ok_or_else(|| refused("connection or authorization state unavailable"))?;
+        .ok_or_else(unavailable)?;
     let authorization = store::lock(&mut tx, state)
         .await
         .map_err(|error| failed("authorization state read failed", error))?
@@ -388,14 +446,22 @@ async fn claim_callback(
 }
 
 async fn publish_callback(
+    system: (&sqlx::PgPool, &OrgId),
     login: &PgConnectOptions,
-    state: &str,
+    query: &VerifiedCallback,
     authorization: &store::LockedAuthorization,
     event: &ConnectionEvent,
     lease: &OAuthLease,
     token: &CallbackToken,
 ) -> Result<(), Error> {
     let mut database = callback_connection(login).await?;
+    check_admin(
+        system,
+        query,
+        &authorization.principal,
+        lease.work_deadline(),
+    )
+    .await?;
     let mut tx = database
         .begin()
         .await
@@ -425,7 +491,7 @@ async fn publish_callback(
     {
         return Err(refused("authorization lease expired"));
     }
-    if !store::delete(&mut tx, state)
+    if !store::delete(&mut tx, &query.payload)
         .await
         .map_err(|error| failed("authorization state delete failed", error))?
     {
@@ -446,11 +512,7 @@ async fn record_callback_failure(
     lease: Option<&OAuthLease>,
     error: &Error,
 ) {
-    let outcome = if error.source.is_some() {
-        EventOutcome::Failed
-    } else {
-        EventOutcome::Refused
-    };
+    let outcome = error.outcome();
     let record = async {
         let mut database = callback_connection(login).await?;
         if let Some(lease) = lease {

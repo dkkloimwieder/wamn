@@ -116,7 +116,7 @@ async fn exercise(
     host::control(
         org,
         "project_admin.grant",
-        json!({"project":env.triple.project,"principal_id":admin}),
+        json!({"project":env.triple.project,"env":env.triple.env,"principal_id":admin}),
     )
     .await?;
     let change = async |name: &str,

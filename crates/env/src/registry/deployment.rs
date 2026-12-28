@@ -114,6 +114,18 @@ pub(crate) async fn record(
     registration: &Registration<'_>,
 ) -> Result<InstanceSuffix, sqlx::Error> {
     let r = registration;
+    // A deactivated deployment retains its admins for operation status and stored logs.
+    sqlx::query(
+        "WITH previous AS (
+        SELECT active FROM registry.project_env WHERE org=$1 AND project=$2 AND env=$3 FOR UPDATE
+    ) DELETE FROM identity.project_role WHERE org=$1 AND project=$2 AND env=$3
+        AND EXISTS (SELECT FROM previous WHERE NOT active)",
+    )
+    .bind(r.triple.org.as_str())
+    .bind(r.triple.project.as_str())
+    .bind(r.triple.env.as_str())
+    .execute(&mut **transaction)
+    .await?;
     let suffix: String = sqlx::query_scalar(upsert_project_env_sql())
         .bind(r.triple.org.as_str())
         .bind(r.triple.project.as_str())

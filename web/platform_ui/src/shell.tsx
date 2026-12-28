@@ -44,7 +44,7 @@ export interface ShellProps extends Config {
   readonly controlSections?: readonly ShellSection[];
   readonly openApp?: (url: string) => void;
 }
-type Holds = (operation: string, project?: string) => boolean;
+type Holds = ReturnType<typeof controlHolds>;
 interface View {
   readonly holds: Holds;
   readonly sections: readonly ShellSection[];
@@ -54,8 +54,10 @@ interface View {
 async function controlView(transport: Transport, sections: readonly ShellSection[]): Promise<View> {
   const mine = value(await control.mine(transport, [{}]));
   if (!canAdministerControl(mine)) return { holds: () => false, sections: [] };
-  const projects = mine.projects.filter((entry) => entry.project_admin).map((entry) => entry.project);
   const holds = controlHolds(mine);
+  const projects = mine.projects
+    .filter((entry) => holds(member.list.route.operation, entry.project))
+    .map((entry) => entry.project);
   return {
     holds,
     controlMine: mine,

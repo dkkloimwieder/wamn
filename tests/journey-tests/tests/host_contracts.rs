@@ -381,7 +381,7 @@ common::journey! {
         let org = &env.org;
         let (principal, token) = member(org, &format!("member-{}@example.com", org.name)).await?;
         let call = || role_list_status(&env, &token);
-        let grant = || json!({"project": env.triple.project, "principal_id": principal});
+        let grant = || json!({"project": env.triple.project,"env":env.triple.env, "principal_id": principal});
 
         // A member with no grant is no principal of the application yet, so either refusal holds.
         let refused = |status| {

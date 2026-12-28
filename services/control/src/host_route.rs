@@ -137,6 +137,7 @@ impl HostRouteDelivery {
                     &mut transaction,
                     principal,
                     org,
+                    org_admin,
                     page.after(0)
                         .map(str::parse::<wamn_registry::ProjectId>)
                         .transpose()
@@ -147,23 +148,14 @@ impl HostRouteDelivery {
                 .await
                 .map_err(identity_refusal)?;
                 let (projects, next_cursor, total) =
-                    page.answer(projects, |project| json!([project]));
-                let mut rows = Vec::with_capacity(projects.len());
-                for project in projects {
-                    let project_admin = org_admin
-                        || wamn_identity::identity::control::is_project_admin(
-                            &mut transaction,
-                            principal,
-                            org,
-                            &project,
-                        )
-                        .await
-                        .map_err(identity_refusal)?;
-                    rows.push(ControlMineResultProject {
+                    page.answer(projects, |(project, _)| json!([project]));
+                let rows = projects
+                    .into_iter()
+                    .map(|(project, admin_envs)| ControlMineResultProject {
                         project: project.to_string(),
-                        project_admin,
-                    });
-                }
+                        admin_envs,
+                    })
+                    .collect();
                 let result = ControlMineResult {
                     org_admin,
                     projects: rows,

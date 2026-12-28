@@ -429,6 +429,7 @@ fn seeds(org: &Org<'_>, env: &str, command: Option<&str>) -> Vec<Seed> {
                 ("principal_id", principal),
                 ("org", name),
                 ("project", PROJECT),
+                ("env", env),
                 ("role", "project-admin"),
             ],
         ),
@@ -660,8 +661,8 @@ fn org_call(function: &str, org: &Org<'_>) -> Option<(String, Refusal)> {
             format!("SELECT identity.principal_in_login_org_only({principal})"),
             Refusal::False,
         ),
-        "identity.project_admin_grant(uuid,text,text)" => (
-            format!("SELECT identity.project_admin_grant({principal}, {name}, {project})"),
+        "identity.project_admin_grant(uuid,text,text,text)" => (
+            format!("SELECT identity.project_admin_grant({principal}, {name}, {env}, {project})"),
             Refusal::False,
         ),
         "identity.project_access_grant(uuid,text,text,text)" => (

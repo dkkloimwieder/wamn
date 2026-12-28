@@ -24,8 +24,10 @@ enum Command {
     RevokePat(wamn_cli::env_requests::RevokePat),
     RecoverCaptureGap(wamn_cli::provisioning_verbs::RecoverCaptureGapArgs),
     CloseCaptureGap(wamn_cli::provisioning_verbs::CloseCaptureGapArgs),
-    GrantProjectEnvMembership(wamn_cli::identity_verbs::ProjectEnvMembershipArgs),
-    RevokeProjectEnvMembership(wamn_cli::identity_verbs::ProjectEnvMembershipArgs),
+    GrantProjectAdmin(wamn_cli::identity_verbs::ProjectAccessArgs),
+    RevokeProjectAdmin(wamn_cli::identity_verbs::ProjectAccessArgs),
+    GrantProjectEnvMembership(wamn_cli::identity_verbs::ProjectAccessArgs),
+    RevokeProjectEnvMembership(wamn_cli::identity_verbs::ProjectAccessArgs),
     #[command(flatten)]
     Role(wamn_cli::role_verbs::RoleCommand),
     /// Create an API service and save its private PAT.
@@ -128,8 +130,18 @@ async fn main() -> anyhow::Result<()> {
             wamn_cli::provisioning_verbs::close_capture_gap(args).await
         }
 
-        Command::GrantProjectEnvMembership(args) => wamn_cli::identity_verbs::grant(args).await,
-        Command::RevokeProjectEnvMembership(args) => wamn_cli::identity_verbs::revoke(args).await,
+        Command::GrantProjectEnvMembership(args) => {
+            wamn_cli::identity_verbs::change_access(args, "member.grant").await
+        }
+        Command::RevokeProjectEnvMembership(args) => {
+            wamn_cli::identity_verbs::change_access(args, "member.revoke").await
+        }
+        Command::GrantProjectAdmin(args) => {
+            wamn_cli::identity_verbs::change_access(args, "project_admin.grant").await
+        }
+        Command::RevokeProjectAdmin(args) => {
+            wamn_cli::identity_verbs::change_access(args, "project_admin.revoke").await
+        }
         Command::Role(command) => wamn_cli::role_verbs::run(command).await,
 
         Command::EdgeDevice(command) => command.run().await,

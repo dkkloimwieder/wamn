@@ -151,7 +151,12 @@ impl ControlRoutes<'_> {
         // Repeat authority in the write transaction before contacting Kubernetes.
         let mut writer = self.writer.lock().await?;
         let mut transaction = self
-            .begin_in(&mut writer, attachment, caller, Some(&request.project))
+            .begin_in(
+                &mut writer,
+                attachment,
+                caller,
+                super::Admission::Envs(&request.project, &request.env, None),
+            )
             .await?;
         let triple = wamn_registry::Triple::new(
             self.org.clone(),

@@ -52,7 +52,7 @@ async fn project_with_editor(
         .await?
         .principal_id;
     org::invite_member(&mut tx, &member, &org, &MemberGrants::default()).await?;
-    org::grant_project_admin(&mut tx, &member, &org, &project).await?;
+    org::grant_project_admin(&mut tx, &member, &org, &project, &prod).await?;
     tx.commit().await?;
 
     let database = common::project(postgres, "fixture_prod").await;
@@ -68,14 +68,7 @@ async fn project_with_editor(
         },
     )
     .await?;
-    let mut tx = common::transaction(&mut target, &actor, "admin:authored-role").await?;
-    wamn_authentication::administration::create_role(&mut tx, EDITOR).await?;
-    sqlx::query("INSERT INTO platform.user_role (user_id, role_name) VALUES ($1, $2)")
-        .bind(uuid::Uuid::from(member))
-        .bind(EDITOR)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    grant_editor(&mut target, actor, member).await?;
 
     Ok((
         authority,
@@ -84,6 +77,22 @@ async fn project_with_editor(
         member,
         Triple::new(org, prod, project),
     ))
+}
+
+async fn grant_editor(
+    target: &mut sqlx::PgConnection,
+    actor: PrincipalId,
+    member: PrincipalId,
+) -> anyhow::Result<()> {
+    let mut tx = common::transaction(target, &actor, "admin:authored-role").await?;
+    wamn_authentication::administration::create_role(&mut tx, EDITOR).await?;
+    sqlx::query("INSERT INTO platform.user_role (user_id, role_name) VALUES ($1, $2)")
+        .bind(uuid::Uuid::from(member))
+        .bind(EDITOR)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -99,7 +108,7 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     let mut target = observer(&postgres, "fixture_prod").await?;
     let issuer = ISSUER;
     let mut tx = common::transaction(&mut authority, &actor, "admin:missed-revoke").await?;
-    org::revoke_project_admin(&mut tx, &member, &org, &project).await?;
+    org::revoke_project_admin(&mut tx, &member, &org, &project, &prod).await?;
     tx.commit().await?;
     let mut tx = common::transaction(&mut authority, &actor, "admin:latest-grant").await?;
     org::grant_member(&mut tx, &member, &org, &project, &prod).await?;
@@ -167,8 +176,18 @@ async fn copy_authority(
     target: &Triple,
     database: &str,
 ) -> anyhow::Result<()> {
+    copy_authority_from_servers(postgres, postgres, control, target, database).await
+}
+
+async fn copy_authority_from_servers(
+    postgres: &Postgres,
+    dev_postgres: &Postgres,
+    control: &sqlx::PgPool,
+    target: &Triple,
+    database: &str,
+) -> anyhow::Result<()> {
     let login = postgres.database_url(database, wamn_role::PLATFORM_LOGIN, PASSWORD)?;
-    let dev = postgres.database_url("fixture_dev", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
+    let dev = dev_postgres.database_url("fixture_dev", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
     super::identities(
         control,
         &target.org,
@@ -205,7 +224,7 @@ async fn copied_revoke_removes_editor() -> anyhow::Result<()> {
     let postgres = start_postgres().await?;
     let (mut authority, control, actor, member, target) = project_with_editor(&postgres).await?;
     let mut tx = common::transaction(&mut authority, &actor, "admin:revoke").await?;
-    org::revoke_project_admin(&mut tx, &member, &target.org, &target.project).await?;
+    org::revoke_project_admin(&mut tx, &member, &target.org, &target.project, &target.env).await?;
     tx.commit().await?;
     fill_project(&postgres, &mut authority, &target).await?;
     let mut tx = common::transaction(&mut authority, &actor, "admin:grant").await?;
@@ -222,7 +241,7 @@ async fn missed_revoke_removes_editor() -> anyhow::Result<()> {
     let postgres = start_postgres().await?;
     let (mut authority, control, actor, member, target) = project_with_editor(&postgres).await?;
     let mut tx = common::transaction(&mut authority, &actor, "admin:revoke").await?;
-    org::revoke_project_admin(&mut tx, &member, &target.org, &target.project).await?;
+    org::revoke_project_admin(&mut tx, &member, &target.org, &target.project, &target.env).await?;
     tx.commit().await?;
     copy_authority(&postgres, &control, &target, "missing_prod").await?;
     let mut tx = common::transaction(&mut authority, &actor, "admin:grant").await?;
@@ -242,7 +261,7 @@ async fn continuous_access_keeps_editor() -> anyhow::Result<()> {
     org::grant_member(&mut tx, &member, &target.org, &target.project, &target.env).await?;
     tx.commit().await?;
     let mut tx = common::transaction(&mut authority, &actor, "admin:revoke").await?;
-    org::revoke_project_admin(&mut tx, &member, &target.org, &target.project).await?;
+    org::revoke_project_admin(&mut tx, &member, &target.org, &target.project, &target.env).await?;
     tx.commit().await?;
     copy_authority(&postgres, &control, &target, "missing_prod").await?;
     copy_authority(&postgres, &control, &target, "fixture_prod").await?;
@@ -495,5 +514,76 @@ async fn maintenance_repairs_status_and_rejects_late_copies() -> anyhow::Result<
             .fetch_one(&mut target)
             .await?
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn prod_revoke_preserves_dev_roles_after_reconciliation() -> anyhow::Result<()> {
+    let postgres = start_postgres().await?;
+    let (mut authority, control, actor, member, prod) = project_with_editor(&postgres).await?;
+    let dev = "dev".parse()?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:grant").await?;
+    org::grant_project_admin(&mut tx, &member, &prod.org, &prod.project, &dev).await?;
+    tx.commit().await?;
+    let dev_postgres = start_postgres().await?;
+    let database = common::project(&dev_postgres, "fixture_dev").await;
+    let mut target = wamn_postgres::connect(database.as_str()).await?;
+    wamn_env::env_fill::fill(
+        &mut authority,
+        &mut target,
+        ISSUER,
+        AppTarget {
+            org: &prod.org,
+            project: &prod.project,
+            env: &dev,
+        },
+    )
+    .await?;
+    grant_editor(&mut target, actor, member).await?;
+    let mut system = observer(&postgres, SYSTEM_DATABASE).await?;
+    let mut dev_reader = observer(&dev_postgres, "fixture_dev").await?;
+    let mut prod_reader = observer(&postgres, "fixture_prod").await?;
+    let check = async |reader: &mut sqlx::PgConnection, active: bool| -> anyhow::Result<()> {
+        let state: (bool,Vec<String>) = sqlx::query_as(
+            r#"SELECT u.active, ARRAY(SELECT role_name FROM platform.user_role WHERE user_id=u.id ORDER BY role_name)
+            FROM platform."user" u WHERE u.id=$1"#
+        ).bind(uuid::Uuid::from(member)).fetch_one(reader).await?;
+        let roles = if active {
+            vec![
+                wamn_identity_protocol::ADMIN_ROLE.to_owned(),
+                EDITOR.to_owned(),
+            ]
+        } else {
+            vec![]
+        };
+        assert_eq!(state, (active, roles));
+        Ok(())
+    };
+    check(&mut dev_reader, true).await?;
+    check(&mut prod_reader, true).await?;
+    let version: i64 = sqlx::query_scalar(
+        "SELECT version FROM identity.project_authority_version WHERE principal_id=$1 AND org='fill'"
+    ).bind(uuid::Uuid::from(member)).fetch_one(&mut system).await?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:revoke").await?;
+    org::revoke_project_admin(&mut tx, &member, &prod.org, &prod.project, &prod.env).await?;
+    tx.commit().await?;
+    fill_project(&postgres, &mut authority, &prod).await?;
+    for pass in 0..=2 {
+        if pass > 0 {
+            copy_authority_from_servers(&postgres, &dev_postgres, &control, &prod, "fixture_prod")
+                .await?;
+        }
+        check(&mut dev_reader, true).await?;
+        check(&mut prod_reader, false).await?;
+        let losses: Vec<String> = sqlx::query_scalar(
+            "SELECT env FROM identity.project_access_loss WHERE principal_id=$1 AND version > $2",
+        )
+        .bind(uuid::Uuid::from(member))
+        .bind(version)
+        .fetch_all(&mut system)
+        .await?;
+        assert_eq!(losses, ["prod"]);
+    }
     Ok(())
 }

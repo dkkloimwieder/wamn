@@ -45,6 +45,9 @@ Send `POST /wamn_control/project/create` with the project name in the request it
 The route creates one project for the org. The `env.configure` Job refuses any selected project that the org has yet to create.
 
 Control commits grant changes before it copies authority to project databases.
+Each grant change advances the authority version for the principal and org.
+The system records that version in `identity.project_access_loss` for each project environment where the user lacks access.
+A revoke leaves the loss records unchanged in environments where the user keeps access.
 Route projection and periodic reconciliation read the authority version under the system membership lock.
 They commit the system read before they start a project transaction.
 The project transaction skips versions older than the one it already applied.
@@ -100,7 +103,7 @@ It gives the write log up to two seconds first. It resumes history pruning from 
 Control reuses the project connection and binds `wamn:audit-retention` for each pruning transaction.
 The [PostgreSQL test](../../crates/env/src/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
 
-Project admins manage [edge devices](../operations/edge.md#connect-to-the-platform) in their project and environment.
+Org admins and project admins of the named environment manage [edge devices](../operations/edge.md#connect-to-the-platform) for that project.
 `edge_device.create` takes the device public key. The private key stays on the computer that runs the CLI.
 In one project transaction, control creates or reuses the service user, grants roles, revokes earlier tokens and issues a token.
 The same transaction creates an `edge` connection with the device name and service user.
@@ -110,7 +113,7 @@ Control commits and closes the connection before it asks identity to sign a NATS
 It checks the service user again before it returns the token and login.
 If a concurrent revoke disables the user, control revokes the key and refuses the request.
 
-Project admins use `connection_app.grant` and `connection_app.revoke` for one device and app name.
+To use `connection_app.grant` or `connection_app.revoke` for one device and app name, the caller must administer the device’s project environment.
 Both accept repeats and work on inactive edge connections. They refuse other connection types.
 Ordinary connection create, change, copy, credential and test routes refuse type `edge`.
 Admins can deactivate and activate the connection while the device is active.

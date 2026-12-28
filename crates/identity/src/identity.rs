@@ -43,7 +43,7 @@ const SELECT_USER_BY_EMAIL_SQL: &str = "SELECT p.id, p.active, EXISTS (\
     FROM identity.principal p WHERE p.type = 'user' AND p.email = $1";
 const SELECT_PRINCIPAL_BY_ID_SQL: &str = "SELECT id FROM identity.principal WHERE id = $1";
 const ASSIGN_PROJECT_ROLE_SQL: &str = "INSERT INTO identity.project_role \
-    (principal_id, org, project, role) VALUES ($1, $2, $3, $4) \
+    (principal_id, org, project, env, role) VALUES ($1, $2, $3, $4, $5) \
     ON CONFLICT DO NOTHING";
 const GRANT_PROJECT_ENV_MEMBERSHIP_SQL: &str = "INSERT INTO identity.project_env_membership \
     (principal_id, org, project, env) VALUES ($1, $2, $3, $4) \
@@ -122,13 +122,16 @@ async fn write_project_role(
     principal_id: &PrincipalId,
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
+    env: &wamn_registry::EnvName,
     role: &str,
 ) -> Result<(), IdentityError> {
     org::require_active_project(client, org, project).await?;
+    org::require_env_in_project(client, org, project, env).await?;
     sqlx::query(ASSIGN_PROJECT_ROLE_SQL)
         .bind(Uuid::from(*principal_id))
         .bind(org.as_str())
         .bind(project.as_str())
+        .bind(env.as_str())
         .bind(role)
         .execute(&mut *client)
         .await

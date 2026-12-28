@@ -3,7 +3,7 @@
 //!
 //! Org routes need a current `org-admin` grant in the token's org. User lists
 //! and user access also admit callers who administer a project. A project
-//! route needs an org or project admin grant for the named project. A write runs in
+//! route needs an org or project admin grant for each named environment. A write runs in
 //! one transaction on the org's `control` login, inserts the caller and
 //! the route's sealed operation id into its transaction identity, and tests
 //! the role again inside it. Membership and administration writes use
@@ -72,7 +72,7 @@ use wamn_identity::identity::control::{
 };
 use wamn_identity::identity::org::{
     deactivate_org_membership, grant_member, grant_org_admin, grant_project_admin, org_users_page,
-    project_envs, project_envs_page, project_members_page, reactivate_org_membership,
+    project_envs_page, project_members_page, reactivate_org_membership, require_env_in_project,
     revoke_member, revoke_org_admin, revoke_project_admin,
 };
 use wamn_identity_client::users::UserClient;
@@ -172,7 +172,6 @@ pub(crate) fn operation_refusal(error: anyhow::Error) -> Refusal {
 enum Projection<'a> {
     Membership,
     Org,
-    Project(&'a ProjectId),
     Env(&'a ProjectId, &'a EnvName),
 }
 
@@ -193,7 +192,20 @@ pub(crate) struct ControlRoutes<'a> {
     pub(crate) connection_health: &'a crate::connection_health::ConnectionHealth,
 }
 
-/// The project that a project route names, read before its own request.
+#[derive(Clone, Copy)]
+pub(crate) enum Admission<'a> {
+    Org,
+    Any(&'a ProjectId),
+    Envs(&'a ProjectId, &'a EnvName, Option<&'a EnvName>),
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EnvTarget {
+    pub(crate) project: ProjectId,
+    pub(crate) env: EnvName,
+    source_env: Option<EnvName>,
+}
+
 #[derive(Deserialize)]
 struct ProjectTarget {
     project: ProjectId,
@@ -204,18 +216,18 @@ impl ControlRoutes<'_> {
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        project: Option<&ProjectId>,
+        target: Admission<'_>,
     ) -> Result<(), Refusal> {
         if !self
             .read(caller, async |connection| {
-                self.admits(connection, caller, project).await
+                self.admits(connection, caller, target).await
             })
             .await?
         {
             return Err(denied(attachment));
         }
         let mut writer = self.writer.lock().await?;
-        self.begin_in(&mut writer, attachment, caller, project)
+        self.begin_in(&mut writer, attachment, caller, target)
             .await?
             .commit()
             .await
@@ -283,7 +295,7 @@ impl ControlRoutes<'_> {
                     caller,
                     payload,
                     command.as_ref(),
-                    async |project| self.authorize_execution(attachment, caller, project).await,
+                    async |target| self.authorize_execution(attachment, caller, target).await,
                     async || self.begin_command(command.as_ref(), &mut started).await,
                 )
                 .await
@@ -319,14 +331,42 @@ impl ControlRoutes<'_> {
         let admitted = match attachment.route.authority {
             HostRouteAuthority::OrgAdmin => {
                 self.read(caller, async |connection| {
-                    self.admits(connection, caller, None).await
+                    self.admits(connection, caller, Admission::Org).await
                 })
                 .await?
             }
             HostRouteAuthority::ProjectAdmin => {
-                let project = parse::<ProjectTarget>(payload)?.project;
+                let target = parse::<EnvTarget>(payload)?;
+                let source = if attachment.route.operation == HostOperation::ConnectionCopy {
+                    Some(target.source_env.as_ref().ok_or_else(|| {
+                        Refusal::Delivery(DeliveryError::InvalidPayload("/source_env".into()))
+                    })?)
+                } else {
+                    None
+                };
                 self.read(caller, async |connection| {
-                    self.admits(connection, caller, Some(&project)).await
+                    self.admits(
+                        connection,
+                        caller,
+                        Admission::Envs(&target.project, &target.env, source),
+                    )
+                    .await
+                })
+                .await?
+            }
+            HostRouteAuthority::AnyEnvAdmin => {
+                let project = parse::<ProjectTarget>(payload)?.project;
+                let env = if attachment.route.operation == HostOperation::MemberList {
+                    control_page(payload, attachment, caller, self.org)?.env
+                } else {
+                    None
+                };
+                let target = match &env {
+                    Some(env) => Admission::Envs(&project, env, None),
+                    None => Admission::Any(&project),
+                };
+                self.read(caller, async |connection| {
+                    self.admits(connection, caller, target).await
                 })
                 .await?
             }
@@ -468,7 +508,6 @@ impl ControlRoutes<'_> {
                     attachment,
                     caller,
                     &principal,
-                    None,
                     Projection::Membership,
                     async |connection| {
                         reactivate_org_membership(connection, &principal, self.org).await
@@ -489,7 +528,6 @@ impl ControlRoutes<'_> {
                     attachment,
                     caller,
                     &principal,
-                    None,
                     Projection::Membership,
                     async |connection| {
                         deactivate_org_membership(connection, &principal, self.org).await
@@ -510,7 +548,6 @@ impl ControlRoutes<'_> {
                     attachment,
                     caller,
                     &principal,
-                    None,
                     Projection::Org,
                     async |connection| grant_org_admin(connection, &principal, self.org).await,
                 )
@@ -529,7 +566,6 @@ impl ControlRoutes<'_> {
                     attachment,
                     caller,
                     &principal,
-                    None,
                     Projection::Org,
                     async |connection| revoke_org_admin(connection, &principal, self.org).await,
                 )
@@ -581,6 +617,7 @@ impl ControlRoutes<'_> {
                             connection,
                             self.org,
                             &project,
+                            caller,
                             page.after(0),
                             page.read_limit(),
                         )
@@ -602,20 +639,12 @@ impl ControlRoutes<'_> {
             }
             HostOperation::EnvStatus => {
                 let request = parse_route(&routes::ENV_STATUS, &payload)?;
-                if !self
-                    .read(caller, async |connection| {
-                        project_envs(connection, self.org, &request.project)
-                            .await
-                            .map_err(identity_refusal)
-                    })
-                    .await?
-                    .iter()
-                    .any(|entry| entry.name == request.env)
-                {
-                    return Err(Refusal::from(DeclaredRefusal::EnvNotFound {
-                        field: json!("env"),
-                    }));
-                }
+                self.read(caller, async |connection| {
+                    require_env_in_project(connection, self.org, &request.project, &request.env)
+                        .await
+                        .map_err(identity_refusal)
+                })
+                .await?;
                 let namespace = self.logins.namespace(&request.env).await?;
                 let status = crate::env_status::read(
                     &self.execution.handlers.kubernetes,
@@ -672,9 +701,9 @@ impl ControlRoutes<'_> {
                             connection,
                             self.org,
                             &project,
+                            caller,
                             env.as_ref(),
-                            page.after(0),
-                            page.after_principal(),
+                            (page.after(0), page.after_principal()),
                             page.read_limit(),
                         )
                         .await
@@ -692,7 +721,7 @@ impl ControlRoutes<'_> {
                                 email: row.email,
                                 display_name: row.display_name,
                                 org_admin: row.org_admin,
-                                project_admin: row.project_admin,
+                                admin_envs: row.admin_envs,
                                 envs: row.envs.into_iter().map(|env| env.to_string()).collect(),
                             })
                             .collect(),
@@ -708,7 +737,6 @@ impl ControlRoutes<'_> {
                     attachment,
                     caller,
                     &principal,
-                    Some(&request.project),
                     Projection::Env(&request.project, &request.env),
                     async |connection| {
                         grant_member(
@@ -738,7 +766,6 @@ impl ControlRoutes<'_> {
                     attachment,
                     caller,
                     &principal,
-                    Some(&request.project),
                     Projection::Env(&request.project, &request.env),
                     async |connection| {
                         revoke_member(
@@ -768,11 +795,16 @@ impl ControlRoutes<'_> {
                     attachment,
                     caller,
                     &principal,
-                    Some(&request.project),
-                    Projection::Project(&request.project),
+                    Projection::Env(&request.project, &request.env),
                     async |connection| {
-                        grant_project_admin(connection, &principal, self.org, &request.project)
-                            .await
+                        grant_project_admin(
+                            connection,
+                            &principal,
+                            self.org,
+                            &request.project,
+                            &request.env,
+                        )
+                        .await
                     },
                 )
                 .await?;
@@ -780,6 +812,7 @@ impl ControlRoutes<'_> {
                     .answer(ProjectAdminGrantResult {
                         principal_id: principal.to_string(),
                         project: request.project.to_string(),
+                        env: request.env.to_string(),
                         project_admin: true,
                     })
                     .map_err(anyhow::Error::from)?)
@@ -787,24 +820,40 @@ impl ControlRoutes<'_> {
             HostOperation::ProjectAdminRevoke => {
                 let request = parse_route(&routes::PROJECT_ADMIN_REVOKE, &payload)?;
                 let principal = parse_principal(&request.principal_id)?;
-                self.authority_write(
-                    attachment,
-                    caller,
-                    &principal,
-                    Some(&request.project),
-                    Projection::Project(&request.project),
-                    async |connection| {
-                        revoke_project_admin(connection, &principal, self.org, &request.project)
+                let active = self
+                    .commit_authority(
+                        attachment,
+                        caller,
+                        Admission::Envs(&request.project, &request.env, None),
+                        async |connection| {
+                            revoke_project_admin(
+                                connection,
+                                &principal,
+                                self.org,
+                                &request.project,
+                                &request.env,
+                            )
                             .await
-                    },
-                )
-                .await?;
+                        },
+                    )
+                    .await?;
+                let result = ProjectAdminGrantResult {
+                    principal_id: request.principal_id,
+                    project: request.project.to_string(),
+                    env: request.env.to_string(),
+                    project_admin: false,
+                };
+                if active {
+                    self.write_apps(
+                        attachment,
+                        caller,
+                        &principal,
+                        &[(request.project, request.env)],
+                    )
+                    .await?;
+                }
                 Ok(routes::PROJECT_ADMIN_REVOKE
-                    .answer(ProjectAdminGrantResult {
-                        principal_id: principal.to_string(),
-                        project: request.project.to_string(),
-                        project_admin: false,
-                    })
+                    .answer(result)
                     .map_err(anyhow::Error::from)?)
             }
             HostOperation::EnvActivate | HostOperation::EnvDeactivate => {
@@ -1037,23 +1086,36 @@ impl ControlRoutes<'_> {
         Ok(value)
     }
 
+    async fn commit_authority<T>(
+        &self,
+        attachment: &HostAttachment,
+        caller: &PrincipalId,
+        target: Admission<'_>,
+        write: impl AsyncFnOnce(&mut Client) -> Result<T, IdentityError>,
+    ) -> Result<T, Refusal> {
+        let mut writer = self.writer.lock().await?;
+        let mut transaction = self
+            .begin_in(&mut writer, attachment, caller, target)
+            .await?;
+        let result = write(&mut transaction).await.map_err(identity_refusal)?;
+        transaction.commit().await.map_err(anyhow::Error::from)?;
+        Ok(result)
+    }
+
     async fn authority_write(
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
         principal: &PrincipalId,
-        project: Option<&ProjectId>,
         projection: Projection<'_>,
         write: impl AsyncFnOnce(&mut Client) -> Result<(), IdentityError>,
     ) -> Result<(), Refusal> {
-        {
-            let mut writer = self.writer.lock().await?;
-            let mut transaction = self
-                .begin_in(&mut writer, attachment, caller, project)
-                .await?;
-            write(&mut transaction).await.map_err(identity_refusal)?;
-            transaction.commit().await.map_err(anyhow::Error::from)?;
-        }
+        let target = match projection {
+            Projection::Env(project, env) => Admission::Envs(project, env, None),
+            Projection::Membership | Projection::Org => Admission::Org,
+        };
+        self.commit_authority(attachment, caller, target, write)
+            .await?;
 
         let incomplete_write = |error| match &error {
             Refusal::Declared(body)
@@ -1079,12 +1141,11 @@ impl ControlRoutes<'_> {
         };
         let project_envs = match projection {
             Projection::Membership | Projection::Org => {
-                self.project_envs(caller, None).await.map_err(|error| {
+                self.project_envs(caller).await.map_err(|error| {
                     tracing::warn!(?error, "listing project environments failed");
                     incomplete_write(error)
                 })?
             }
-            Projection::Project(project) => self.project_envs(caller, Some(project)).await?,
             Projection::Env(project, env) => vec![(project.clone(), env.clone())],
         };
         self.write_apps(attachment, caller, principal, &project_envs)
@@ -1093,14 +1154,13 @@ impl ControlRoutes<'_> {
             .and(login)
     }
 
-    /// Every current environment of the selected target.
+    /// Every current project environment in this org.
     async fn project_envs(
         &self,
         caller: &PrincipalId,
-        project: Option<&wamn_registry::ProjectId>,
     ) -> Result<Vec<(wamn_registry::ProjectId, wamn_registry::EnvName)>, Refusal> {
         self.read(caller, async |connection| {
-            org_project_envs(connection, self.org, project)
+            org_project_envs(connection, self.org)
                 .await
                 .map_err(identity_refusal)
         })
@@ -1183,7 +1243,8 @@ impl ControlRoutes<'_> {
         attachment: &HostAttachment,
         caller: &PrincipalId,
     ) -> Result<sqlx::Transaction<'c, sqlx::Postgres>, Refusal> {
-        self.begin_in(writer, attachment, caller, None).await
+        self.begin_in(writer, attachment, caller, Admission::Org)
+            .await
     }
 
     /// Open the write transaction of one route: bind the caller and the
@@ -1193,7 +1254,7 @@ impl ControlRoutes<'_> {
         writer: &'c mut Client,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        project: Option<&wamn_registry::ProjectId>,
+        target: Admission<'_>,
     ) -> Result<sqlx::Transaction<'c, sqlx::Postgres>, Refusal> {
         let mut transaction = writer.begin().await.map_err(anyhow::Error::from)?;
         wamn_postgres::bind_transaction_identity(
@@ -1206,27 +1267,47 @@ impl ControlRoutes<'_> {
         )
         .await
         .map_err(anyhow::Error::from)?;
-        if !self.admits(&mut transaction, caller, project).await? {
+        if !self.admits(&mut transaction, caller, target).await? {
             return Err(denied(attachment));
         }
         Ok(transaction)
     }
 
-    /// Whether `caller` holds `org-admin` in the org, or `project-admin` in
-    /// `project` when a project route names one.
     async fn admits(
         &self,
         client: &mut sqlx::PgConnection,
         caller: &PrincipalId,
-        project: Option<&wamn_registry::ProjectId>,
+        target: Admission<'_>,
     ) -> Result<bool, Refusal> {
-        match project {
-            Some(project) => is_project_admin(client, caller, self.org, project)
+        match target {
+            Admission::Org => is_org_admin(client, caller, self.org)
                 .await
                 .map_err(identity_refusal),
-            None => is_org_admin(client, caller, self.org)
-                .await
-                .map_err(identity_refusal),
+            Admission::Any(project) => {
+                if is_org_admin(client, caller, self.org)
+                    .await
+                    .map_err(identity_refusal)?
+                {
+                    return Ok(true);
+                }
+                Ok(
+                    !project_envs_page(client, self.org, project, caller, None, Some(1))
+                        .await
+                        .map_err(identity_refusal)?
+                        .is_empty(),
+                )
+            }
+            Admission::Envs(project, env, source) => {
+                for name in std::iter::once(env).chain(source) {
+                    if !is_project_admin(client, caller, self.org, project, name)
+                        .await
+                        .map_err(identity_refusal)?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -1237,10 +1318,10 @@ impl ControlRoutes<'_> {
         attachment: &HostAttachment,
         caller: &PrincipalId,
     ) -> Result<bool, Refusal> {
-        let org_admin = self.admits(connection, caller, None).await?;
+        let org_admin = self.admits(connection, caller, Admission::Org).await?;
         if control_admission::admits_member(org_admin, async {
             Ok::<_, Refusal>(
-                !control_projects_page(connection, caller, self.org, None, Some(1))
+                !control_projects_page(connection, caller, self.org, org_admin, None, Some(1))
                     .await
                     .map_err(identity_refusal)?
                     .is_empty(),

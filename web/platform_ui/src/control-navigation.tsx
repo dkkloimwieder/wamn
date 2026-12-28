@@ -61,7 +61,10 @@ export function ControlNavigation(props: {
     if (!name || !untrack(() => props.holds(envRoutes.list.route.operation, name))) return;
     return run(async (current) => {
       const result = await envRoutes.list(props.transport, [{ project: name }]);
-      if (current()) setEnvs(value(result).envs);
+      if (current())
+        setEnvs(
+          value(result).envs.filter((entry) => props.holds(projectPages.environment.operation, name, entry.name)),
+        );
     });
   });
   const org = (): SidebarContext => ({ id: root(), kind: "Organization", name: props.org });

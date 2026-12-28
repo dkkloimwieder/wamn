@@ -39,17 +39,24 @@ common::journey! {
 
 async fn exercise() -> Result<()> {
     let env = Org::create().await?.apply(FIXTURE).await?;
-    host::reapply(&env, |file| host::declare(file, SECOND)).await?;
     let org = &env.org;
+    host::control(org, "project.create", json!({"project":"beta"})).await?;
+    host::reapply(&env, |file| {
+        host::declare(file, SECOND);
+        file["projects"]
+            .as_array_mut()
+            .expect("projects")
+            .push(common::project_input("beta", json!({})));
+    })
+    .await?;
     for app in [FIXTURE, SECOND] {
         env.deploy(&host::fixture(), app).await?;
     }
-    host::control(org, "project.create", json!({"project":"beta"})).await?;
     let (admin, token) = host::member(org, &format!("admin-{}@example.com", org.name)).await?;
     host::control(
         org,
         "project_admin.grant",
-        json!({"project":env.triple.project,"principal_id":admin}),
+        json!({"project":env.triple.project,"env":env.triple.env,"principal_id":admin}),
     )
     .await?;
     let project = env.triple.project.as_str();
@@ -168,7 +175,7 @@ async fn exercise() -> Result<()> {
             host::control(
                 org,
                 "project_admin.grant",
-                json!({"project":"beta","principal_id":member}),
+                json!({"project":"beta","env":environment,"principal_id":member}),
             )
             .await?;
         }

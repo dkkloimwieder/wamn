@@ -27,6 +27,10 @@ impl ProjectLogins {
         }
     }
 
+    pub(crate) fn system(&self) -> (&sqlx::PgPool, &OrgId) {
+        (&self.control, &self.org)
+    }
+
     /// The login of one recorded project environment.
     pub(crate) async fn options(
         &self,

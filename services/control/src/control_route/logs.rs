@@ -67,10 +67,9 @@ async fn project_log_access(
     caller: &PrincipalId,
     attachment: &HostAttachment,
 ) -> Result<Option<AccessRefusal>, Refusal> {
-    let mut transaction =
-        wamn_identity::identity::transaction::read_connection(client, caller)
-            .await
-            .map_err(anyhow::Error::from)?;
+    let mut transaction = wamn_identity::identity::transaction::read_connection(client, caller)
+        .await
+        .map_err(anyhow::Error::from)?;
     let grants = principal_grants(&mut transaction, caller)
         .await
         .map_err(anyhow::Error::from)?;
@@ -123,7 +122,11 @@ impl ControlRoutes<'_> {
         let input = parse_route(&routes::LOG_READ, payload)?;
         let mut control = self.read_transaction(caller).await?;
         if self
-            .admits(&mut control, caller, Some(&input.project))
+            .admits(
+                &mut control,
+                caller,
+                super::Admission::Envs(&input.project, &input.env, None),
+            )
             .await?
         {
             control.commit().await.map_err(anyhow::Error::from)?;
@@ -291,6 +294,32 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
+    async fn dev_admin_can_read_logs_only_in_dev() -> anyhow::Result<()> {
+        let fixture = crate::host_route::tests::environments::Environments::start().await?;
+        for env in ["dev", "prod"] {
+            let (status, body) = fixture
+                .dev_read(
+                    "log/read",
+                    json!({
+                        "project":"alpha", "env":env, "app":"orders",
+                        "start":"2026-12-18T00:00:00Z", "end":"2026-12-18T01:00:00Z",
+                        "lowest":"info", "row_limit":1
+                    }),
+                )
+                .await?;
+            if env == "dev" {
+                assert_eq!(status, 200);
+                assert_eq!(body[0]["error"]["code"], "not_found");
+            } else {
+                assert_eq!(status, 403);
+                assert_eq!(body["error"]["code"], "permission-denied");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn log_read_uses_current_grants_in_the_requested_environment() -> anyhow::Result<()> {
         use crate::host_route::tests::{
             control_issuer, control_sessions, request, serve_control_http,
@@ -327,7 +356,7 @@ mod tests {
             .principal_id;
         org::invite_member(&mut seed, &caller, &org, &MemberGrants::default()).await?;
         org::grant_member(&mut seed, &caller, &org, &project, &env).await?;
-        org::grant_project_admin(&mut seed, &caller, &org, &project).await?;
+        org::grant_project_admin(&mut seed, &caller, &org, &project, &env).await?;
         seed.commit().await?;
 
         let user = uuid::Uuid::from(caller);
@@ -356,7 +385,9 @@ mod tests {
         let check = async |project: &database::Project, expected| -> anyhow::Result<()> {
             let login = project.login_url(wamn_role::PLATFORM_LOGIN)?;
             let mut client = wamn_postgres::connect(login.as_str()).await?;
-            let access = project_log_access(&mut client, &caller, logs).await.unwrap();
+            let access = project_log_access(&mut client, &caller, logs)
+                .await
+                .unwrap();
             assert_eq!(access, expected);
             Ok(())
         };
@@ -420,7 +451,7 @@ mod tests {
 
         // Revoke in control before the project copy changes.
         let mut tx = provisioning_transaction(&mut admin).await?;
-        org::revoke_project_admin(&mut tx, &caller, &org, &project).await?;
+        org::revoke_project_admin(&mut tx, &caller, &org, &project, &env).await?;
         tx.commit().await?;
         let list = "GET /wamn_control/env/list?project=%22alpha%22";
         assert_eq!(request(address, &tokens[0], list, "").await?.0, 403);

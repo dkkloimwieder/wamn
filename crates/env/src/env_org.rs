@@ -45,18 +45,16 @@ pub async fn create_project(
     Ok(())
 }
 
-/// Active project deployments of `org`, optionally limited to one project.
+/// Active project deployments of `org`.
 pub async fn org_project_envs(
     client: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
-    project: Option<&wamn_registry::ProjectId>,
 ) -> Result<Vec<(wamn_registry::ProjectId, wamn_registry::EnvName)>, IdentityError> {
     sqlx::query_as::<_, (String, String)>(
         "SELECT project, env FROM registry.project_env \
-    WHERE org = $1 AND active AND ($2::text IS NULL OR project = $2) ORDER BY project, env",
+    WHERE org = $1 AND active ORDER BY project, env",
     )
     .bind(org.as_str())
-    .bind(project.map(wamn_registry::ProjectId::as_str))
     .fetch_all(&mut *client)
     .await
     .and_then(|rows| {
