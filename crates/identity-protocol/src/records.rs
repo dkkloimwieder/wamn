@@ -52,8 +52,8 @@ pub struct ProjectMember {
     pub display_name: String,
     /// Whether `org-admin` covers the project.
     pub org_admin: bool,
-    /// Whether the user holds `project-admin` in the project.
-    pub project_admin: bool,
+    /// Environments the user administers.
+    pub admin_envs: Vec<String>,
     /// The environments of the project where the user is a member.
     pub envs: Vec<wamn_registry::EnvName>,
 }
@@ -72,8 +72,8 @@ pub struct ProjectSummary {
 pub struct MemberGrants {
     /// Grant `org-admin` in the org.
     pub org_admin: bool,
-    /// Projects of the org where the user gets `project-admin`.
-    pub project_admins: Vec<wamn_registry::ProjectId>,
+    /// Project environments where the user gets `project-admin`.
+    pub project_admins: Vec<(wamn_registry::ProjectId, wamn_registry::EnvName)>,
     /// Environments of the org, as `(project, env)`, where the user gets a
     /// membership.
     pub memberships: Vec<(wamn_registry::ProjectId, wamn_registry::EnvName)>,

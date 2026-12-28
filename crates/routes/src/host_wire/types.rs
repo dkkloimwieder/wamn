@@ -632,8 +632,8 @@ pub struct ControlMineRequest {
 pub struct ControlMineResultProject {
     #[schemars(title = "Project")]
     pub project: String,
-    #[schemars(title = "Project admin")]
-    pub project_admin: bool,
+    #[schemars(title = "Admin environments")]
+    pub admin_envs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -921,8 +921,8 @@ pub struct MemberListResultMember {
     pub display_name: String,
     #[schemars(title = "Org admin")]
     pub org_admin: bool,
-    #[schemars(title = "Project admin")]
-    pub project_admin: bool,
+    #[schemars(title = "Admin environments")]
+    pub admin_envs: Vec<String>,
     #[schemars(title = "Memberships")]
     pub envs: Vec<String>,
 }
@@ -995,6 +995,8 @@ pub struct PatRevokeRequest {
 pub struct ProjectAdminGrantRequest {
     #[schemars(with = "String")]
     pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     #[schemars(regex(
         pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     ))]
@@ -1009,6 +1011,7 @@ pub struct ProjectAdminGrantResult {
     ))]
     pub principal_id: String,
     pub project: String,
+    pub env: String,
     pub project_admin: bool,
 }
 
@@ -1104,8 +1107,7 @@ pub struct UserInviteRequest {
     #[serde(default)]
     pub org_admin: bool,
     #[serde(default)]
-    #[schemars(with = "Vec<String>")]
-    pub project_admins: Vec<wamn_registry::ProjectId>,
+    pub project_admins: Vec<super::EnvRequest>,
     #[serde(default)]
     pub memberships: Vec<super::EnvRequest>,
 }
@@ -1186,6 +1188,7 @@ pub struct UserAccessEnv {
     pub name: String,
     pub state: EnvListResultEnvState,
     pub member: bool,
+    pub admin: bool,
 }
 
 /// The user's access in a project the caller can administer.
@@ -1194,7 +1197,6 @@ pub struct UserAccessEnv {
 pub struct UserAccessProject {
     pub project: String,
     pub state: EnvListResultEnvState,
-    pub project_admin: bool,
     pub envs: Vec<UserAccessEnv>,
 }
 

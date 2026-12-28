@@ -73,7 +73,12 @@ impl ControlRoutes<'_> {
         let (mut client, context, facts) = {
             let mut writer = self.writer.lock().await?;
             let mut authorized = self
-                .begin_in(&mut writer, attachment, caller, Some(&project))
+                .begin_in(
+                    &mut writer,
+                    attachment,
+                    caller,
+                    super::Admission::Envs(&project, &env, None),
+                )
                 .await?;
             let pin = required_connection_version(&mut authorized, self.org, &env, &request.name)
                 .await

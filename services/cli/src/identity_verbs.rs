@@ -1,5 +1,4 @@
-//! Arguments and output for `create-api-service`, `grant-project-env-membership`,
-//! and `revoke-project-env-membership`.
+//! API service, project membership and administration commands.
 
 pub mod edge_device;
 mod output;
@@ -69,7 +68,7 @@ pub async fn create_api_service(args: ApiServiceArgs) -> anyhow::Result<()> {
 
 /// Arguments that name one existing user and one existing project environment.
 #[derive(Debug, Args)]
-pub struct ProjectEnvMembershipArgs {
+pub struct ProjectAccessArgs {
     /// Project within the organization.
     #[arg(long)]
     pub project: wamn_registry::ProjectId,
@@ -83,17 +82,8 @@ pub struct ProjectEnvMembershipArgs {
     pub principal_id: wamn_identity_protocol::PrincipalId,
 }
 
-/// Grant one user's project environment membership and print the new state.
-pub async fn grant(args: ProjectEnvMembershipArgs) -> anyhow::Result<()> {
-    membership(args, "member.grant").await
-}
-
-/// Revoke one user's project environment membership and print the new state.
-pub async fn revoke(args: ProjectEnvMembershipArgs) -> anyhow::Result<()> {
-    membership(args, "member.revoke").await
-}
-
-async fn membership(args: ProjectEnvMembershipArgs, operation: &str) -> anyhow::Result<()> {
+/// Change membership or administration in the environment from the file.
+pub async fn change_access(args: ProjectAccessArgs, operation: &str) -> anyhow::Result<()> {
     let target = project_coordinate(&args.env, args.project)?;
     let host = ControlHost::for_org_from_env(&target.org)?;
     let result = host

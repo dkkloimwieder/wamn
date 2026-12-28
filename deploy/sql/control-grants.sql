@@ -25,6 +25,6 @@ GRANT UPDATE (active) ON registry.env, registry.project TO wamn_control;
 GRANT EXECUTE ON FUNCTION registry.configure_integration_type(text,text,jsonb),
     registry.control_login(text), registry.login_org(), registry.login_env(),
     registry.login_principal(uuid), identity.principal_in_login_org_only(uuid),
-    identity.is_project_admin(uuid,text,text), identity.has_project_access(uuid,text,text,text),
-    identity.project_admin_grant(uuid,text,text), identity.project_access_grant(uuid,text,text,text)
+    identity.is_project_admin(uuid,text,text,text), identity.has_project_access(uuid,text,text,text),
+    identity.project_admin_grant(uuid,text,text,text), identity.project_access_grant(uuid,text,text,text)
     TO wamn_control;

@@ -196,6 +196,8 @@ fn membership_posts_the_environment_from_the_file() -> anyhow::Result<()> {
     let scratch = tempfile::tempdir()?;
     let principal = "00112233-4455-6677-8899-aabbccddeeff";
     for (verb, path) in [
+        ("grant-project-admin", "/wamn_control/project_admin/grant"),
+        ("revoke-project-admin", "/wamn_control/project_admin/revoke"),
         ("grant-project-env-membership", "/wamn_control/member/grant"),
         (
             "revoke-project-env-membership",

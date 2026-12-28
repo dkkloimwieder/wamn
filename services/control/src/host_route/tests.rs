@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Command;
 use std::time::Duration;
 use wamn_routes::host_wire::DeclaredRefusal;
 
@@ -12,6 +11,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use sqlx::Connection as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::process::Command;
 use tokio::task::JoinSet;
 use wamn_authentication::access_token::{
     AccessTokenError, AccessTokenVerifier, FetchedKeys, KeySource,
@@ -38,6 +38,8 @@ use super::{Arc, HostRouteDelivery, HostRouteHandlers, Writer};
 
 #[derive(Debug)]
 struct PublicKeys(Value);
+
+pub(crate) mod environments;
 
 impl KeySource for PublicKeys {
     fn fetch<'a, 'future>(
@@ -214,8 +216,8 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
            SELECT id, 'acme', active FROM identity.principal WHERE email LIKE '%@example.invalid';
          INSERT INTO identity.org_role (principal_id, org, role) VALUES
            ('00000000-0000-0000-0000-000000000001', 'acme', 'org-admin');
-         INSERT INTO identity.project_role (principal_id, org, project, role) VALUES
-           ('00000000-0000-0000-0000-000000000003', 'acme', 'alpha', 'project-admin');",
+         INSERT INTO identity.project_role (principal_id, org, project, role, env) SELECT
+           '00000000-0000-0000-0000-000000000003', 'acme', 'alpha', 'project-admin', env FROM registry.project_env WHERE org='acme' AND project='alpha';",
     ).execute(&mut *seed).await?;
     seed.commit().await?;
 
@@ -272,7 +274,7 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
             "GET /wamn_control/control/mine",
             "",
             200,
-            r#"[{"value":{"org_admin":true,"projects":[{"project":"alpha","project_admin":true},{"project":"beta","project_admin":true}],"next_cursor":null,"total":2}}]"#,
+            r#"[{"value":{"org_admin":true,"projects":[{"project":"alpha","admin_envs":["dev","paused"]},{"project":"beta","admin_envs":[]}],"next_cursor":null,"total":2}}]"#,
         ),
         (
             0,
@@ -555,6 +557,8 @@ async fn generated_org_client_live() -> anyhow::Result<()> {
         .bind(org.as_str())
         .execute(&mut *seed)
         .await?;
+    sqlx::raw_sql("SELECT registry.provision_env('acme','dev');
+        INSERT INTO registry.project_env (org,project,env,instance_suffix) VALUES ('acme','billing','dev','a1b2c3d4')").execute(&mut *seed).await?;
     let boss = create_or_reuse_user(&mut seed, "boss@example.test", "Boss")
         .await?
         .principal_id;
@@ -582,7 +586,7 @@ async fn generated_org_client_live() -> anyhow::Result<()> {
         &cat,
         &org,
         &MemberGrants {
-            project_admins: vec!["billing".parse()?],
+            project_admins: vec![("billing".parse()?, "dev".parse()?)],
             ..MemberGrants::default()
         },
     )
@@ -597,15 +601,22 @@ async fn generated_org_client_live() -> anyhow::Result<()> {
     let (address, _server) =
         serve_control_http(database.into(), org, identity_issuer, authenticator).await?;
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/platform_ui");
-    let status = tokio::task::spawn_blocking(move || {
-        Command::new("pnpm")
-            .current_dir(directory)
+    let run = async |pattern: &str| -> anyhow::Result<()> {
+        let report = tempfile::NamedTempFile::new()?;
+        let status = Command::new("pnpm")
+            .current_dir(&directory)
             .args([
                 "exec",
                 "vitest",
                 "run",
                 "test/control-org-client.live.test.ts",
+                "--testNamePattern",
+                pattern,
+                "--reporter=default",
+                "--reporter=json",
+                "--outputFile.json",
             ])
+            .arg(report.path())
             .env(
                 "WAMN_CONTROL_ORG_CLIENT_BASE_URL",
                 format!("http://{address}"),
@@ -616,11 +627,28 @@ async fn generated_org_client_live() -> anyhow::Result<()> {
             .env("WAMN_CONTROL_ORG_CLIENT_ANN_ID", ann.to_string())
             .env("WAMN_CONTROL_ORG_CLIENT_DAN_ID", dan.to_string())
             .status()
-    })
-    .await?
-    .context("run the generated org client test")?;
-    anyhow::ensure!(status.success(), "Vitest exited with {status}");
-    Ok(())
+            .await
+            .context("run the generated org client test")?;
+        anyhow::ensure!(
+            status.success(),
+            "Vitest exited with {status} for {pattern}"
+        );
+        let result: Value = serde_json::from_reader(report.as_file())?;
+        anyhow::ensure!(
+            result["numPassedTests"] == 1,
+            "expected one passing test for {pattern}"
+        );
+        Ok(())
+    };
+    run("admits a project admin to its project only$").await?;
+
+    // Cat needs an active deployment. Boss tests Ann's login failure without an app projection.
+    let mut tx =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+    sqlx::query("UPDATE registry.project_env SET active=false WHERE org='acme' AND project='billing' AND env='dev'")
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    run("answers and refuses as the contracts declare$").await
 }
 
 async fn activity_test_org(
@@ -708,7 +736,8 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
         None,
     );
     let grant = async |project: &str| {
-        let payload = serde_json::json!({"project": project, "principal_id": principal});
+        let payload =
+            serde_json::json!({"project": project, "env":"dev", "principal_id": principal});
         delivery.handle(attachment, &caller, payload).await
     };
     let missing = grant("nowhere").await;
@@ -840,6 +869,7 @@ pub(crate) async fn control_sessions(
 
 pub(crate) struct TestServer {
     tasks: JoinSet<anyhow::Result<()>>,
+    requests: Arc<std::sync::atomic::AtomicUsize>,
     created: tokio::sync::mpsc::UnboundedReceiver<Value>,
 }
 
@@ -878,12 +908,15 @@ async fn serve_kubernetes(
     let endpoint = format!("http://{}", listener.local_addr()?);
     let mut tasks = JoinSet::new();
     let (sender, created) = tokio::sync::mpsc::unbounded_channel();
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&requests);
     tasks.spawn(async move {
         let objects = tokio::sync::Mutex::new(std::collections::HashMap::new());
         loop {
             let (stream, _) = listener.accept().await?;
             let service = service_fn(|request: Request<Incoming>| async {
                 use http_body_util::BodyExt as _;
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (request, body) = request.into_parts();
                 if request.method == Method::POST {
                     let bytes = body.collect().await?.to_bytes();
@@ -930,7 +963,14 @@ async fn serve_kubernetes(
         }
     });
     let kubernetes = KubernetesApi::from_config(kube::Config::new(endpoint.parse()?))?;
-    Ok((kubernetes, TestServer { tasks, created }))
+    Ok((
+        kubernetes,
+        TestServer {
+            tasks,
+            requests,
+            created,
+        },
+    ))
 }
 
 pub(crate) async fn serve_control_http(

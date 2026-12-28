@@ -55,7 +55,27 @@ async fn platform_identity_round_trip_on_postgres() {
 
     one_address_admits_one_user(&mut client).await;
 
-    org::grant_project_admin(&mut client, &user, &org, &project)
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        ("INSERT INTO registry.org (id) \
+             VALUES ('other'); \
+             INSERT INTO registry.project (org, id) \
+             VALUES ('demo', 'inventory'), ('other', 'widgets'); \
+             SELECT registry.provision_env(id, env) \
+             FROM registry.org CROSS JOIN (VALUES ('dev'), ('prod')) AS envs(env); \
+             INSERT INTO registry.project_env \
+               (org, env, project, instance_suffix) \
+             SELECT p.org, e.env, p.id, 'a1b2c3d4' \
+             FROM registry.project p JOIN registry.env e ON p.org = e.org; \
+             UPDATE registry.project_env SET active = false \
+             WHERE org = 'demo' AND project = 'inventory' AND env = 'prod';")
+            .to_string(),
+    ))
+    .execute(&mut client)
+    .await
+    .map(drop)
+    .expect("seed distinct registered project-environments");
+    let env = "dev".parse().unwrap();
+    org::grant_project_admin(&mut client, &user, &org, &project, &env)
         .await
         .expect("grant project administration");
     let stamped: bool = sqlx::query_scalar(
@@ -71,7 +91,7 @@ async fn platform_identity_round_trip_on_postgres() {
     .expect("read principal and role stamps");
     assert!(stamped, "the principal and role stamp wamn:provisioning");
     project_delete_refuses_when_referenced(&mut client, project.as_str()).await;
-    org::revoke_project_admin(&mut client, &user, &org, &project)
+    org::revoke_project_admin(&mut client, &user, &org, &project, &env)
         .await
         .expect("clear the administration grant before testing membership");
 
@@ -137,21 +157,26 @@ async fn one_address_admits_one_user(client: &mut sqlx::PgConnection) {
     );
 }
 
-/// A role or deployment prevents deletion of its project.
+/// A grant protects its environment, and the deployment protects its project.
 async fn project_delete_refuses_when_referenced(client: &mut sqlx::PgConnection, project: &str) {
-    let error = sqlx::query("DELETE FROM registry.project WHERE org = 'demo' AND id = $1")
-        .bind(project)
-        .execute(&mut *client)
-        .await
-        .expect_err("a referenced project cannot be deleted");
-    assert_eq!(
-        error
-            .as_database_error()
-            .and_then(sqlx::error::DatabaseError::code)
-            .as_deref(),
-        Some("23001"),
-        "{error}"
-    );
+    for statement in [
+        "DELETE FROM registry.project_env WHERE org='demo' AND project=$1 AND env='dev'",
+        "DELETE FROM registry.project WHERE org='demo' AND id=$1",
+    ] {
+        let error = sqlx::query(statement)
+            .bind(project)
+            .execute(&mut *client)
+            .await
+            .expect_err("a referenced project or environment cannot be deleted");
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref(),
+            Some("23001"),
+            "{error}"
+        );
+    }
 }
 
 async fn has_project_access(
@@ -171,25 +196,6 @@ async fn has_project_access(
 }
 
 async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user: &PrincipalId) {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        ("INSERT INTO registry.org (id) \
-             VALUES ('other'); \
-             INSERT INTO registry.project (org, id) \
-             VALUES ('demo', 'inventory'), ('other', 'widgets'); \
-             SELECT registry.provision_env(id, env) \
-             FROM registry.org CROSS JOIN (VALUES ('dev'), ('prod')) AS envs(env); \
-             INSERT INTO registry.project_env \
-               (org, env, project, instance_suffix) \
-             SELECT p.org, e.env, p.id, 'a1b2c3d4' \
-             FROM registry.project p JOIN registry.env e ON p.org = e.org; \
-             UPDATE registry.project_env SET active = false \
-             WHERE org = 'demo' AND project = 'inventory' AND env = 'prod';")
-            .to_string(),
-    ))
-    .execute(&mut *client)
-    .await
-    .map(drop)
-    .expect("seed distinct registered project-environments");
     let other_user = create_or_reuse_user(client, "other@example.com", "Other User")
         .await
         .expect("create another user")
@@ -387,8 +393,8 @@ async fn unbound_identity_writes_refuse(client: &mut sqlx::PgConnection) {
          VALUES ('user', 'unbound', 'Unbound')"
             .to_owned(),
         format!(
-            "INSERT INTO identity.project_role (principal_id, org, project, role) \
-             VALUES ('{PRINCIPAL}', 'demo', 'widgets', 'unbound')"
+            "INSERT INTO identity.project_role (principal_id, org, project, env, role) \
+             VALUES ('{PRINCIPAL}', 'demo', 'widgets','dev', 'unbound')"
         ),
         format!(
             "INSERT INTO identity.project_env_membership (principal_id, org, project, env) \

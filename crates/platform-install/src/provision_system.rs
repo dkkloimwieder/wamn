@@ -183,13 +183,19 @@ async fn apply_system_migrations(admin: &mut Client, migrator: Migrator) -> anyh
         .execute(&mut *admin)
         .await
         .context("install system record history helpers")?;
-    sqlx::raw_sql(include_str!("../../../deploy/sql/record-history-app-grants.sql"))
-        .execute(&mut *admin)
-        .await
-        .context("grant system record history access")?;
-    migrations::run(admin, migrator, migrations::platform_history_table("system"))
-        .await
-        .context("apply system migrations")?;
+    sqlx::raw_sql(include_str!(
+        "../../../deploy/sql/record-history-app-grants.sql"
+    ))
+    .execute(&mut *admin)
+    .await
+    .context("grant system record history access")?;
+    migrations::run(
+        admin,
+        migrator,
+        migrations::platform_history_table("system"),
+    )
+    .await
+    .context("apply system migrations")?;
     Ok(())
 }
 
@@ -236,12 +242,13 @@ mod tests {
         apply_system_migrations(&mut admin, SYSTEM_MIGRATIONS).await?;
 
         let mut observer = database::observer(&postgres, SYSTEM_DATABASE).await?;
-        let platform: Oid =
-            sqlx::query_scalar("SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text::name")
-                .bind(wamn_role::PLATFORM_ROLE)
-                .fetch_one(&mut observer)
-                .await
-                .context("wamn_platform must exist after the system migrations")?;
+        let platform: Oid = sqlx::query_scalar(
+            "SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text::name",
+        )
+        .bind(wamn_role::PLATFORM_ROLE)
+        .fetch_one(&mut observer)
+        .await
+        .context("wamn_platform must exist after the system migrations")?;
         let history: Vec<(String, bool)> = sqlx::query_as(
             "SELECT format('%I.%I', namespace.nspname, relation.relname),
                     has_table_privilege($1, relation.oid,
@@ -258,7 +265,10 @@ mod tests {
         .fetch_all(&mut observer)
         .await?;
 
-        assert!(!history.is_empty(), "system setup must create history tables");
+        assert!(
+            !history.is_empty(),
+            "system setup must create history tables"
+        );
         let accessible: Vec<_> = history
             .into_iter()
             .filter_map(|(table, has_access)| has_access.then_some(table))
@@ -306,7 +316,10 @@ mod tests {
             sqlx::query_scalar("SELECT to_regclass('registry.migration_test') IS NOT NULL")
                 .fetch_one(&mut observer)
                 .await?;
-        assert!(installed, "the new system migration did not create the table");
+        assert!(
+            installed,
+            "the new system migration did not create the table"
+        );
 
         fs::write(dir.path().join("0001_initial.sql"), "SELECT 1;")?;
         let error = install_control_store_with(&mut client, Migrator::new(dir.path()).await?)
@@ -345,5 +358,70 @@ mod tests {
             URL,
             &sqlx::Error::Protocol("unexpected message".into()).into()
         ));
+    }
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn migration_preserves_admin_in_active_environments() -> anyhow::Result<()> {
+        use wamn_test_infrastructure::{containers::start_postgres, database};
+
+        let postgres = start_postgres().await?;
+        let url = database::bootstrap_system(&postgres).await?;
+        let mut client = wamn_postgres::connect(url.as_str()).await?;
+        let mut previous = SYSTEM_MIGRATIONS;
+        previous
+            .migrations
+            .to_mut()
+            .retain(|migration| migration.version <= 12);
+        apply_system_migrations(&mut client, previous).await?;
+        sqlx::query("RESET ROLE").execute(&mut client).await?;
+        let mut tx =
+            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut client).await?;
+        sqlx::raw_sql(
+            "INSERT INTO registry.org (id) VALUES ('acme');
+             INSERT INTO registry.project (org,id) VALUES ('acme','alpha');
+             SELECT registry.provision_env('acme', name) FROM unnest(ARRAY['dev','prod','old']) name;
+             INSERT INTO registry.project_env (org,project,env,active,instance_suffix)
+             VALUES ('acme','alpha','dev',true,'aaaaaaa1'), ('acme','alpha','prod',true,'aaaaaaa2'),
+                    ('acme','alpha','old',false,'aaaaaaa3');
+             INSERT INTO identity.principal (type,subject,email,display_name)
+             SELECT 'user',email,email,email FROM unnest(ARRAY['admin@example.invalid','owner@example.invalid']) email;
+             INSERT INTO identity.org_membership (principal_id,org)
+             SELECT id,'acme' FROM identity.principal WHERE type='user';
+             INSERT INTO identity.org_role (principal_id,org,role)
+             SELECT id,'acme','org-admin' FROM identity.principal WHERE email='owner@example.invalid';
+             INSERT INTO identity.project_role (principal_id,org,project,role)
+             SELECT id,'acme','alpha','project-admin' FROM identity.principal WHERE email='admin@example.invalid';
+             INSERT INTO identity.project_env_membership (principal_id,org,project,env)
+             SELECT id,'acme','alpha','dev' FROM identity.principal WHERE email='admin@example.invalid';"
+        ).execute(&mut *tx).await?;
+        tx.commit().await?;
+        let versions = async |reader: &mut Client| -> anyhow::Result<Vec<(String, String)>> {
+            Ok(sqlx::query_as(
+                "SELECT 'authority',to_jsonb(v)::text FROM identity.project_authority_version v
+                 UNION ALL SELECT 'loss',to_jsonb(l)::text FROM identity.project_access_loss l ORDER BY 1,2"
+            ).fetch_all(reader).await?)
+        };
+        let mut observer = database::observer(&postgres, SYSTEM_DATABASE).await?;
+        let before = versions(&mut observer).await?;
+        install_control_store(&mut client).await?;
+        assert_eq!(versions(&mut observer).await?, before);
+        let mut reader = client.begin_with("BEGIN READ ONLY").await?;
+        let rows: Vec<(String,bool,bool,bool)> = sqlx::query_as(
+            "SELECT e.env, r.principal_id IS NOT NULL,
+                    identity.is_project_admin(p.id,e.org,e.env,e.project),
+                    identity.has_project_access(p.id,e.org,e.env,e.project)
+             FROM registry.project_env e CROSS JOIN identity.principal p
+             LEFT JOIN identity.project_role r ON (r.principal_id,r.org,r.project,r.env)=(p.id,e.org,e.project,e.env)
+             WHERE p.email='admin@example.invalid' ORDER BY e.env"
+        ).fetch_all(&mut *reader).await?;
+        assert_eq!(
+            rows,
+            [
+                ("dev".into(), true, true, true),
+                ("old".into(), false, false, false),
+                ("prod".into(), true, true, true),
+            ]
+        );
+        Ok(())
     }
 }

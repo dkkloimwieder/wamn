@@ -899,7 +899,7 @@ async fn create_observer(client: &kube::Client) -> anyhow::Result<String> {
         .context("create the system observer role")?;
     transaction.commit().await?;
     let grants = format!(
-        "GRANT EXECUTE ON FUNCTION identity.project_admin_grant(uuid,text,text),
+        "GRANT EXECUTE ON FUNCTION identity.project_admin_grant(uuid,text,text,text),
          identity.project_access_grant(uuid,text,text,text),
          registry.env_worker_login(text,text,text) TO {OBSERVER}"
     );

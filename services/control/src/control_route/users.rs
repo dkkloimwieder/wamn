@@ -140,7 +140,11 @@ impl ControlRoutes<'_> {
         let user = create_identity(identity, &request.email, &request.display_name).await?;
         let grants = MemberGrants {
             org_admin: request.org_admin,
-            project_admins: request.project_admins,
+            project_admins: request
+                .project_admins
+                .into_iter()
+                .map(|grant| (grant.project, grant.env))
+                .collect(),
             memberships: request
                 .memberships
                 .into_iter()
@@ -155,13 +159,10 @@ impl ControlRoutes<'_> {
             wamn_registry::ProjectId,
             wamn_registry::EnvName,
         )> = grants.memberships.into_iter().collect();
-        let admin_targets: Vec<Option<&wamn_registry::ProjectId>> = if grants.org_admin {
-            vec![None]
+        if grants.org_admin {
+            project_envs.extend(self.project_envs(caller).await?);
         } else {
-            grants.project_admins.iter().map(Some).collect()
-        };
-        for project in admin_targets {
-            project_envs.extend(self.project_envs(caller, project).await?);
+            project_envs.extend(grants.project_admins);
         }
         let project_envs: Vec<_> = project_envs.into_iter().collect();
         self.write_apps(attachment, caller, &user.principal_id, &project_envs)

@@ -14,7 +14,6 @@ use crate::paging::ListPage;
 struct UserAccessRow {
     project: String,
     active: bool,
-    project_admin: bool,
     envs: Json<Vec<UserAccessEnv>>,
 }
 
@@ -31,17 +30,19 @@ pub(crate) async fn user_access_projects(
         "WITH projects AS (
              SELECT p.id, p.active FROM registry.project p
              WHERE p.org = $1 AND ($4::text IS NULL OR p.id = $4)
-               AND ($3 OR identity.is_project_admin($2, p.org, p.id))
+               AND ($3 OR EXISTS (SELECT FROM registry.project_env d
+                   WHERE d.org=p.org AND d.project=p.id AND d.active
+                   AND identity.is_project_admin($2,d.org,d.env,d.project)))
                AND ($5::text IS NULL OR p.id > $5)
              ORDER BY p.id LIMIT $6
          )
-         SELECT p.id AS project, p.active, identity.is_project_admin($7, $1, p.id) AS project_admin,
+         SELECT p.id AS project, p.active,
                 COALESCE((SELECT jsonb_agg(jsonb_build_object(
                     'name', d.env, 'state', CASE WHEN e.active THEN 'active' ELSE 'inactive' END,
-                    'member', identity.has_project_access($7, d.org, d.env, d.project)
+                    'admin', identity.is_project_admin($7,d.org,d.env,d.project), 'member', identity.has_project_access($7, d.org, d.env, d.project)
                 ) ORDER BY d.env)
                 FROM registry.project_env d JOIN registry.env e USING (org, env)
-                WHERE d.org = $1 AND d.project = p.id AND d.active AND p.active), '[]'::jsonb) AS envs
+                WHERE d.org = $1 AND d.project = p.id AND d.active AND p.active AND identity.is_project_admin($2,d.org,d.env,d.project)), '[]'::jsonb) AS envs
          FROM projects p ORDER BY p.id",
     )
     .bind(org.as_str())
@@ -62,7 +63,6 @@ pub(crate) async fn user_access_projects(
             } else {
                 EnvListResultEnvState::Inactive
             },
-            project_admin: row.project_admin,
             envs: row.envs.0,
         })
         .collect())

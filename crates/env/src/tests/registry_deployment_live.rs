@@ -80,9 +80,14 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
     let mut provision = provisioning_transaction(&mut worker).await?;
     for (project, instance) in [(&applied_project.name, "abcd1234"), (&recorded, "wxyz5678")] {
         crate::env_registry::record_project_env(
-            &mut provision, &declared.triple(project), &declared.target,
-            &instance.parse()?, declared.prod, declared.disposable,
-        ).await?;
+            &mut provision,
+            &declared.triple(project),
+            &declared.target,
+            &instance.parse()?,
+            declared.prod,
+            declared.disposable,
+        )
+        .await?;
     }
     let applied = configuration::AppliedProjectSettings {
         event_retention: applied_project.event_retention,
@@ -291,7 +296,9 @@ async fn env_apply_requires_a_project_and_leaves_no_changes_on_refusal() -> anyh
             async |lock| crate::env_sql_effects::reserve(lock, &projects, false, true).await,
         )
     };
-    let error = apply().await.expect_err("the second project was not created");
+    let error = apply()
+        .await
+        .expect_err("the second project was not created");
     assert_eq!(
         error.root_cause().to_string(),
         "project acme/inventory does not exist; create it with project.create first"
@@ -526,6 +533,89 @@ projects:
             applied.apps.get(&app).map(|app| &app.connections),
             active.then_some(&selection.connections)
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn provisioning_starts_with_only_org_admins() -> anyhow::Result<()> {
+    use sqlx::Connection as _;
+    use wamn_identity::identity::{create_or_reuse_user, org};
+    use wamn_identity_protocol::records::MemberGrants;
+
+    let system = wamn_test_infrastructure::database::system().await?;
+    let mut admin = system.admin().await?;
+    let dev = Triple::new("acme".parse()?, "dev".parse()?, "alpha".parse()?);
+    let prod = Triple::new(dev.org.clone(), "prod".parse()?, dev.project.clone());
+    super::create_projects(&system, &dev.org, [&dev.project]).await?;
+    let mut worker = connect_env_worker(&system, &prod).await?;
+    let target = deployment::target_id(&mut worker, "cloud")
+        .await?
+        .expect("cloud target");
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    sqlx::raw_sql(
+        "SELECT registry.provision_env('acme','dev');
+        INSERT INTO registry.project_env (org,project,env,instance_suffix)
+        VALUES ('acme','alpha','dev','aaaaaaa1')",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let member = create_or_reuse_user(&mut tx, "member@example.invalid", "Member")
+        .await?
+        .principal_id;
+    let owner = create_or_reuse_user(&mut tx, "owner@example.invalid", "Owner")
+        .await?
+        .principal_id;
+    org::invite_member(&mut tx, &member, &dev.org, &MemberGrants::default()).await?;
+    org::invite_member(
+        &mut tx,
+        &owner,
+        &dev.org,
+        &MemberGrants {
+            org_admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    org::grant_project_admin(&mut tx, &member, &dev.org, &dev.project, &dev.env).await?;
+    tx.commit().await?;
+
+    let check = async |admin: &mut sqlx::PgConnection, granted: bool| -> anyhow::Result<()> {
+        let mut reader = admin.begin_with("BEGIN READ ONLY").await?;
+        let rights: (bool,bool,bool,bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT FROM identity.project_role WHERE org='acme' AND project='alpha' AND env='prod'),
+                    identity.is_project_admin($1,'acme','prod','alpha'),
+                    identity.is_project_admin($2,'acme','prod','alpha'),
+                    identity.is_project_admin($1,'acme','dev','alpha')"
+        ).bind(sqlx::types::Uuid::from(member)).bind(sqlx::types::Uuid::from(owner)).fetch_one(&mut *reader).await?;
+        assert_eq!(rights, (granted, granted, true, true));
+        Ok(())
+    };
+    for suffix in ["aaaaaaa2", "aaaaaaa3"] {
+        let mut tx = provisioning_transaction(&mut worker).await?;
+        deployment::record(
+            &mut tx,
+            &Registration {
+                triple: &prod,
+                instance_suffix: &suffix.parse()?,
+                prod: false,
+                disposable: false,
+                target_id: &target,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        check(&mut admin, false).await?;
+        if suffix == "aaaaaaa2" {
+            let mut tx = provisioning_transaction(&mut admin).await?;
+            org::grant_project_admin(&mut tx, &member, &prod.org, &prod.project, &prod.env).await?;
+            tx.commit().await?;
+            let mut tx = provisioning_transaction(&mut worker).await?;
+            deployment::deactivate(&mut tx, &prod).await?;
+            tx.commit().await?;
+            check(&mut admin, true).await?;
+        }
     }
     Ok(())
 }

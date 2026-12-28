@@ -1,17 +1,16 @@
 //! Native operation adapters. Route admission always precedes execution.
 
 use serde_json::Value;
-use wamn_app::native_routes::{DeliveryError, Refusal, parse, parse_route};
+use wamn_app::native_routes::{Refusal, parse, parse_route};
 use wamn_env::env::worker::{EnvOperation, Task};
 use wamn_identity_protocol::PrincipalId;
-use wamn_registry::ProjectId;
 use wamn_routes::host_wire::{
     AppDeployResult, DeclaredRefusal, EnvConfigureRequest, EnvOperationStatusRequest,
     EnvOperationStatusResult, ProjectEnvDeactivateRequest,
 };
 use wamn_routes::{HostAttachment, HostOperation, HostRouteAuthority, host_operations as routes};
 
-use crate::control_route::{invalid_input, operation_refusal};
+use crate::control_route::{Admission, EnvTarget, invalid_input, operation_refusal};
 use crate::platform_event::Command;
 
 mod service;
@@ -69,41 +68,22 @@ impl Execution<'_> {
         caller: &PrincipalId,
         payload: Value,
         command: Option<&Command>,
-        authorize: impl AsyncFnOnce(Option<&ProjectId>) -> Result<(), Refusal>,
+        authorize: impl AsyncFnOnce(Admission<'_>) -> Result<(), Refusal>,
         begin_command: impl AsyncFnOnce() -> Result<(), Refusal>,
     ) -> Result<Value, Refusal> {
         use service::Request as Service;
 
         let operation = attachment.route.operation;
-        let (authorized_project, authorized_env) = match (attachment.route.authority, operation) {
-            (
-                HostRouteAuthority::ProjectAdmin,
-                HostOperation::EnvConfigure
-                | HostOperation::ProjectEnvDeactivate
-                | HostOperation::EnvOperationStatus,
-            ) => {
-                #[derive(serde::Deserialize)]
-                struct ProjectEnvTarget {
-                    project: ProjectId,
-                    env: Option<wamn_registry::EnvName>,
-                }
-                let target = parse::<ProjectEnvTarget>(&payload)?;
-                (Some(target.project), target.env)
-            }
-            (HostRouteAuthority::ProjectAdmin, _) => {
-                let project = payload["project"]
-                    .as_str()
-                    .ok_or_else(|| {
-                        Refusal::Delivery(DeliveryError::InvalidPayload("/project".into()))
-                    })?
-                    .parse()
-                    .map_err(|_| invalid_input("project"))?;
-                (Some(project), None)
-            }
-            (HostRouteAuthority::OrgAdmin, _) => (None, None),
+        let target = match attachment.route.authority {
+            HostRouteAuthority::ProjectAdmin => Some(parse::<EnvTarget>(&payload)?),
+            HostRouteAuthority::OrgAdmin => None,
             _ => unreachable!("execution requires org or project administration"),
         };
-        let authorization = match authorize(authorized_project.as_ref()).await {
+        let admission = match &target {
+            Some(target) => Admission::Envs(&target.project, &target.env, None),
+            None => Admission::Org,
+        };
+        let authorization = match authorize(admission).await {
             Err(error) if command.is_none() => return Err(error),
             result => result,
         };
@@ -186,20 +166,14 @@ impl Execution<'_> {
         }
         authorization?;
         let request = parsed?;
-        let (project, env) = request.target();
-        let project = match authorized_project {
-            Some(project) => project,
-            None => project.parse().map_err(|error| match &request {
-                Request::Service(_) => invalid_input("project"),
-                _ => anyhow::Error::from(error).into(),
-            })?,
-        };
-        let env = match authorized_env {
-            Some(env) => env,
-            None => env.parse().map_err(|error| match &request {
-                Request::Service(_) => invalid_input("env"),
-                _ => anyhow::Error::from(error).into(),
-            })?,
+        let (project, env) = if let Some(target) = target {
+            (target.project, target.env)
+        } else {
+            let (project, env) = request.target();
+            (
+                project.parse().map_err(|_| invalid_input("project"))?,
+                env.parse().map_err(|_| invalid_input("env"))?,
+            )
         };
 
         let result = match request {

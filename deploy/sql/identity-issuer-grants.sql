@@ -9,13 +9,13 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON identity.session_key, identity.session_s
 GRANT SELECT, INSERT ON identity.nats_key TO wamn_identity_issuer;
 GRANT UPDATE (project_count, issued_at, claim_limits, reserved_disk_bytes, published)
     ON identity.nats_key TO wamn_identity_issuer;
-GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text),
+GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text,text),
     identity.has_project_access(uuid,text,text,text) TO wamn_identity_issuer;
 
 GRANT SELECT (id, type, subject, display_name, active, email) ON identity.principal TO wamn_identity_issuer;
 GRANT SELECT (principal_id, org, project, env) ON identity.project_env_membership TO wamn_identity_issuer;
 GRANT SELECT (org, env, project, instance_suffix, active, applied) ON registry.project_env TO wamn_identity_issuer;
-GRANT SELECT (principal_id, org, project, role) ON identity.project_role TO wamn_identity_issuer;
+GRANT SELECT (principal_id, org, env, project, role) ON identity.project_role TO wamn_identity_issuer;
 GRANT SELECT (id, active) ON registry.org TO wamn_identity_issuer;
 GRANT SELECT (org, id, active) ON registry.project TO wamn_identity_issuer;
 GRANT SELECT (org, env, namespace, active, nats_connections, nats_consumers, nats_subscriptions,

@@ -118,12 +118,14 @@ pub enum HostRouteAuthority {
     /// role, again in its write transaction.
     OrgAdmin,
     /// A holder of `org-admin` in the token's org or of `project-admin` in
-    /// any active project of that org.
+    /// any environment of any project in that org.
     OrgOrProjectAdmin,
     /// A holder of `org-admin` in the token's org, or of `project-admin` in
-    /// the project that the request names. The handler tests the role,
+    /// each requested environment of the project. The handler tests the role,
     /// again in its write transaction.
     ProjectAdmin,
+    /// An org admin or an admin of any environment of the requested project.
+    AnyEnvAdmin,
     /// A holder of `admin`, or of an authored role that holds the route's
     /// operation as a stored permission row, as for a package operation.
     /// `permission.grant` gives the operation to a role.
@@ -139,6 +141,7 @@ impl HostRouteAuthority {
             | Self::OrgAdmin
             | Self::OrgOrProjectAdmin
             | Self::ProjectAdmin
+            | Self::AnyEnvAdmin
             | Self::Granted => false,
         }
     }
@@ -427,7 +430,7 @@ host_routes! {
         Control, "operation.status", Get, "GET", ProjectAdmin,
         JOB_REFUSALS;
     IntegrationTypeList(INTEGRATION_TYPE_LIST, IntegrationTypeListRequest, IntegrationTypeListResult):
-        Control, "integration_type.list", Get, "GET", ProjectAdmin,
+        Control, "integration_type.list", Get, "GET", AnyEnvAdmin,
         INTEGRATION_REFUSALS;
     ExternalSystemWrite(EXTERNAL_SYSTEM_WRITE, ConnectionAuthorizeRequest, ExternalSystemDeleteResult):
         Control, "external_system.write", Command, "POST", ProjectAdmin,
@@ -762,7 +765,7 @@ host_routes! {
             PermissionDenied,
         ];
     EnvList(ENV_LIST, EnvListRequest, EnvListResult):
-        Control, "env.list", Get, "GET", ProjectAdmin,
+        Control, "env.list", Get, "GET", AnyEnvAdmin,
         LIST_REFUSALS;
     EnvStatus(ENV_STATUS, EnvRequest, EnvStatusResult):
         Control, "env.status", Get, "GET", ProjectAdmin,
@@ -772,7 +775,7 @@ host_routes! {
             PermissionDenied,
         ];
     MemberList(MEMBER_LIST, MemberListRequest, MemberListResult):
-        Control, "member.list", Get, "GET", ProjectAdmin,
+        Control, "member.list", Get, "GET", AnyEnvAdmin,
         LIST_REFUSALS;
     MemberGrant(MEMBER_GRANT, MemberGrantRequest, MemberGrantResult):
         Control, "member.grant", Command, "POST", ProjectAdmin,
@@ -791,6 +794,7 @@ host_routes! {
         Control, "project_admin.grant", Command, "POST", ProjectAdmin,
         &[
             TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("env_not_found", Some(ENV_NOT_FOUND_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("project_not_found", Some(PROJECT_NOT_FOUND_TEXT)),
@@ -799,7 +803,13 @@ host_routes! {
         ];
     ProjectAdminRevoke(PROJECT_ADMIN_REVOKE, ProjectAdminGrantRequest, ProjectAdminGrantResult):
         Control, "project_admin.revoke", Command, "POST", ProjectAdmin,
-        MEMBER_REVOKE_REFUSALS;
+        &[
+            TransactionInvariant("admin_covered", Some(ADMIN_COVERED_TEXT)),
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("env_not_found", Some(ENV_NOT_FOUND_TEXT)),
+            MalformedInput("invalid_input", None),
+            PermissionDenied,
+        ];
     EnvActivate(ENV_ACTIVATE, EnvRequest, EnvStatus):
         Control, "env.activate", Command, "POST", OrgAdmin,
         ENV_ACTIVATION_REFUSALS;

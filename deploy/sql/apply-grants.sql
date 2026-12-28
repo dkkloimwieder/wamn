@@ -18,7 +18,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON registry.env_app_connection, registry.en
     TO wamn_apply;
 REVOKE INSERT (principal_id, org, project, env) ON identity.project_env_membership FROM wamn_apply;
 -- The apply worker deletes memberships when it deactivates a project in an environment (env::registry::deployment).
-GRANT DELETE ON identity.project_env_membership TO wamn_apply;
+GRANT DELETE ON identity.project_role, identity.project_env_membership TO wamn_apply;
 GRANT SELECT, INSERT, DELETE ON registry.event_reader TO wamn_apply;
 GRANT SELECT, INSERT, UPDATE (end_lsn, resync_at), DELETE ON registry.capture_gap TO wamn_apply;
 
@@ -36,7 +36,7 @@ GRANT UPDATE (disposable, target_id, readiness_budget_seconds, drain_bound_secon
 GRANT USAGE ON SCHEMA provisioning TO wamn_apply;
 GRANT INSERT, SELECT (command_id, outcome) ON provisioning.platform_event TO wamn_apply;
 
-GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text),
+GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text,text),
     identity.has_project_access(uuid,text,text,text),
-    identity.project_admin_grant(uuid,text,text),
+    identity.project_admin_grant(uuid,text,text,text),
     identity.project_access_grant(uuid,text,text,text) TO wamn_apply;

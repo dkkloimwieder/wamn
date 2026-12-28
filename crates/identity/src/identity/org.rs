@@ -87,9 +87,10 @@ pub async fn grant_project_admin(
     principal_id: &PrincipalId,
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
+    env: &wamn_registry::EnvName,
 ) -> Result<(), IdentityError> {
     active_member(client, principal_id, org).await?;
-    super::write_project_role(client, principal_id, org, project, PROJECT_ADMIN_ROLE).await
+    super::write_project_role(client, principal_id, org, project, env, PROJECT_ADMIN_ROLE).await
 }
 
 pub(super) async fn require_active_project(
@@ -170,7 +171,7 @@ pub async fn revoke_member(
 ) -> Result<(), IdentityError> {
     lock_membership(client, principal_id, org).await?;
     refuse_under_org_admin(client, principal_id, org).await?;
-    let covered = control::is_project_admin(client, principal_id, org, project).await?;
+    let covered = control::is_project_admin(client, principal_id, org, project, env).await?;
     if covered {
         return Err(IdentityError::refused(
             IdentityErrorType::Conflict,
@@ -186,28 +187,35 @@ pub async fn revoke_member(
 }
 
 const DROP_PROJECT_ADMIN_SQL: &str = "DELETE FROM identity.project_role \
-    WHERE principal_id = $1 AND org = $2 AND project = $3 AND role = $4";
+    WHERE principal_id = $1 AND org = $2 AND project = $3 AND role = $4 AND env = $5 \
+    RETURNING (SELECT active FROM registry.project_env WHERE org=$2 AND project=$3 AND env=$5)";
 
-/// Revoke `project-admin` in one project. Environment memberships stay.
+/// Revoke `project-admin` in one project environment. Environment memberships stay.
+/// Returns whether the application needs an authority update.
 /// While the user holds `org-admin`, the revoke is refused.
 pub async fn revoke_project_admin(
     client: &mut sqlx::PgConnection,
     principal_id: &PrincipalId,
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
-) -> Result<(), IdentityError> {
+    env: &wamn_registry::EnvName,
+) -> Result<bool, IdentityError> {
     lock_membership(client, principal_id, org).await?;
     refuse_under_org_admin(client, principal_id, org).await?;
-    sqlx::query(DROP_PROJECT_ADMIN_SQL)
+    let active = sqlx::query_scalar(DROP_PROJECT_ADMIN_SQL)
         .bind(Uuid::from(*principal_id))
         .bind(org.as_str())
         .bind(project.as_str())
         .bind(PROJECT_ADMIN_ROLE)
-        .execute(&mut *client)
+        .bind(env.as_str())
+        .fetch_optional(&mut *client)
         .await
-        .map(|result| result.rows_affected())
         .map_err(|error| database_error(&error))?;
-    Ok(())
+    if let Some(active) = active {
+        return Ok(active);
+    }
+    require_env_in_project(client, org, project, env).await?;
+    Ok(true)
 }
 
 /// Refuse a project-level revoke while `org-admin` covers it.
@@ -292,8 +300,8 @@ pub async fn invite_member(
     if grants.org_admin {
         grant_org_admin(client, principal_id, org).await?;
     }
-    for project in &grants.project_admins {
-        grant_project_admin(client, principal_id, org, project).await?;
+    for (project, env) in &grants.project_admins {
+        grant_project_admin(client, principal_id, org, project, env).await?;
     }
     for (project, env) in &grants.memberships {
         grant_member(client, principal_id, org, project, env).await?;
@@ -468,22 +476,14 @@ pub async fn org_users_page(
 }
 
 const PROJECT_ENVS_SQL: &str = "SELECT env, e.active FROM registry.project_env p JOIN registry.env e USING (org,env) WHERE p.org = $1 AND p.project = $2 AND p.active \
-    AND ($3::text IS NULL OR env > $3) ORDER BY env LIMIT $4";
+    AND identity.is_project_admin($5,p.org,p.env,p.project) AND ($3::text IS NULL OR env > $3) ORDER BY env LIMIT $4";
 
-/// The environments of one project of `org`.
-pub async fn project_envs(
-    client: &mut sqlx::PgConnection,
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-) -> Result<Vec<EnvSummary>, IdentityError> {
-    project_envs_page(client, org, project, None, None).await
-}
-
-/// Read a keyset page, or all rows when the limit is absent.
+/// Read the environments the caller administers, in keyset order.
 pub async fn project_envs_page(
     client: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
+    caller: &PrincipalId,
     after: Option<&str>,
     limit: Option<i64>,
 ) -> Result<Vec<EnvSummary>, IdentityError> {
@@ -492,6 +492,7 @@ pub async fn project_envs_page(
         .bind(project.as_str())
         .bind(after)
         .bind(limit)
+        .bind(Uuid::from(*caller))
         .fetch_all(&mut *client)
         .await
         .map_err(|error| database_error(&error))?
@@ -512,18 +513,17 @@ pub async fn project_envs_page(
         .collect::<Result<_, IdentityError>>()
 }
 
-/// Every user with a membership or a project role in the project, with the
-/// administrative grants that cover the project. An environment `$8` keeps
-/// only its members and only its name in `envs`.
-const PROJECT_MEMBERS_SQL: &str = "SELECT p.id,p.email,p.display_name, \
-    EXISTS (SELECT FROM identity.org_role r WHERE r.principal_id=p.id AND r.org=$1 AND r.role=$4), \
-    identity.is_project_admin(p.id,$1,$2) AND $3='project-admin', \
-    ARRAY(SELECT e.env FROM registry.project_env e WHERE e.org=$1 AND e.project=$2 AND e.active \
-      AND ($8::text IS NULL OR e.env=$8) AND identity.has_project_access(p.id,$1,e.env,$2) ORDER BY e.env) \
-    FROM identity.principal p WHERE p.type='user' \
-    AND EXISTS (SELECT FROM registry.project_env e WHERE e.org=$1 AND e.project=$2 AND e.active \
-      AND ($8::text IS NULL OR e.env=$8) AND identity.has_project_access(p.id,$1,e.env,$2)) \
-    AND ($5::text IS NULL OR (p.email,p.id)>($5,$6)) ORDER BY p.email,p.id LIMIT $7";
+/// Filter visible memberships before grouping and paging.
+const PROJECT_MEMBERS_SQL: &str = "WITH visible AS (
+    SELECT env FROM registry.project_env WHERE org=$1 AND project=$2 AND active
+      AND ($8::text IS NULL OR env=$8) AND identity.is_project_admin($3,$1,env,$2))
+    SELECT p.id,p.email,p.display_name,
+    EXISTS (SELECT FROM identity.org_role r WHERE r.principal_id=p.id AND r.org=$1 AND r.role=$4),
+    COALESCE(array_agg(e.env ORDER BY e.env) FILTER (WHERE identity.is_project_admin(p.id,$1,e.env,$2)), ARRAY[]::text[]),
+    array_agg(e.env ORDER BY e.env)
+    FROM identity.principal p JOIN visible e ON identity.has_project_access(p.id,$1,e.env,$2)
+    WHERE p.type='user' AND ($5::text IS NULL OR (p.email,p.id)>($5,$6))
+    GROUP BY p.id ORDER BY p.email,p.id LIMIT $7";
 
 /// Read a keyset page, or all rows when the limit is absent. An environment
 /// keeps only its members.
@@ -531,18 +531,18 @@ pub async fn project_members_page(
     client: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
+    caller: &PrincipalId,
     env: Option<&wamn_registry::EnvName>,
-    after: Option<&str>,
-    after_id: Option<&PrincipalId>,
+    cursor: (Option<&str>, Option<&PrincipalId>),
     limit: Option<i64>,
 ) -> Result<Vec<ProjectMember>, IdentityError> {
     sqlx::query(PROJECT_MEMBERS_SQL)
         .bind(org.as_str())
         .bind(project.as_str())
-        .bind(PROJECT_ADMIN_ROLE)
+        .bind(Uuid::from(*caller))
         .bind(ORG_ADMIN_ROLE)
-        .bind(after)
-        .bind(after_id.copied().map(Uuid::from))
+        .bind(cursor.0)
+        .bind(cursor.1.copied().map(Uuid::from))
         .bind(limit)
         .bind(env.map(wamn_registry::EnvName::as_str))
         .fetch_all(&mut *client)
@@ -558,7 +558,7 @@ pub async fn project_members_page(
                 email: row.try_get(1).map_err(|error| database_error(&error))?,
                 display_name: row.try_get(2).map_err(|error| database_error(&error))?,
                 org_admin: row.try_get(3).map_err(|error| database_error(&error))?,
-                project_admin: row.try_get(4).map_err(|error| database_error(&error))?,
+                admin_envs: row.try_get(4).map_err(|error| database_error(&error))?,
                 envs: row
                     .try_get::<Vec<String>, _>(5)
                     .and_then(|names| {
