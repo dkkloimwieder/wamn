@@ -379,6 +379,7 @@ function MembershipTable(props: ScreenProps): JSX.Element {
           ]}
         />
         <AccessTable
+          orgAdmin={selectedUser()!.org_admin}
           screen={props}
           refresh={refresh}
           pending={pending}

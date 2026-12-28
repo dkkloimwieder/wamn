@@ -125,6 +125,7 @@ export function AccessTable(
   props: ReturnType<typeof createWrite> & {
     screen: ScreenProps;
     title: string;
+    orgAdmin: boolean;
     rows: AccessRow[];
     grantPath?: string;
     refresh: () => Promise<unknown>;
@@ -132,17 +133,23 @@ export function AccessTable(
 ) {
   function Action(cell: { row: AccessRow; right: "member" | "admin" }) {
     const held = () => cell.row[cell.right];
+    const covered = () => {
+      if (!held()) return;
+      if (props.orgAdmin) return "org admin";
+      if (cell.right === "member" && cell.row.admin) return "project admin";
+    };
     const routes = cell.right === "member" ? member : projectAdmin;
     const command = () => (held() ? routes.revoke : routes.grant);
     const label = () => (held() ? "Revoke " : "Grant ") + (cell.right === "admin" ? "project admin" : "membership");
     return (
       <Show
         when={
+          !covered() &&
           !cell.row.inactive &&
           (held() || cell.row.state === "active") &&
           props.screen.holds(command().route.operation, cell.row.project, cell.row.name)
         }
-        fallback={held() ? "Yes" : "No"}
+        fallback={covered() ? `Yes, from ${covered()}` : held() ? "Yes" : "No"}
       >
         <Button
           disabled={props.pending()}

@@ -230,7 +230,14 @@ export function ControlNavigation(props: {
         />
       </Show>
       <Show when={env()}>
-        <For each={[projectPages.workloads, projectPages.liveReleases, projectPages.environmentMembers]}>
+        <For
+          each={[
+            projectPages.workloads,
+            projectPages.liveReleases,
+            projectPages.environmentMembers,
+            projectPages.roles,
+          ].filter((route) => props.holds(route.operation, project(), env()))}
+        >
           {(route) => (
             <Link
               href={href(route)}

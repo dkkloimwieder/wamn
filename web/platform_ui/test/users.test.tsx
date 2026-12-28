@@ -433,3 +433,29 @@ describe("User decisions", () => {
     expect(screen.queryByRole("button", { name: "Grant membership" })).toBeNull();
   });
 });
+
+it.each([true, false])("shows the right covering membership when org admin is %s", async (org_admin) => {
+  renderControl(`users/${principalId}/projects/widgets`, userSections, async () =>
+    userAccess({ ...invitedUser, org_admin }, [
+      {
+        project: "widgets",
+        state: "active",
+        envs: [
+          { name: "dev", state: "active", member: true, admin: true },
+          { name: "prod", state: "inactive", member: false, admin: false },
+        ],
+      },
+    ]),
+  );
+  const table = within(await screen.findByRole("table", { name: "Memberships" }));
+  expect(table.queryByRole("button", { name: "Revoke membership" })).toBeNull();
+  const prod = within(table.getByRole("link", { name: "prod" }).closest("tr")!);
+  expect(prod.getAllByRole("cell", { name: "No" })).toHaveLength(2);
+  if (org_admin) {
+    expect(table.getAllByText("Yes, from org admin")).toHaveLength(2);
+    expect(table.queryByRole("button", { name: "Revoke project admin" })).toBeNull();
+  } else {
+    expect(table.getByText("Yes, from project admin")).toBeTruthy();
+    expect(table.getByRole("button", { name: "Revoke project admin" })).toBeTruthy();
+  }
+});
