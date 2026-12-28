@@ -162,7 +162,7 @@ Four fixes after edge step 3 merged on 2026-12-27 (`wamn-td0qk`):
 
 Part 1 of the screens that update from Data change and topics merged on 2026-12-27 (`wamn-k42s9`).
 Section 29 records what is built.
-Part 2, topics on screens, is built on branch `screen-topics` as of 2026-12-27 (`wamn-k42s9.7`). The owner has yet to merge it.
+Part 2, topics on screens, merged on 2026-12-27 (`wamn-k42s9.7`).
 
 An event handler gets its transaction in the same way as a command. This merged on 2026-12-27 (`wamn-ozpbp`).
 Section 25 records the rule.
@@ -1216,7 +1216,7 @@ Known limits (`wamn-3r37t.8`):
 
 ### 29. Stream retention and screen updates (`wamn-k42s9`)
 
-Owner decisions of 2026-12-26. Part 1, the retention setting and the screens that follow Data change, is built. Part 2, topics on screens, is built on branch `screen-topics` as of 2026-12-27 (`wamn-k42s9.7`). The owner has yet to merge it.
+Owner decisions of 2026-12-26. Part 1, the retention setting and the screens that follow Data change, and part 2, topics on screens (`wamn-k42s9.7`), both merged on 2026-12-27.
 
 - The Data change stream and the topic stream of a project have a retention setting. The default for both is none. The audit is in the PostgreSQL record history, not in NATS.
 - With none, NATS keeps a message only until each interested consumer is done with it. The limits of 7 days and 256 MiB stay for messages that still wait. With a number of days, that number is the maximum age, and the same 256 MiB apply.
@@ -1235,7 +1235,7 @@ Part 1 as built:
 - `createUpdates` in `web/runtime` holds one stream for each tab. It reads a query that the host does not follow every 10 seconds while the tab is visible.
 - The issue tracker uses it. The tracker journey on kind follows a change from the commit to the stream (`wamn-k42s9.8`).
 
-Part 2 as built on `screen-topics`:
+Part 2 as built:
 
 - `manifest.ScreenTopic` defines a permission that roles can receive. The web client includes its reference.
 - A separate consumer delivers new topic messages to the same browser stream as query updates.
