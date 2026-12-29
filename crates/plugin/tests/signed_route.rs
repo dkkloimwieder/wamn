@@ -64,6 +64,7 @@ impl Routes {
                 body_limit: 1024,
                 cache_control: None,
                 idempotency_rule: None,
+                supports_changes: false,
                 etag_inputs: None,
                 operation_deadline_ms: 30_000,
                 read_limits: None,

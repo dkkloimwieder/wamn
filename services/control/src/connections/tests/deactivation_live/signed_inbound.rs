@@ -136,6 +136,7 @@ async fn published_signature_accepts_control_hmac_credential() -> anyhow::Result
         &route.auth_policy,
         operation,
         contract.type_,
+        contract.supports_changes,
         std::iter::empty(),
         None,
         None,

@@ -148,6 +148,7 @@ fn write_files(verified: VerifiedPackage, grants: &Path, directory: &Path) -> Re
                 component: descriptor.component.clone(),
                 operation: operation.clone(),
                 type_: contract.type_,
+                supports_changes: contract.supports_changes,
                 reads: contract
                     .reads()
                     .iter()

@@ -790,6 +790,113 @@ mod tests {
         assert!(*stopping.borrow());
     }
 
+    struct FailedPhases(std::sync::mpsc::Sender<String>);
+
+    impl tracing::field::Visit for &FailedPhases {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "phase" {
+                self.0.send(value.to_owned()).unwrap();
+            }
+        }
+
+        fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for FailedPhases {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                let mut visitor = self;
+                event.record(&mut visitor);
+            }
+        }
+    }
+
+    async fn shutdown_failures(
+        drain: &WorkloadDrain,
+        ingress: impl Future<Output = anyhow::Result<()>>,
+        control: impl Future<Output = anyhow::Result<()>>,
+        host: impl Future<Output = anyhow::Result<()>>,
+    ) -> (anyhow::Error, Vec<String>) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let (send, phases) = std::sync::mpsc::channel();
+        // Keep other test threads from disabling these events in tracing's cache.
+        let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(FailedPhases(send)),
+        );
+        let delay = Duration::from_secs(5);
+        let error = stop_combined_after(
+            async { Ok(()) },
+            std::future::pending(),
+            std::future::pending(),
+            ingress,
+            async { Ok(()) },
+            stop_native_after_control(control, host),
+            Shutdown {
+                stop_http: tokio::sync::watch::channel(false).0,
+                probes: &ProbeState::default(),
+                workload_drain: drain,
+                pools: &test_pools(),
+                delay,
+                budget: shutdown_budget(18, delay).unwrap(),
+            },
+        )
+        .await
+        .unwrap_err();
+        (error, phases.try_iter().collect())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_stop_after_control_failure_reports_both_errors() {
+        let control_returned = Cell::new(false);
+        let (error, phases) = shutdown_failures(
+            &WorkloadDrain::default(),
+            async { Ok(()) },
+            async {
+                control_returned.set(true);
+                Err(std::io::Error::other("control failed").into())
+            },
+            async {
+                assert!(control_returned.get());
+                anyhow::bail!("host stop failed")
+            },
+        )
+        .await;
+        assert!(error.is::<std::io::Error>());
+        assert_eq!(phases, ["control shutdown", "host stop"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_stop_timeout_after_control_failure_returns_deadline_error() {
+        let (error, phases) = shutdown_failures(
+            &WorkloadDrain::default(),
+            async { Ok(()) },
+            async { Err(std::io::Error::other("control failed").into()) },
+            std::future::pending(),
+        )
+        .await;
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(phases, ["control shutdown", "native cleanup"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_logs_http_drain_and_commit_wait_timeouts() {
+        let drain = WorkloadDrain::default();
+        let _commit = drain.admit_commit().unwrap();
+        let (error, phases) =
+            shutdown_failures(&drain, std::future::pending(), async { Ok(()) }, async {
+                Ok(())
+            })
+            .await;
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(phases, ["http drain", "commit wait"]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn held_commit_leaves_time_to_stop_a_resident_workload() {
         let (stop_http, _) = tokio::sync::watch::channel(false);

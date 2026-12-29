@@ -101,6 +101,10 @@ fn crud_interface(
         ));
         request.push(Field::new("change", Type::named("update-change")));
     }
+    super::unique_fields(
+        table.model.name,
+        request.iter().map(|field| field.name().raw_name()),
+    )?;
     interface.type_def(TypeDef::record(format!("{name}-request"), request));
     emit_operation_errors(
         &mut interface,

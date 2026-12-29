@@ -2090,6 +2090,100 @@ fn changes_accept_an_int64_write_revision() {
 }
 
 #[test]
+fn create_columns_cannot_use_the_idempotency_key() {
+    use wamn_package::manifest::IDEMPOTENCY_KEY_FIELD;
+
+    let catalog = catalog_with_columns(&[(IDEMPOTENCY_KEY_FIELD, SqlValueType::Text, true)]);
+    let mut document = create_manifest();
+    document["models"]["gadget"]["operations"]["create"]["writable_fields"] =
+        json!(["stock_id", IDEMPOTENCY_KEY_FIELD]);
+    let error = run(&catalog, &document, &QUERY_SOURCES).unwrap_err();
+    assert_eq!(error.error_type(), GenerateErrorType::InvalidOperation);
+}
+
+#[test]
+fn query_filters_cannot_use_platform_request_names() {
+    let mut document = changes_manifest();
+    let query = &mut document["models"]["gadget"]["operations"]["query"];
+    query["filters"] = json!([]);
+    query["search"] = json!({"fields": ["part_code"]});
+    let package = run(&catalog(false), &document, &[]).unwrap();
+    let source = package
+        .files()
+        .iter()
+        .find(|file| file.path() == "generated/wit/deps/platform-gadget-gadget/package.wit")
+        .unwrap();
+    let mut wit = wit_parser::Resolve::default();
+    wit.push_source(
+        "node.wit",
+        include_str!("../../../../wit/wamn-node/package.wit"),
+    )
+    .unwrap();
+    let package = wit
+        .push_source("gadget.wit", std::str::from_utf8(source.bytes()).unwrap())
+        .unwrap();
+    let query = &wit.interfaces[wit.packages[package].interfaces["query"]];
+    let wit_parser::TypeDefKind::Record(request) = &wit.types[query.types["query-request"]].kind
+    else {
+        panic!("query request must be a record");
+    };
+    for with_sort_and_search in [true, false] {
+        let query = &mut document["models"]["gadget"]["operations"]["query"];
+        if !with_sort_and_search {
+            let fields = query.as_object_mut().unwrap();
+            fields.remove("sort");
+            fields.remove("search");
+        }
+        for field in &request.fields {
+            let name = field.name.replace('-', "_");
+            let catalog = catalog_with_columns(&[(&name, SqlValueType::Text, true)]);
+            document["models"]["gadget"]["operations"]["query"]["filters"] =
+                json!([{"field": name, "match": "is_null"}]);
+            let result = run(&catalog, &document, &[]);
+            if !with_sort_and_search && name == "search" {
+                result.unwrap();
+            } else {
+                let error = result.expect_err(&name);
+                // PostgreSQL reserves `limit`, so column validation rejects it first.
+                let expected = if name == "limit" {
+                    GenerateErrorType::InvalidIdentity
+                } else {
+                    GenerateErrorType::InvalidOperation
+                };
+                assert_eq!(error.error_type(), expected, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn model_columns_cannot_use_platform_changes_row_names() {
+    let document = changes_manifest();
+    let manifest = parsed_manifest(&document);
+    let catalog = catalog(false);
+    let gadget = table(&catalog, "gadget");
+    let rows = super::rust::changes_rows(
+        &"gadget".parse().unwrap(),
+        &manifest.models["gadget"],
+        gadget,
+        crate::key::key_type(gadget).unwrap(),
+    );
+    for field in rows.into_iter().flat_map(|row| row.fields) {
+        let name = field.name.as_str();
+        if gadget.columns().iter().any(|column| column.name() == name) {
+            continue;
+        }
+        let collision = catalog_with_columns(&[(name, SqlValueType::Text, true)]);
+        let error = run(&collision, &document, &[]).expect_err(name);
+        assert_eq!(
+            error.error_type(),
+            GenerateErrorType::InvalidOperation,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn changes_statement_and_data_rows_have_distinct_names() {
     let package = run(&catalog(false), &changes_manifest(), &[]).unwrap();
     let sql = package

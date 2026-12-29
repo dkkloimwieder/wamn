@@ -606,6 +606,47 @@ fn internal_relations_are_not_models_and_their_vocabulary_is_closed() {
     assert!(fixture::try_generate_with(&fixture::catalog_with_unread_table(), &open).is_err());
 }
 
+#[test]
+fn authored_changes_refuse_platform_row_and_parameter_names() {
+    use super::authored_changes::prepare_sql;
+
+    let catalog = fixture::catalog();
+    let mut manifest = parsed(&fixture::manifest());
+    let (name, mut operation) = manifest
+        .custom_operations
+        .remove_entry("changes_line.screen")
+        .unwrap();
+    let mut corpus = fixture::authored_sql().into_iter().collect();
+    let prepared = prepare_sql(&mut corpus, &catalog, &name, &operation)
+        .unwrap()
+        .unwrap()
+        .sql;
+    for statement in prepared.statements.into_values() {
+        for (parameters, fields) in [(false, statement.row), (true, statement.parameters)] {
+            for field in fields {
+                let original = operation.statements.values_mut().next().unwrap();
+                let target = if parameters {
+                    &mut original.parameters
+                } else {
+                    &mut original.row
+                };
+                if target.iter().any(|existing| existing.name == field.name) {
+                    continue;
+                }
+                target.push(field);
+                let error = prepare_sql(&mut corpus, &catalog, &name, &operation).unwrap_err();
+                assert_eq!(error.error_type(), GenerateErrorType::InvalidOperation);
+                let original = operation.statements.values_mut().next().unwrap();
+                if parameters {
+                    original.parameters.pop();
+                } else {
+                    original.row.pop();
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn changes_reads_use_each_model_table_once() -> anyhow::Result<()> {
     use crate::build::{BuildRequest, DescribeMode, generate_prepared, prepare_source};

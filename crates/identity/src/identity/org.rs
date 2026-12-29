@@ -476,7 +476,7 @@ pub async fn org_users_page(
 }
 
 const PROJECT_ENVS_SQL: &str = "SELECT env, e.active FROM registry.project_env p JOIN registry.env e USING (org,env) WHERE p.org = $1 AND p.project = $2 AND p.active \
-    AND identity.is_project_admin($5,p.org,p.env,p.project) AND ($3::text IS NULL OR env > $3) ORDER BY env LIMIT $4";
+    AND ($6 OR identity.is_project_admin($5,p.org,p.env,p.project)) AND ($3::text IS NULL OR env > $3) ORDER BY env LIMIT $4";
 
 /// Read the environments the caller administers, in keyset order.
 pub async fn project_envs_page(
@@ -484,6 +484,7 @@ pub async fn project_envs_page(
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
     caller: &PrincipalId,
+    org_admin: bool,
     after: Option<&str>,
     limit: Option<i64>,
 ) -> Result<Vec<EnvSummary>, IdentityError> {
@@ -493,6 +494,7 @@ pub async fn project_envs_page(
         .bind(after)
         .bind(limit)
         .bind(Uuid::from(*caller))
+        .bind(org_admin)
         .fetch_all(&mut *client)
         .await
         .map_err(|error| database_error(&error))?

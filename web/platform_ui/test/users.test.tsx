@@ -351,6 +351,7 @@ describe("User decisions", () => {
           project === null ? projects : projects.filter((row) => row.project === JSON.parse(project)),
         );
       }
+      if (path.endsWith("/project/list")) return completed({ projects: [{ name: "widgets", active: true }] });
       if (path.endsWith("/env/list")) return completed({ envs: [{ name: "dev", state: "active" }] });
       const [request] = JSON.parse(String(init?.body));
       writes.push({ path, value: request.value });

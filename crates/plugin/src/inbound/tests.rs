@@ -9,7 +9,7 @@ fn request(state: RequestState) -> InboundRequest {
     let operation = "shop:orders/read@1.0.0";
     let route = json!([{
         "attachment_id":"hook","method":"POST","path":"/hook","sealed_operation_id":operation,
-        "body_limit":1024,"operation_deadline_ms":30000,
+        "body_limit":1024,"supports_changes": false, "operation_deadline_ms":30000,
         "auth_policy":{"modes":["signature"],"header":"X-Mac","credential":"org:company:webhook"}
     }]);
     let policy = AppOperation {

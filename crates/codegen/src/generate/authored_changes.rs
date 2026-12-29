@@ -183,6 +183,11 @@ pub(super) fn prepare_sql<'a>(
             .collect(),
         },
     );
+    for statement in prepared.statements.values() {
+        for fields in [&statement.row, &statement.parameters] {
+            super::unique_fields(name, fields.iter().map(|field| field.name.as_str()))?;
+        }
+    }
     Ok(Some(PreparedChanges {
         sql: prepared,
         statement,

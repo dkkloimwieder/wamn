@@ -629,11 +629,13 @@ impl ControlRoutes<'_> {
                 let project = project.expect("env.list requires a project");
                 let envs = self
                     .read(caller, async |connection| {
+                        let org_admin = self.admits(connection, caller, Admission::Org).await?;
                         project_envs_page(
                             connection,
                             self.org,
                             &project,
                             caller,
+                            org_admin,
                             page.after(0),
                             page.read_limit(),
                         )
@@ -1357,7 +1359,7 @@ impl ControlRoutes<'_> {
                     return Ok(true);
                 }
                 Ok(
-                    !project_envs_page(client, self.org, project, caller, None, Some(1))
+                    !project_envs_page(client, self.org, project, caller, false, None, Some(1))
                         .await
                         .map_err(identity_refusal)?
                         .is_empty(),

@@ -102,10 +102,11 @@ pub type RouteContracts = BTreeMap<
     RouteContract,
 >;
 
-/// A route's operation type, read relations, revision field, and idempotency key path.
+/// Operation facts used to build a route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteContract {
     pub type_: OperationType,
+    pub supports_changes: bool,
     reads: BTreeSet<(String, String)>,
     revision: Option<String>,
     pub idempotency: Option<String>,
@@ -181,6 +182,7 @@ pub fn deployment_routes(
             &attachment.auth_policy,
             operation,
             contract.type_,
+            contract.supports_changes,
             contract
                 .reads()
                 .iter()
@@ -378,6 +380,7 @@ mod tests {
     fn route_contract(type_: OperationType) -> RouteContract {
         RouteContract {
             type_,
+            supports_changes: false,
             reads: BTreeSet::new(),
             revision: None,
             idempotency: None,

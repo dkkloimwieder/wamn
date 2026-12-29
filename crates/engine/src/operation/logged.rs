@@ -450,10 +450,13 @@ fn requests<'a>(
     let elements = input
         .as_array()
         .context("operation input is not a request element list")?;
+    if elements.is_empty() {
+        return Err(RequestCountError::Empty).context("invalid request element count");
+    }
     if let Some(maximum) = envelope_maximum
         && elements.len() > maximum as usize
     {
-        return Err(RequestCountError {
+        return Err(RequestCountError::AboveMaximum {
             count: elements.len(),
             maximum,
         })
@@ -486,18 +489,22 @@ fn requests<'a>(
 }
 
 #[derive(Debug)]
-struct RequestCountError {
-    count: usize,
-    maximum: u32,
+enum RequestCountError {
+    Empty,
+    AboveMaximum { count: usize, maximum: u32 },
 }
 
 impl fmt::Display for RequestCountError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "request has {} elements, maximum is {}",
-            self.count, self.maximum
-        )
+        match self {
+            Self::Empty => formatter.write_str("request needs at least one element"),
+            Self::AboveMaximum { count, maximum } => {
+                write!(
+                    formatter,
+                    "request has {count} elements, maximum is {maximum}"
+                )
+            }
+        }
     }
 }
 
@@ -618,6 +625,30 @@ mod tests {
         async fn settle(&mut self, _: Settlement) -> Result<(), SettlementError> {
             unreachable!("a finished claim needs no settlement")
         }
+    }
+
+    #[tokio::test]
+    async fn claimed_command_refuses_empty_input_before_claiming() {
+        let operation = "shop:orders/place@1.0.0".parse().unwrap();
+        let mut backend = LoggedCommand {
+            maximum: 1,
+            claims: 0,
+        };
+        let outcome = invoke(
+            &mut backend,
+            &operation,
+            &json!([]),
+            Some("caller_key"),
+            Entry::Workflow,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let NodeError::InvalidInput(detail) = outcome.unwrap_err() else {
+            panic!("an empty command must return invalid input");
+        };
+        assert_eq!(detail.code.as_deref(), Some("invalid_input"));
+        assert_eq!(backend.claims, 0);
     }
 
     #[tokio::test]

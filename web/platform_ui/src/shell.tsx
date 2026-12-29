@@ -16,6 +16,7 @@ import { errorMessage, value } from "./outcome";
 const Layout = lazy(() => import("./layout"));
 
 export interface ScreenProps {
+  readonly reportProjectActive?: (active: boolean) => void;
   readonly reportPrincipal?: (record: { display_name: string; email: string }) => void;
   readonly transport: Transport;
   readonly holds: Holds;

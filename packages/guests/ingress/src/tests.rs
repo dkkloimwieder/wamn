@@ -172,6 +172,7 @@ impl Backend for FakeBackend {
         self.invocations.push(OperationRequest {
             caller: request.caller.cloned(),
             payload: request.payload,
+            reads_changes: request.reads_changes,
             trace: request.trace,
             if_none_match: request.if_none_match,
         });
@@ -233,6 +234,7 @@ fn route() -> RouteDefinition {
         cache_control: None,
         sealed_operation_id: "test:receipt/create@1.0.0".into(),
         idempotency_rule: Some("request_id".into()),
+        supports_changes: false,
         etag_inputs: None,
         operation_deadline_ms: 30_000,
         read_limits: None,
@@ -533,6 +535,55 @@ fn a_query_read_answers_its_page_as_one_body() {
 }
 
 #[test]
+fn the_operation_selects_list_or_changes_caching_for_the_same_input() {
+    use wamn_routes::http_route_data::{EtagInputs, EtagType, Relation};
+
+    let policy = "private, max-age=10, stale-while-revalidate=60";
+    let element = json!({"changes": {"cursor": "Y3Vyc29y"}});
+    let mut get = head();
+    get.method = "GET".into();
+    let mut read = route();
+    read.method = "GET".into();
+    read.idempotency_rule = None;
+    read.cache_control = Some(policy.into());
+    read.etag_inputs = Some(EtagInputs {
+        release: wamn_digest::canonical_json_sha256(&json!([])),
+        type_: EtagType::List(vec![Relation {
+            schema: "app".into(),
+            name: "items".into(),
+        }]),
+    });
+    get.target = format!("{}?{}", read.path, read_query(element.as_object().unwrap()));
+    for supports_changes in [false, true] {
+        read.supports_changes = supports_changes;
+        let mut backend = FakeBackend::new(read.clone());
+        let output = request(&mut backend, &get, b"");
+        let cache = output.read.unwrap();
+        assert_eq!(
+            cache.cache_control.as_deref(),
+            Some(if supports_changes {
+                "private, no-cache"
+            } else {
+                policy
+            })
+        );
+        let changes = backend.invocations[0].reads_changes;
+        let tag = |cursor, position: &str| {
+            super::entry_response::list_etag(
+                &read,
+                changes,
+                &json!([{"value": {"next_cursor": cursor}}]),
+                Some(position.into()),
+            )
+            .unwrap()
+        };
+        let original = tag("first", "0/1");
+        assert_eq!(original != tag("second", "0/1"), supports_changes);
+        assert_eq!(original != tag("first", "0/2"), !supports_changes);
+    }
+}
+
+#[test]
 fn a_changes_read_is_revalidated_every_time_under_the_target_of_its_list() {
     for (policy, is_public) in [
         ("private, max-age=10, stale-while-revalidate=60", false),
@@ -540,6 +591,7 @@ fn a_changes_read_is_revalidated_every_time_under_the_target_of_its_list() {
     ] {
         let mut read = route();
         read.method = "GET".into();
+        read.supports_changes = true;
         read.cache_control = Some(policy.into());
         let mut get = head();
         get.method = "GET".into();

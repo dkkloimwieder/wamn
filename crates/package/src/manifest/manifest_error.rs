@@ -29,6 +29,11 @@ pub struct ManifestError {
 }
 
 impl ManifestError {
+    #[cfg(test)]
+    pub(super) fn object(&self) -> Option<&str> {
+        self.object.as_deref()
+    }
+
     /// Stable refusal class for callers that must not match display text.
     pub const fn error_type(&self) -> ManifestErrorType {
         self.type_

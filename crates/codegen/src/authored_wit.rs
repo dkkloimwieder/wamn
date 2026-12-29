@@ -264,6 +264,24 @@ pub(crate) fn request_is_wrapped(
         )
 }
 
+fn is_changes_input(world: &Resolve, ty: Type) -> bool {
+    let Ok(TypeDefKind::Option(inner)) = definition(world, ty) else {
+        return false;
+    };
+    let Ok(TypeDefKind::Record(record)) = definition(world, *inner) else {
+        return false;
+    };
+    let expected = [("cursor", Type::String), ("limit", Type::U32)];
+    record.fields.len() == expected.len()
+        && expected.into_iter().all(|(name, ty)| {
+            record.fields.iter().any(|field| {
+                field.name == name
+                    && matches!(definition(world, field.ty), Ok(TypeDefKind::Option(inner))
+                        if member_type(world, *inner) == (false, ty))
+            })
+        })
+}
+
 fn read_input(
     world: &Resolve,
     interface: &Interface,
@@ -294,8 +312,19 @@ fn read_input(
     }
     match definition(world, request)? {
         TypeDefKind::Record(record) => {
+            if changes {
+                crate::generate::unique_fields(
+                    name,
+                    record.fields.iter().map(|field| field.name.as_str()),
+                )?;
+            }
             for field in &record.fields {
-                if !changes || field.name != "changes" {
+                if changes && field.name == "changes" {
+                    ensure!(
+                        is_changes_input(world, field.ty),
+                        "{name}: the platform uses the field name changes"
+                    );
+                } else {
                     read_fields(
                         world,
                         field.ty,
@@ -430,6 +459,12 @@ fn read_result(
     let TypeDefKind::Record(record) = definition(world, members)? else {
         bail!("result fields must be in a record");
     };
+    if changes {
+        crate::generate::unique_fields(
+            name,
+            record.fields.iter().map(|field| field.name.as_str()),
+        )?;
+    }
     for field in &record.fields {
         if changes && field.name == "row-version" {
             ensure!(field.ty == Type::S64, "changes row-version must be s64");
@@ -693,6 +728,52 @@ fn contract_field(path: &str, ty: SqlValueType, nullable: bool) -> ContractField
         description: None,
         references: None,
     }
+}
+
+#[test]
+fn authored_changes_reserve_the_request_field() {
+    let mut world = Resolve::default();
+    let package = world
+        .push_str(
+            "read.wit",
+            r"
+        package sample:items;
+        interface load {
+            record part { cursor: option<string>, limit: option<u32> }
+            record valid { changes: option<part> }
+            record partial { cursor: option<string> }
+            record wrong { cursor: option<string>, limit: option<u64> }
+            record extra { cursor: option<string>, limit: option<u32>, other: string }
+            record missing-limit { changes: option<partial> }
+            record wrong-limit { changes: option<wrong> }
+            record extra-field { changes: option<extra> }
+            record load-row { id: string, row-version: s64, row-version: s64 }
+            variant load-result { rows(list<load-row>) }
+            record repeated { changes: option<part>, changes: option<part> }
+            record scalar { changes: string }
+        }
+    ",
+        )
+        .unwrap();
+    let interface = &world.interfaces[world.packages[package].interfaces["load"]];
+    let mut operation: AuthoredOperation = serde_json::from_value(serde_json::json!({
+        "type": "projection", "visibility": "private", "changes": true, "input": {}
+    }))
+    .unwrap();
+    let valid = Type::Id(interface.types["valid"]);
+    read_input(&world, interface, "load", &mut operation, valid).unwrap();
+    for ty in [
+        "repeated",
+        "scalar",
+        "missing-limit",
+        "wrong-limit",
+        "extra-field",
+    ] {
+        let request = Type::Id(interface.types[ty]);
+        assert!(read_input(&world, interface, "load", &mut operation, request).is_err());
+    }
+    let result = Type::Id(interface.types["load-result"]);
+    assert!(read_result(&world, interface, "load", &mut operation, result).is_err());
 }
 
 #[cfg(test)]

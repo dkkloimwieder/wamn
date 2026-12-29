@@ -34,6 +34,7 @@ struct TraceContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OperationRequest<Caller> {
     payload: String,
+    reads_changes: bool,
     caller: Option<Caller>,
     trace: Option<TraceContext>,
     /// The conditional read tag compared by the entry.
@@ -166,8 +167,9 @@ async fn try_handle<B: Backend>(
     backend
         .validate_input(&route, &payload)
         .map_err(schema_error)?;
+    let reads_changes = is_changes_read(&route, &body_json);
     let cache_control = route.cache_control.take().map(|value| {
-        if is_changes_read(&body_json) {
+        if reads_changes {
             changes_cache_control(&value)
         } else {
             value
@@ -179,6 +181,7 @@ async fn try_handle<B: Backend>(
         .filter(|value| !value.is_empty());
     let request = OperationRequest {
         payload,
+        reads_changes,
         caller: caller.as_ref(),
         trace,
         if_none_match,
@@ -199,11 +202,12 @@ async fn try_handle<B: Backend>(
 }
 
 /// Whether a list read requests changes since a cursor.
-fn is_changes_read(input: &Value) -> bool {
-    input
-        .get(0)
-        .and_then(|request_element| request_element.get("changes"))
-        .is_some_and(Value::is_object)
+fn is_changes_read(route: &RouteDefinition, input: &Value) -> bool {
+    route.supports_changes
+        && input
+            .get(0)
+            .and_then(|request_element| request_element.get("changes"))
+            .is_some_and(Value::is_object)
 }
 
 /// Cache-Control keeps the list's target and requires revalidation on every read.

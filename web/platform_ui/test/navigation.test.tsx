@@ -12,7 +12,7 @@ import Layout from "../src/layout";
 import { Appearance } from "../src/appearance";
 import { controlSections } from "../src/projects";
 import { userSections } from "../src/users";
-import { CONTROL, identity, input } from "./fixtures";
+import { CONTROL, identity, input, renderControl } from "./fixtures";
 
 function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"]) {
   const session = identity(true, {
@@ -131,6 +131,7 @@ function mountNavigation(path: string) {
           org_admin: true,
           projects: ["widgets", "gadgets"].map((project) => ({ project, admin_envs: ["dev", "prod"] })),
         }}
+        projectActive
         holds={() => true}
         params={params}
         address={createAddress()}
@@ -294,6 +295,76 @@ describe("control hierarchy navigation", () => {
     window.dispatchEvent(new PopStateEvent("popstate"));
     await switcher("Environment gadgets/prod");
     await selectedTarget("Workloads");
+  });
+
+  it("omits the environment link from breadcrumbs for a stopped project", async () => {
+    renderControl(
+      "projects/widgets/dev/members",
+      controlSections,
+      async () => Response.json([{ value: { projects: [{ name: "widgets", active: false }] } }]),
+      { org_admin: true, projects: [] },
+    );
+    const trail = within(await screen.findByRole("navigation", { name: "Platform location" }));
+    await trail.findByRole("heading", { name: "Members" });
+    expect(trail.queryByRole("link", { name: "dev" })).toBeNull();
+  });
+
+  it("keeps the activation result when the project list fails to refresh", async () => {
+    let activated = false;
+    renderControl(
+      "projects/widgets",
+      controlSections,
+      async (url, init) => {
+        const path = new URL(String(url), "http://localhost").pathname;
+        if (path.endsWith("/project/list"))
+          return activated
+            ? new Response(null, { status: 503 })
+            : Response.json([{ value: { projects: [{ name: "widgets", active: false }] } }]);
+        if (path.endsWith("/env/list")) return Response.json([{ value: { envs: [{ name: "dev", state: "active" }] } }]);
+        const [{ request_id }] = JSON.parse(String(init?.body));
+        activated = true;
+        return Response.json([{ request_id, value: { project: "widgets", status: "active", jobs: [] } }]);
+      },
+      { org_admin: true, projects: [] },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Activate project" }));
+    await screen.findByRole("alert");
+    expect(screen.getByText("active")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Deactivate project" })).toBeTruthy();
+    await screen.findByRole("link", { name: "dev" });
+  });
+
+  it("updates environment links after project activation and deactivation", async () => {
+    let active = false;
+    renderControl(
+      "projects/widgets",
+      controlSections,
+      async (url, init) => {
+        const path = new URL(String(url), "http://localhost").pathname;
+        if (path.endsWith("/project/list"))
+          return Response.json([{ value: { projects: [{ name: "widgets", active }] } }]);
+        if (path.endsWith("/env/list")) return Response.json([{ value: { envs: [{ name: "dev", state: "active" }] } }]);
+        if (path.endsWith("/member/list")) return Response.json([{ value: { members: [] } }]);
+        active = path.endsWith("/project/activate");
+        const [{ request_id }] = JSON.parse(String(init?.body));
+        return Response.json([
+          { request_id, value: { project: "widgets", status: active ? "active" : "inactive", jobs: [] } },
+        ]);
+      },
+      { org_admin: true, projects: [] },
+    );
+    const activate = await screen.findByRole("button", { name: "Activate project" });
+    const pane = within(screen.getByRole("navigation", { name: "Primary navigation" }));
+    expect(pane.queryByRole("link", { name: "dev" })).toBeNull();
+    fireEvent.click(activate);
+    await pane.findByRole("link", { name: "dev" });
+    const deactivate = await screen.findByRole<HTMLButtonElement>("button", { name: "Deactivate project" });
+    await waitFor(() => expect(deactivate.disabled).toBe(false));
+    fireEvent.click(deactivate);
+    const dialog = within(await screen.findByRole("alertdialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Deactivate project" }));
+    await screen.findByRole("button", { name: "Activate project" });
+    await waitFor(() => expect(pane.queryByRole("link", { name: "dev" })).toBeNull());
   });
 
   it("opens the Control splash for multiple held projects", async () => {

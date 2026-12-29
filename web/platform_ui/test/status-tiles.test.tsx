@@ -79,6 +79,39 @@ describe("Environment tiles", () => {
 });
 
 describe("Control splash", () => {
+  it("skips links and status reads for stopped projects", async () => {
+    const reads: string[] = [];
+    const transport = createTransport({
+      baseUrl: "",
+      fetch: async (url) => {
+        const address = new URL(String(url), "http://localhost");
+        if (address.pathname.endsWith("/project/list"))
+          return Response.json([
+            { value: { projects: [{ name: "old", active: false }, { name: "current", active: true }] } },
+          ]);
+        const project = JSON.parse(address.searchParams.get("project")!);
+        if (address.pathname.endsWith("/env/list"))
+          return Response.json([{ value: { envs: [{ name: project, state: "active" }] } }]);
+        reads.push(project);
+        return Response.json([{ value: status }]);
+      },
+    });
+    render(() => (
+      <ControlHome
+        transport={transport}
+        holds={() => true}
+        controlMine={{ org_admin: true, projects: [] }}
+        params={{ aud: CONTROL }}
+        search={{}}
+        open={() => {}}
+      />
+    ));
+    await screen.findByRole("link", { name: "current" });
+    expect(screen.getByRole("heading", { level: 2, name: "old" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "old" })).toBeNull();
+    expect(reads).toEqual(["current"]);
+  });
+
   it.each([true, false])(
     "groups environments by project and isolates failed reads (org admin: %s)",
     async (orgAdmin) => {

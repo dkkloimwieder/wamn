@@ -10,6 +10,7 @@ pub struct RouteDefinition {
     pub path: String,
     pub method: String,
     pub body_limit: u64,
+    pub supports_changes: bool,
     pub cache_control: Option<String>,
     pub sealed_operation_id: String,
     pub idempotency_rule: Option<String>,
@@ -90,6 +91,7 @@ pub fn route_definition<'a>(
     auth_policy: &serde_json::Value,
     operation: &CanonicalName,
     type_: OperationType,
+    supports_changes: bool,
     reads: impl Iterator<Item = (&'a str, &'a str)>,
     revision: Option<&str>,
     idempotency: Option<&str>,
@@ -107,6 +109,7 @@ pub fn route_definition<'a>(
             None => ADAPTER_GOVERNED_BYTES,
         };
         Some(RouteDefinition {
+            supports_changes,
             read_limits: type_.is_read().then(|| {
                 let request_element_schema = &definition["input-schema"]["items"];
                 let properties = &request_element_schema["properties"];
@@ -248,6 +251,7 @@ mod tests {
                 &json!({"modes": ["pat"]}),
                 &operation,
                 wamn_package::OperationType::Query,
+                false,
                 std::iter::empty(),
                 None,
                 None,

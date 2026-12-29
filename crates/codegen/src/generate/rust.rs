@@ -241,6 +241,12 @@ fn query_accessor(
     operation: &OperationDeclaration,
 ) -> Result<(), GenerateError> {
     let changes_rows = changes_rows(validated.name, model, validated.table, key);
+    for row in &changes_rows {
+        super::unique_fields(
+            validated.name,
+            row.fields.iter().map(|field| field.name.as_str()),
+        )?;
+    }
     let query_row = changes_rows
         .first()
         .map_or(model_row, |row| row.name.as_str());
@@ -475,7 +481,7 @@ pub(super) fn changes_record_name(model_type: &str) -> String {
 ///
 /// Both statements return one outer row even when no model row matched, so
 /// every column is nullable (`crate::sql::query`, `crate::sql::changes`).
-fn changes_rows(
+pub(super) fn changes_rows(
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
     table: &Table,

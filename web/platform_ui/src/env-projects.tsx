@@ -5,10 +5,16 @@ import { Button, FieldError, Input } from "@wfe/components/fields";
 import { DashboardPanel } from "@wfe/components/layout";
 import { createForm, type FormRowErrors } from "@wfe/form";
 import { FormView, type FormDescription } from "@wfe/generator";
-import { envRoutes, project, projectEnv, type EnvironmentDocument } from "./control-client";
+import {
+  envRoutes,
+  project,
+  projectEnv,
+  type EnvironmentDocument,
+  type ProjectListResultProjects,
+} from "./control-client";
 import { JobStatus } from "./job-status";
 import { errorMessage, value } from "./outcome";
-import { createLoad, Records } from "./records";
+import { createLoad, Records, StateBadge } from "./records";
 import type { ScreenProps } from "./shell";
 
 type EnvProject = EnvironmentDocument["projects"][number];
@@ -165,13 +171,14 @@ export function EnvironmentProjects(props: {
   onCleanup(() => controller.abort());
   const options = { signal: controller.signal };
   const [document, setDocument] = createSignal<EnvironmentDocument>();
+  const [activeNames, setActiveNames] = createSignal<ReadonlySet<string>>(new Set());
   const [changes, setChanges] = createSignal<ReadonlyMap<string, EnvProject>>(new Map());
   const [editor, setEditor] = createSignal<{ entry?: EnvProject; choices: readonly string[] }>();
   const [busy, setBusy] = createSignal(false);
   const [needsReload, setNeedsReload] = createSignal(false);
   const [confirmation, setConfirmation] = createSignal<{ name: string; data: boolean }>();
   const [typedName, setTypedName] = createSignal("");
-  const [job, setJob] = createSignal<{ id: string; project: string; afterSuccess: () => Promise<void> }>();
+  const [job, setJob] = createSignal<{ id: string; projects: readonly string[] }>();
   const installed = (name: string) => document()?.projects.some((entry) => entry.name === name);
   const projects = createMemo(() => {
     const saved = document()?.projects ?? [];
@@ -182,27 +189,43 @@ export function EnvironmentProjects(props: {
       ...[...draft.values()].filter((entry) => !names.has(entry.name)),
     ];
   });
+  const activeProjects = createMemo(() => projects().filter((entry) => activeNames().has(entry.name)));
+  const updateActiveNames = (entries: readonly ProjectListResultProjects[]) => {
+    const names = new Set(entries.filter((entry) => entry.active).map((entry) => entry.name));
+    setActiveNames(names);
+    return names;
+  };
   let read = 0;
+  let projectRead = 0;
   const refresh = async () => {
     const request = ++read;
-    const result = await envRoutes.document(props.transport, [{ env: props.env }], options);
+    const listRequest = ++projectRead;
+    const [result, listed] = await Promise.all([
+      envRoutes.document(props.transport, [{ env: props.env }], options),
+      project.list(props.transport, [{}], options),
+    ]);
     if (!active() || request !== read) return;
     props.onMissing(result.status === "refused" && result.code === "env_not_found");
-    setDocument(value(result));
+    const saved = value(result);
+    if (listRequest === projectRead) {
+      updateActiveNames(value(listed).projects);
+      setTrouble(undefined);
+    }
+    setDocument(saved);
     setNeedsReload(false);
-    setTrouble(undefined);
   };
   run(refresh);
 
   const add = async () => {
+    if (busy()) return;
     setBusy(true);
     setTrouble(undefined);
+    const listRequest = ++projectRead;
     try {
-      const list = value(await project.list(props.transport, [{}], options)).projects;
-      if (!active()) return;
-      const choices = list
-        .filter((entry) => entry.active && !projects().some(({ name }) => name === entry.name))
-        .map((entry) => entry.name);
+      const listed = await project.list(props.transport, [{}], options);
+      if (!active() || listRequest !== projectRead) return;
+      const names = updateActiveNames(value(listed).projects);
+      const choices = [...names].filter((name) => !projects().some((entry) => entry.name === name));
       if (choices.length) setEditor({ choices });
       else setTrouble("There are no other active projects to add.");
     } catch (error) {
@@ -211,19 +234,19 @@ export function EnvironmentProjects(props: {
       if (active()) setBusy(false);
     }
   };
-  const discard = (name: string) => {
+  const discard = (names: readonly string[]) => {
     const next = new Map(changes());
-    next.delete(name);
+    for (const name of names) next.delete(name);
     setChanges(next);
   };
-  const start = async (name: string, submit: () => Promise<{ job: string }>, afterSuccess: () => Promise<void>) => {
+  const start = async (names: readonly string[], submit: () => Promise<{ job: string }>) => {
     if (busy()) return;
     setBusy(true);
     setTrouble(undefined);
     setJob(undefined);
     try {
       const result = await submit();
-      if (active()) setJob({ id: result.job, project: name, afterSuccess });
+      if (active()) setJob({ id: result.job, projects: names });
     } catch (error) {
       if (active()) {
         setTrouble(errorMessage(error));
@@ -233,11 +256,11 @@ export function EnvironmentProjects(props: {
   };
   const apply = () => {
     const saved = document();
-    const draft = projects();
+    const draft = activeProjects();
     const first = draft[0];
     if (needsReload() || !saved || !first) return;
     void start(
-      first.name,
+      draft.map((entry) => entry.name),
       async () =>
         value(
           await envRoutes.configure(
@@ -253,15 +276,11 @@ export function EnvironmentProjects(props: {
             options,
           ),
         ),
-      async () => {
-        await refresh();
-        if (active()) setChanges(new Map());
-      },
     );
   };
   const remove = (name: string, data: boolean) => {
     void start(
-      name,
+      [name],
       async () =>
         value(
           await projectEnv.deactivate(
@@ -276,11 +295,6 @@ export function EnvironmentProjects(props: {
             options,
           ),
         ),
-      async () => {
-        setNeedsReload(true);
-        discard(name);
-        await refresh();
-      },
     );
   };
 
@@ -297,13 +311,14 @@ export function EnvironmentProjects(props: {
         <Records
           alignment={{ instances: "right" }}
           embedded
-          create={{ label: "Add project", run: () => void add(), disabled: busy() || !!editor() }}
+          create={{ label: "Add project", run: add, disabled: busy() || !!editor() }}
           title="Projects"
           rows={projects()}
           rowKey={(entry) => entry.name}
           refresh={() => (busy() ? undefined : refresh())}
           columns={[
             { id: "name", size: 125, header: "Project", accessorKey: "name" },
+            { id: "state", size: 125, header: "Project state" },
             { id: "instances", size: 85, header: "Instances", accessorFn: (entry) => entry.database.instances },
             { id: "storage", size: 85, header: "Storage", accessorFn: (entry) => entry.database.storage },
             { id: "cpu", size: 60, header: "CPU", accessorFn: (entry) => entry.database.cpu },
@@ -329,6 +344,7 @@ export function EnvironmentProjects(props: {
             { id: "actions", size: 64, header: "Actions" },
           ]}
           cells={{
+            state: (cell) => <StateBadge value={activeNames().has(cell.row.name) ? "active" : "inactive"} />,
             actions: (cell) => (
               <DropdownMenu>
                 <DropdownMenu.Trigger
@@ -341,13 +357,16 @@ export function EnvironmentProjects(props: {
                 </DropdownMenu.Trigger>
                 <DropdownMenu.Portal>
                   <DropdownMenu.Content>
-                    <DropdownMenu.Item onSelect={() => setEditor({ entry: cell.row, choices: [cell.row.name] })}>
+                    <DropdownMenu.Item
+                      disabled={!activeNames().has(cell.row.name)}
+                      onSelect={() => setEditor({ entry: cell.row, choices: [cell.row.name] })}
+                    >
                       Edit
                     </DropdownMenu.Item>
                     <Show
                       when={installed(cell.row.name)}
                       fallback={
-                        <DropdownMenu.Item onSelect={() => discard(cell.row.name)}>Discard project</DropdownMenu.Item>
+                        <DropdownMenu.Item onSelect={() => discard([cell.row.name])}>Discard project</DropdownMenu.Item>
                       }
                     >
                       <DropdownMenu.Item onSelect={() => setConfirmation({ name: cell.row.name, data: false })}>
@@ -369,12 +388,15 @@ export function EnvironmentProjects(props: {
           }}
         />
         <FormActions align="start">
-          <Button disabled={busy() || !!editor() || needsReload() || projects().length === 0} onClick={apply}>
+          <Button disabled={busy() || !!editor() || needsReload() || activeProjects().length === 0} onClick={apply}>
             Apply
           </Button>
         </FormActions>
         <Show when={projects().length === 0}>
           <p>Add a project before applying. An environment document requires at least one project to apply.</p>
+        </Show>
+        <Show when={projects().length > 0 && activeProjects().length === 0}>
+          <p>Apply requires an active project. Activate a project or add an active project.</p>
         </Show>
         <Show when={editor()} keyed>
           {(selected) => (
@@ -436,13 +458,15 @@ export function EnvironmentProjects(props: {
         {(submitted) => (
           <JobStatus
             transport={props.transport}
-            target={{ env: props.env, project: submitted.project }}
+            target={{ env: props.env, project: submitted.projects[0]! }}
             job={submitted.id}
             status={envRoutes.operationStatus}
             onDone={async (error, state) => {
               try {
                 if (state === "succeeded") {
-                  await submitted.afterSuccess();
+                  setNeedsReload(true);
+                  discard(submitted.projects);
+                  await refresh();
                   if (active()) props.onChanged();
                 } else if (error) setTrouble(error);
               } catch (failure) {

@@ -160,10 +160,19 @@ function memberScope(project: string, env?: string) {
   return { project, ...(env ? { env } : {}) };
 }
 
-function createProjectLoad(props: ScreenProps, load: (current: () => boolean) => Promise<boolean>, reset?: () => void) {
+function createProjectLoad(
+  props: ScreenProps,
+  load: (current: () => boolean) => Promise<boolean>,
+  reset?: () => void,
+  loadInactive = false,
+) {
   const loading = createLoad();
   const { active, setTrouble, run } = loading;
   const [state, setState] = createSignal<ReturnType<typeof projectState>>();
+  const setProjectActive = (active: boolean) => {
+    setState(projectState(active));
+    props.reportProjectActive?.(active);
+  };
   const [missing, setMissing] = createSignal(false);
   const [loaded, setLoaded] = createSignal(false);
   let generation = 0;
@@ -176,10 +185,10 @@ function createProjectLoad(props: ScreenProps, load: (current: () => boolean) =>
         (entry) => entry.name === props.params.project,
       );
       if (!current()) return;
+      setProjectActive(found?.active === true);
       setMissing(!found);
       if (!found) return;
-      setState(projectState(found.active));
-      if (!found.active) {
+      if (!found.active && !loadInactive) {
         setLoaded(true);
         return;
       }
@@ -203,7 +212,7 @@ function createProjectLoad(props: ScreenProps, load: (current: () => boolean) =>
       };
     },
   );
-  return { ...loading, refresh, state, missing, loaded };
+  return { ...loading, refresh, state, setProjectActive, missing, loaded };
 }
 
 async function listProjectMembers(props: ScreenProps, current: () => boolean) {
@@ -273,8 +282,10 @@ function ProjectPage(props: ScreenProps): JSX.Element {
     void write(async () => {
       const result = await command(transport, [{ project: target }]);
       if (load.active() && name() === target) {
-        if (result.status === "completed") jobs.start(result.value.jobs);
-        else if (result.status === "refused" && result.code === "job_not_started") {
+        if (result.status === "completed") {
+          load.setProjectActive(result.value.status === "active");
+          jobs.start(result.value.jobs);
+        } else if (result.status === "refused" && result.code === "job_not_started") {
           const { env, completed } = jobNotStarted(result.detail);
           jobs.start(completed);
           load.run(load.refresh);
@@ -370,45 +381,44 @@ function EnvTable(props: ScreenProps): JSX.Element {
       return true;
     },
     envPage.reset,
+    true,
   );
   return (
     <Show when={!missing()} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
-      <Show when={state() !== "inactive"}>
-        <>
-          <Show when={props.holds(envRoutes.document.route.operation)}>
-            <Page>
-              <FormView
-                description={{
-                  id: "open-environment",
-                  fields: [{ field: "env", label: "Environment name", control: "text" }],
-                  submit: { id: "open", label: "Open environment" },
-                }}
-                bindings={{ form: open }}
-              />
-            </Page>
-          </Show>
-          <Records
-            refresh={refresh}
-            paging={envPage}
-            formats={{ state: "badge" }}
-            title="Environments"
-            rows={envPage.rows()}
-            rowKey={(env) => env.name}
-            columns={[
-              { id: "env", header: controlFields.grantMember.env.title },
-              { id: "state", header: controlFields.env.state.title, accessorKey: "state" },
-            ]}
-            cells={{
-              env: (cell) => (
-                <RecordLink screen={props} path={projectPath(props.params.project!, cell.row.name)}>
-                  {cell.row.name}
-                </RecordLink>
-              ),
+      <Show when={state() === "active" && props.holds(envRoutes.document.route.operation)}>
+        <Page>
+          <FormView
+            description={{
+              id: "open-environment",
+              fields: [{ field: "env", label: "Environment name", control: "text" }],
+              submit: { id: "open", label: "Open environment" },
             }}
+            bindings={{ form: open }}
           />
-        </>
+        </Page>
       </Show>
+      <Records
+        refresh={refresh}
+        paging={envPage}
+        formats={{ state: "badge" }}
+        title="Environments"
+        rows={envPage.rows()}
+        rowKey={(env) => env.name}
+        columns={[
+          { id: "env", header: controlFields.grantMember.env.title },
+          { id: "state", header: controlFields.env.state.title, accessorKey: "state" },
+        ]}
+        cells={{
+          env: (cell) => (
+            <Show when={state() !== "inactive"} fallback={cell.row.name}>
+              <RecordLink screen={props} path={projectPath(props.params.project!, cell.row.name)}>
+                {cell.row.name}
+              </RecordLink>
+            </Show>
+          ),
+        }}
+      />
     </Show>
   );
 }

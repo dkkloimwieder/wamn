@@ -2,6 +2,9 @@
 
 pub(crate) use wamn_routes::route_http::retry;
 
+use serde_json::{Value, json};
+use wamn_routes::http_route_data::{EtagType, RouteDefinition};
+
 use crate::bindings::wamn::operation::operation;
 use crate::{HttpResponse, error_response};
 
@@ -15,10 +18,47 @@ pub(crate) fn boundary(error: &operation::Refusal, id: &str) -> HttpResponse {
     }
 }
 
+/// Both weak ETags include the release. A list response also uses the
+/// relations and WAL position. A changes response uses the next cursor.
+/// An empty changes result keeps the same cursor and ETag.
+pub(crate) fn list_etag(
+    route: &RouteDefinition,
+    reads_changes: bool,
+    result: &Value,
+    position: Option<String>,
+) -> Option<String> {
+    let inputs = route.etag_inputs.as_ref()?;
+    if reads_changes {
+        let [outcome] = result.as_array()?.as_slice() else {
+            return None;
+        };
+        let cursor = outcome.get("value")?.get("next_cursor")?.as_str()?;
+        return Some(format!(
+            "W/\"{}\"",
+            tag_digest(&json!(["changes", inputs.release, cursor]))
+        ));
+    }
+    let EtagType::List(relations) = &inputs.type_ else {
+        return None;
+    };
+    let position = position?;
+    let relations = relations
+        .iter()
+        .map(|relation| json!([relation.schema, relation.name]))
+        .collect::<Vec<_>>();
+    Some(format!(
+        "W/\"{}\"",
+        tag_digest(&json!(["list", inputs.release, relations, position]))
+    ))
+}
+
+pub(crate) fn tag_digest(value: &Value) -> String {
+    wamn_digest::canonical_json_sha256(value).hex()[..32].to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
 
     #[test]
     fn capture_retry_reports_the_delay_and_rounds_the_header_up() {
