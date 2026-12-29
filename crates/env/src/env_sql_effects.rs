@@ -166,20 +166,22 @@ pub(crate) async fn host_projects(
     system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
-    excluded: Option<&ProjectId>,
+    excluded: &[&str],
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<(Vec<ProjectId>, i32)> {
     let mut client = system.client().await;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut client).await?;
     let projects: Vec<ProjectId> = sqlx::query_scalar::<_, String>(
-        "SELECT project FROM registry.project_env WHERE org=$1 AND env=$2 AND active
-         AND ($3::text IS NULL OR project<>$3)
-         AND schema_mode IS NOT NULL ORDER BY project",
+        "SELECT d.project FROM registry.project_env d
+         JOIN registry.project p ON (p.org,p.id)=(d.org,d.project)
+         WHERE d.org=$1 AND d.env=$2 AND d.active AND p.active
+         AND d.project <> ALL($3::text[])
+         AND d.schema_mode IS NOT NULL ORDER BY d.project",
     )
     .bind(org.as_str())
     .bind(env.as_str())
-    .bind(excluded.map(wamn_registry::ProjectId::as_str))
+    .bind(excluded)
     .fetch_all(&mut *tx)
     .await?
     .into_iter()

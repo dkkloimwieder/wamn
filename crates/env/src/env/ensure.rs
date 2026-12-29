@@ -19,7 +19,6 @@ pub(super) async fn suspend_project(
     triple: &Triple,
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<()> {
-    let name = name::env_host_name(&triple.org, &triple.env);
     let values = read_host_values(
         platform,
         system,
@@ -30,6 +29,15 @@ pub(super) async fn suspend_project(
     )
     .await?;
     super::release::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
+    wait_for_unmount(platform, system, triple).await
+}
+
+pub(super) async fn wait_for_unmount(
+    platform: &Platform,
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<()> {
+    let name = name::env_host_name(&triple.org, &triple.env);
     let connection = env_sql_effects::connection(system, triple).await?;
     let login = name::project_login_certificate(&connection.database, wamn_role::PLATFORM_LOGIN);
     wait_for_hosts(platform, &name, |pod| {
@@ -99,8 +107,14 @@ pub(super) async fn read_host_values(
     excluded: Option<&ProjectId>,
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<Value> {
-    let (projects, drain_bound_seconds) =
-        read_host_projects(system, org, env, excluded, drain_bound_seconds).await?;
+    let (projects, drain_bound_seconds) = read_host_projects(
+        system,
+        org,
+        env,
+        excluded.map(ProjectId::as_str).as_slice(),
+        drain_bound_seconds,
+    )
+    .await?;
     let capacity = env_sql_effects::host_capacity(system, org, env).await?;
     let stop = !env_sql_effects::env_active(system, org, env).await?;
     render_host_values(
@@ -119,7 +133,7 @@ pub(super) async fn read_host_projects(
     system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
-    excluded: Option<&ProjectId>,
+    excluded: &[&str],
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<(Map<String, Value>, i32)> {
     let (projects, drain_bound_seconds) =
@@ -136,6 +150,14 @@ pub(super) async fn read_host_projects(
     Ok((eligible, drain_bound_seconds))
 }
 
+pub(super) fn empty_host_values(
+    org: &OrgId,
+    env: &EnvName,
+    projects: &Map<String, Value>,
+) -> Option<Value> {
+    projects.is_empty().then(|| json!({"org":org, "env":env}))
+}
+
 pub(super) async fn render_host_values(
     platform: &Platform,
     org: &OrgId,
@@ -145,8 +167,8 @@ pub(super) async fn render_host_values(
     capacity: HostCapacity,
     stop: bool,
 ) -> anyhow::Result<Value> {
-    if projects.is_empty() {
-        return Ok(json!({"org":org, "env":env}));
+    if let Some(values) = empty_host_values(org, env, projects) {
+        return Ok(values);
     }
 
     let image = platform

@@ -43,11 +43,12 @@ struct StoredEnvironment {
     projects: Json<Vec<StoredProject>>,
 }
 
-#[derive(Deserialize)]
-struct StoredProject {
-    project: ProjectId,
-    instance_suffix: InstanceSuffix,
-    applied: AppliedProjectSettings,
+#[derive(Debug, Deserialize)]
+pub(crate) struct StoredProject {
+    pub project: ProjectId,
+    pub active: bool,
+    pub instance_suffix: InstanceSuffix,
+    pub applied: AppliedProjectSettings,
     schema_mode: Option<SchemaMode>,
     apps: BTreeMap<AppName, AppSelection>,
 }
@@ -66,7 +67,7 @@ async fn read_applied_environment(
                     FROM registry.env_integration WHERE $3 AND org=e.org AND env=e.env), '{}') AS connections,
                 COALESCE((SELECT jsonb_agg(jsonb_build_object(
                     'project', p.project, 'instance_suffix', p.instance_suffix, 'applied', p.applied,
-                    'schema_mode', p.schema_mode,
+                    'active', project.active, 'schema_mode', p.schema_mode,
                     'apps', COALESCE((SELECT jsonb_object_agg(a.app, jsonb_build_object(
                         'client', CASE WHEN a.client_package IS NOT NULL
                             THEN jsonb_build_object('package', a.client_package, 'web', a.client_web) END,
@@ -77,6 +78,7 @@ async fn read_applied_environment(
                         WHERE $3 AND (a.org,a.env,a.project)=(p.org,p.env,p.project) AND a.active), '{}')
                     ) ORDER BY p.project)
                     FROM registry.project_env p
+                    JOIN registry.project project ON (project.org,project.id)=(p.org,p.project)
                     WHERE (p.org,p.env)=(e.org,e.env) AND p.active AND p.applied IS NOT NULL), '[]') AS projects
          FROM registry.env e LEFT JOIN registry.target t ON t.id=e.target_id
          WHERE e.org=$1 AND e.env=$2",
@@ -88,18 +90,15 @@ async fn read_applied_environment(
     .await
 }
 
-/// Read the chart settings of active projects with applied settings.
+/// Read all active deployments with saved settings, including inactive projects.
 pub(crate) async fn active_applied(
     connection: &mut sqlx::PgConnection,
     org: &OrgId,
     env: &EnvName,
-) -> Result<Vec<(ProjectId, InstanceSuffix, AppliedProjectSettings)>, sqlx::Error> {
+) -> Result<Vec<StoredProject>, sqlx::Error> {
     Ok(read_applied_environment(connection, org, env, false)
         .await?
-        .into_iter()
-        .flat_map(|row| row.projects.0)
-        .map(|project| (project.project, project.instance_suffix, project.applied))
-        .collect())
+        .map_or_default(|row| row.projects.0))
 }
 
 /// Rebuild the environment document from the registry, if the environment exists.
