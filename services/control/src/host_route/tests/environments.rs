@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use wamn_app::native_routes::Refusal;
+use wamn_env::env::worker::{EnvOperation, Task};
 use wamn_identity::identity::{create_or_reuse_user, org};
 use wamn_identity_protocol::records::MemberGrants;
 use wamn_routes::host_wire::EnvJob;
@@ -396,17 +397,22 @@ impl Environments {
         routes.start_jobs(&project, None, mirrors).await
     }
 
-    fn submitted_job(&mut self, env: &str) -> anyhow::Result<Value> {
-        let job = self.server.created.try_recv()?;
+    fn submitted_request<T: serde::de::DeserializeOwned>(&mut self) -> anyhow::Result<(Value, T)> {
+        let mut job = self.server.created.try_recv()?;
         let config = self.server.created.try_recv()?;
-        let name = &job["metadata"]["name"];
-        assert_eq!(config["metadata"]["ownerReferences"][0]["name"], *name);
-        let task = serde_json::from_str(
+        let name = job["metadata"]["name"].take();
+        assert_eq!(config["metadata"]["ownerReferences"][0]["name"], name);
+        let request = serde_json::from_str(
             config["data"]["request.json"]
                 .as_str()
                 .context("worker input")?,
         )?;
-        let wamn_env::env::worker::Task::EnvCompute { env: submitted, .. } = task else {
+        Ok((name, request))
+    }
+
+    fn submitted_job(&mut self, env: &str) -> anyhow::Result<Value> {
+        let (name, task) = self.submitted_request()?;
+        let Task::EnvCompute { env: submitted, .. } = task else {
             anyhow::bail!("expected an environment compute task");
         };
         assert_eq!(submitted.as_str(), env);
@@ -518,6 +524,55 @@ async fn only_org_admin_reads_compute_job_while_project_is_inactive() -> anyhow:
     let (status, body) = f.dev_read(route, input()).await?;
     assert_eq!(status, 200);
     assert_eq!(body[0]["value"]["job"], job["job"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn only_org_admin_deactivates_deployment_while_project_is_inactive() -> anyhow::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct WorkerRequest {
+        task: Task,
+    }
+
+    let mut f = Environments::start().await?;
+    let route = "project_env/deactivate";
+    let input = |env: &str| json!({"project":"alpha","env":env,"data":false});
+    for (change, active) in [("project/deactivate", false), ("project/activate", true)] {
+        f.change_status(change, json!({"project":"alpha"})).await?;
+        f.submitted_job("dev")?;
+        f.submitted_job("prod")?;
+        assert!(f.server.created.is_empty());
+
+        let denied = if active { "prod" } else { "dev" };
+        let (status, body) = f.post(&f.dev, route, input(denied)).await?;
+        assert_eq!(status, 403);
+        assert_eq!(body["error"]["code"], "permission-denied");
+        assert!(f.server.created.is_empty());
+
+        for owner in [true, false] {
+            if !owner && !active {
+                continue;
+            }
+            let token = if owner { &f.owner } else { &f.dev };
+            let (status, body) = f.post(token, route, input("dev")).await?;
+            assert_eq!(status, 200);
+            let (name, request) = f.submitted_request::<WorkerRequest>()?;
+            assert_eq!(body[0]["value"]["job"], name);
+            let Task::Env {
+                operation: EnvOperation::Deactivate,
+                project,
+                env,
+                ..
+            } = request.task
+            else {
+                anyhow::bail!("expected a deployment deactivation task");
+            };
+            assert_eq!(project.as_str(), "alpha");
+            assert_eq!(env.as_str(), "dev");
+            assert!(f.server.created.is_empty());
+        }
+    }
     Ok(())
 }
 

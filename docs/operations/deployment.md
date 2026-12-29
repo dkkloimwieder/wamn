@@ -1183,7 +1183,9 @@ A project command starts one Job in each active environment where the project ha
 An environment command starts one Job for the whole environment.
 If a Job fails or does not start, correct the error and run the same command again.
 
-Use `wamn env deactivate-project ORG/ENV/PROJECT` to deactivate a project deployment. The registry keeps the inactive deployment and removes its project env memberships.
+Use `wamn env deactivate-project ORG/ENV/PROJECT` to deactivate a project deployment.
+Only an org administrator can run this command for an inactive project.
+The registry keeps the inactive deployment and removes its project env memberships.
 By default, deactivation keeps the Cluster, ObjectStore, and project certificate resources for recovery.
 It deletes encrypted connection credential values from the retained database.
 The worker sets the reader Deployment to zero replicas and waits for the reader pods to stop.

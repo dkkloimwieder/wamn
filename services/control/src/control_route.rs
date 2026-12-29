@@ -197,7 +197,8 @@ pub(crate) struct ControlRoutes<'a> {
 pub(crate) enum Admission<'a> {
     Org,
     Any(&'a ProjectId),
-    EnvOperationStatus(&'a ProjectId, &'a EnvName),
+    /// Admits an org admin even for an inactive project, or a project admin for this environment of an active project.
+    OrgOrEnv(&'a ProjectId, &'a EnvName),
     Envs(&'a ProjectId, &'a EnvName, Option<&'a EnvName>),
 }
 
@@ -1362,7 +1363,7 @@ impl ControlRoutes<'_> {
                         .is_empty(),
                 )
             }
-            Admission::EnvOperationStatus(project, env) => {
+            Admission::OrgOrEnv(project, env) => {
                 Ok(is_org_admin(client, caller, self.org)
                     .await
                     .map_err(identity_refusal)?

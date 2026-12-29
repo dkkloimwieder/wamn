@@ -191,8 +191,8 @@ If the environment does not exist, the route returns `env_not_found` for `env`.
 
 To deactivate a project in an environment, Control sends `project_env.deactivate` to the env worker.
 Their Jobs call installer-owned role and database interfaces and then the environment lifecycle owner.
-If the project is inactive, Control refuses `project_env.deactivate`, also for an org administrator (`wamn-028kp`).
-The worker can still remove the deployment if the project becomes inactive after Control admits the request.
+An org administrator can remove the deployment of an inactive project.
+A project administrator cannot.
 On every environment apply, the worker runs the record history SQL, applies pending project migrations, and reapplies project grants.
 Follow the platform SQL migration rules for schema and privilege changes. [Platform SQL migrations](data-access.md#platform-sql-migrations)
 CloudNativePG disables the initial database login when it creates the database.

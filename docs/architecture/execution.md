@@ -325,8 +325,9 @@ If a copy fails, the route returns `app_write_incomplete`. The system change sta
 Each entry in `jobs` names the environment in `env` and its compute Job in `job`. The list can be empty.
 If a project status route returns `job_not_started`, `detail.env` lists the environments where submission failed.
 `detail.completed` lists the Jobs that started. They can still be running.
-`env.operation_status` takes `project`, `env` and `job`. An org admin can read the Job even when the project is inactive.
-A project admin can read it only for an active project in an environment they administer.
+`env.operation_status` takes `project`, `env` and `job`.
+An org admin can use `env.operation_status` and `project_env.deactivate` even when the project is inactive.
+A project admin can use both routes only for an active project in an environment they administer.
 The maintenance pass repairs missing or stale copies one database at a time. Identity retries unpublished revocations.
 There is no fixed delay for status changes. The host caches an active answer for `revocation_seconds`.
 A read that started before the write can cache the old answer after the write.
