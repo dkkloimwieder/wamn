@@ -2,7 +2,7 @@
 
 Dec 4, 2026 · @D Kloimwieder  
 
-Project admin grants per environment (epic `wamn-cw49p`) merged on 2026-12-28. The OAuth callback now checks the admin right of the user who started the authorization (`wamn-f4ap6`). As of 2026-12-28, branch `console-roles` implements role administration in the org console (epic `wamn-25b3k`, including `wamn-vx67j`). It awaits merge.
+Project admin grants per environment (epic `wamn-cw49p`) merged on 2026-12-28. The OAuth callback now checks the admin right of the user who started the authorization (`wamn-f4ap6`). Role administration in the org console (epic `wamn-25b3k`, including `wamn-vx67j`) merged on 2026-12-28.
 
 **Amended after external review:** current CDC rulings recorded, Decision 26 reduced to the immediate configuration work, retention/upgrade gaps added, and resolved CDC findings consolidated. Main reviewed at `4a7910656`; acceptance source checked at `feacb641d`. Runtime qualification remains separate.  
 **Amended 2026-12-12 (evening), owner request:** this is now the one plan. The new section "Plan of work" owns the order and carries in the open work of `docs/plan/review-restructure.md`. Section 27.3 and decision 24.6 are rewritten to the capture rulings of that evening.  
