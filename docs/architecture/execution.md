@@ -418,6 +418,8 @@ Platform endpoints use native handlers. Workflows and edge calls use the shared 
 The shared entry calls one typed export under one invocation authority.
 The operation owner claims each write request before execution and returns stored outcomes on replay.
 SQL claims share the transaction of their work. Operations without a host transaction commit their claims before external effects.
+The host refuses an empty command list before it claims a request or calls the guest.
+It sends each command element to the guest in a separate call.
 In the cloud the store is the [write log](data-access.md#the-write-log).
 The edge owns one SQLx SQLite file with one writer.
 Its claims are unique by partition, stable operation reference and caller key. The partition holds the edge organization ID.

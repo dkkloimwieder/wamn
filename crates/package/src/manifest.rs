@@ -1322,7 +1322,7 @@ fn validate_custom_operation(
     }
 
     validate_custom_operation_type(manifest, operation_name, operation)?;
-    validate_custom_operation_input(operation_name, &operation.input, operation.claims())?;
+    validate_custom_operation_input(operation_name, operation)?;
     if let Some(result) = &operation.result {
         // No paging contract exists for a custom operation. Page belongs to
         // the generated query, which tests its cursor, limit and envelope.
@@ -1697,16 +1697,16 @@ fn refuse_command_only_fields(
 
 fn validate_custom_operation_input(
     operation_name: &LocalOperation,
-    input: &CustomOperationInputDeclaration,
-    claim: bool,
+    operation: &CustomOperationDeclaration,
 ) -> Result<(), ManifestError> {
+    let input = &operation.input;
     // An input may be empty: a read whose only member was its request
     // identity has nothing left to send.
     if !input.fields.is_empty() {
         validate_contract_fields(operation_name, "input", &input.fields)?;
     }
     let envelope_fields = [input.raw_body_maximum.is_some(), input.envelope.is_some()];
-    if (claim || envelope_fields.iter().any(|present| *present))
+    if (operation.claims() || envelope_fields.iter().any(|present| *present))
         && !envelope_fields.iter().all(|present| *present)
     {
         return Err(ManifestError::new(
@@ -1718,6 +1718,18 @@ fn validate_custom_operation_input(
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
             format!("{operation_name} raw body maximum must be positive"),
+        ));
+    }
+    if operation.type_ == OperationType::Command
+        && input
+            .envelope
+            .as_ref()
+            .is_some_and(|limit| limit.minimum > 1)
+    {
+        return Err(ManifestError::for_object(
+            ManifestErrorType::InvalidOperation,
+            "command envelope minimum must be 1 because the host sends one element at a time",
+            operation_name.as_str(),
         ));
     }
     for (name, limit) in [("envelope", &input.envelope), ("line", &input.line)] {
@@ -2413,6 +2425,38 @@ mod tests {
             parse(&document).unwrap_err().error_type(),
             super::ManifestErrorType::InvalidOperation
         );
+    }
+
+    #[test]
+    fn only_commands_refuse_an_envelope_minimum_above_one() {
+        use super::{CustomOperationDeclaration, LocalOperation, validate_custom_operation_input};
+        use serde_json::json;
+
+        let name = LocalOperation::try_from(String::from("file.check")).unwrap();
+        let operation = |type_: &str, minimum: u32| {
+            serde_json::from_value::<CustomOperationDeclaration>(json!({
+                "type": type_,
+                "visibility": "private",
+                "input": {
+                    "fields": [],
+                    "raw_body_maximum": 1024,
+                    "envelope": {"minimum": minimum, "maximum": 10}
+                }
+            }))
+            .unwrap()
+        };
+        let projection = operation("projection", 2);
+        validate_custom_operation_input(&name, &projection).unwrap();
+
+        let mut command = operation("command", 1);
+        validate_custom_operation_input(&name, &command).unwrap();
+        command.input.envelope.as_mut().unwrap().minimum = 2;
+        let error = validate_custom_operation_input(&name, &command).unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            super::ManifestErrorType::InvalidOperation
+        );
+        assert_eq!(error.object(), Some("file.check"));
     }
 
     #[test]

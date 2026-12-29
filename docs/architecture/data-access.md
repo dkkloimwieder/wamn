@@ -139,7 +139,7 @@ The generator compares those choices with the schema and SQL. It does not replac
 | `internal_relations.*.schema`, `.table`, `.cdc` | Application relation selection and event-publication policy. PostgreSQL owns relation shape. Retain. |
 | Custom operation `type`, `visibility`, `permission`, `connection` | Application operation exposure and authority selection. Retain. |
 | `transaction`, `automatic_retry`, `idempotent_by` | Application transaction and replay choices. `idempotent_by: claim` is the whole declaration of a claim: the engine claims the key in the [write log](#the-write-log). Validation refuses a `claim` object. Retain. |
-| `input.raw_body_maximum`, `.envelope.minimum`, `.maximum` | Application input bounds. A command that claims its key uses the public envelope. The generator defaults the raw body limit to 1 MiB and accepts 1 to 100 inputs. Set a bound to override its default. |
+| `input.raw_body_maximum`, `.envelope.minimum`, `.maximum` | Application input bounds. A command that claims its key uses the public envelope. The generator defaults the raw body limit to 1 MiB and accepts 1 to 100 inputs. The build requires a command envelope minimum of 1. Reads keep their declared minimum. |
 | `input.line.minimum`, `.maximum` | Application input bounds. Retain. |
 | Input `item_semantics` and count-bound `invalid` | Fixed per-item outcomes and input refusal. Derive. |
 | Custom input and result types | Write the request and result in WIT. Use enums for closed value lists. Use named aliases for UUIDs, numeric values and timestamps. Keep field labels and other display settings in KCL, keyed by WIT field name. The input policy names the WIT idempotency and request correlation fields where the operation uses them. |
