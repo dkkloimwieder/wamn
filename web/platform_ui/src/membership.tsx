@@ -2,7 +2,15 @@ import { createSignal, Show, untrack } from "solid-js";
 import { Button, FieldError } from "@wfe/components/fields";
 import { createForm } from "@wfe/form";
 import { FormView, type FormDescription } from "@wfe/generator";
-import { controlFields, envRoutes, member, projectAdmin, user, type UserAccessResult } from "./control-client";
+import {
+  controlFields,
+  envRoutes,
+  member,
+  project as projectRoutes,
+  projectAdmin,
+  user,
+  type UserAccessResult,
+} from "./control-client";
 import { MissingPage, Page, RecordLink } from "./page";
 import { errorMessage, schemaErrorPointer, value } from "./outcome";
 import { envSegment } from "./address";
@@ -24,6 +32,16 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
     const project = defaults.project;
     let choices;
     if (project) {
+      if (props.holds(projectRoutes.list.route.operation)) {
+        const listed = value(await projectRoutes.list(props.transport, [{}]));
+        if (!current()) return;
+        const active = listed.projects.some((entry) => entry.name === project && entry.active);
+        props.reportProjectActive?.(active);
+        if (!active) {
+          setMissing(true);
+          return;
+        }
+      }
       const { envs } = value(await envRoutes.list(props.transport, [{ project }]));
       choices = [
         {

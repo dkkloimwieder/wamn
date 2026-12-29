@@ -23,6 +23,7 @@ export function ControlNavigation(props: {
   org: string;
   aud: string;
   mine: Pick<ControlMineResult, "org_admin" | "projects">;
+  projectActive: boolean;
   holds: ScreenProps["holds"];
   params: Readonly<Record<string, string | undefined>>;
   address: Address;
@@ -36,7 +37,8 @@ export function ControlNavigation(props: {
     )}`;
   const path = () => props.address.url().pathname;
   const project = () => (path().startsWith(`${href(projectPages.list)}/`) ? props.params.project : undefined);
-  const env = () => (project() ? props.params.env : undefined);
+  const activeProject = () => (props.projectActive ? project() : undefined);
+  const env = () => (activeProject() ? props.params.env : undefined);
   const principal = () => (path().startsWith(`${href(userPages.list)}/`) ? props.params.principal : undefined);
   const projectPath = (name = project()) => href(projectPages.detail, { project: name });
   const envPath = (name = env()) => href(projectPages.environment, { project: project(), env: name });
@@ -51,11 +53,12 @@ export function ControlNavigation(props: {
   const projectNames = () => [
     ...new Set([...projects().map((entry) => entry.project), ...(project() ? [project()!] : [])]),
   ];
-  const envNames = () => [...new Set([...envs().map((entry) => entry.name), ...(env() ? [env()!] : [])])];
+  const envNames = () =>
+    activeProject() ? [...new Set([...envs().map((entry) => entry.name), ...(env() ? [env()!] : [])])] : [];
   const expanded = (open: boolean) => open && !props.navigation.compact();
   const projectsActive = () => path() === href(projectPages.list) || path() === href(projectPages.create);
   const withinRoute = (href: string) => path() === href || path().startsWith(`${href}/`);
-  createEffect(project, (name) => {
+  createEffect(activeProject, (name) => {
     setEnvs([]);
     setTrouble(undefined);
     if (!name || !untrack(() => props.holds(envRoutes.list.route.operation, name))) return;

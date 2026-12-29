@@ -50,6 +50,8 @@ export default function Layout(props: {
       }
     return undefined;
   });
+  // control.mine includes only active projects. Project reads update this list after a toggle.
+  const [activeProjects, setActiveProjects] = createSignal(new Set(mine.projects.map((entry) => entry.project)));
   const [principal, setPrincipal] = createSignal<{ id: string; name: string }>();
   const [collapsed, setCollapsed] = createSignal(false);
   let main: HTMLElement | undefined;
@@ -61,6 +63,13 @@ export default function Layout(props: {
     onCleanup(() => setPrincipal(undefined));
     return (
       <route.component
+        reportProjectActive={(active) => {
+          if (activeProjects().has(params.project!) === active) return;
+          const names = new Set(activeProjects());
+          if (active) names.add(params.project!);
+          else names.delete(params.project!);
+          setActiveProjects(names);
+        }}
         reportPrincipal={(record) =>
           setPrincipal({ id: params.principal!, name: record.display_name.trim() || record.email })
         }
@@ -189,6 +198,7 @@ export default function Layout(props: {
               org={props.title}
               aud={props.aud}
               mine={mine}
+              projectActive={activeProjects().has(selected()?.params.project ?? "")}
               holds={props.holds}
               params={selected()?.params ?? {}}
               address={props.address}

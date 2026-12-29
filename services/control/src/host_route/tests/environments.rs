@@ -501,9 +501,18 @@ async fn only_org_admin_lists_environments_while_project_is_inactive() -> anyhow
     let f = Environments::start().await?;
     let input = || json!({"project":"alpha"});
     let route = "env/list";
+    f.change_status("env/deactivate", json!({"project":"alpha","env":"prod"}))
+        .await?;
     f.change_status("project/deactivate", input()).await?;
-    let (status, _) = f.read(&f.owner, route, input()).await?;
+    let (status, body) = f.read(&f.owner, route, input()).await?;
     assert_eq!(status, 200);
+    assert_eq!(
+        body[0]["value"]["envs"],
+        json!([
+            {"name":"dev","state":"active"},
+            {"name":"prod","state":"inactive"}
+        ])
+    );
     let (status, body) = f.dev_read(route, input()).await?;
     assert_eq!(status, 403);
     assert_eq!(body["error"]["code"], "permission-denied");

@@ -56,6 +56,30 @@ describe("Projects and Project", () => {
     }
   });
 
+  const stoppedProject: typeof globalThis.fetch = async (url) =>
+    Response.json([
+      {
+        value: String(url).includes("/project/list")
+          ? { projects: [{ name: "widgets", active: false }] }
+          : { envs: [{ name: "dev", state: "active" }] },
+      },
+    ]);
+
+  it("lists environments as text for a stopped project", async () => {
+    renderControl("projects/widgets/envs", controlSections, stoppedProject);
+    const table = within(await screen.findByRole("table", { name: "Environments" }));
+    const row = within(await table.findByRole("row", { name: /dev/ }));
+    expect(row.getByRole("cell", { name: "active" })).toBeTruthy();
+    expect(row.queryByRole("link")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open environment" })).toBeNull();
+  });
+
+  it("blocks a direct membership grant for a stopped project", async () => {
+    renderControl("projects/widgets/members/grant", controlSections, stoppedProject);
+    await screen.findByRole("heading", { name: "No page here" });
+    expect(screen.queryByRole("button", { name: "Grant membership" })).toBeNull();
+  });
+
   it("requests the members of the selected environment and filters nothing", async () => {
     const requests: unknown[] = [];
     const fetch: typeof globalThis.fetch = async (url) => {

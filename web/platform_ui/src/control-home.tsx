@@ -1,6 +1,12 @@
 import { createSignal, For, Show, untrack } from "solid-js";
 import { FieldError } from "@wfe/components/fields";
-import { envRoutes, project, type EnvListResultEnvs, type EnvStatusResult } from "./control-client";
+import {
+  envRoutes,
+  project,
+  type EnvListResultEnvs,
+  type EnvStatusResult,
+  type ProjectListResultProjects,
+} from "./control-client";
 import { RecordLink } from "./page";
 import { value } from "./outcome";
 import { createLoad } from "./records";
@@ -9,24 +15,34 @@ import type { ScreenProps } from "./shell";
 import { envSegment } from "./address";
 
 export function ControlHome(props: ScreenProps) {
-  const [projects, setProjects] = createSignal<string[]>(
+  const [projects, setProjects] = createSignal<readonly ProjectListResultProjects[]>(
     untrack(() =>
       props.controlMine?.org_admin
         ? []
-        : (props.controlMine?.projects.filter((entry) => entry.admin_envs.length > 0).map((entry) => entry.project) ??
-          []),
+        : (props.controlMine?.projects
+            .filter((entry) => entry.admin_envs.length > 0)
+            .map((entry) => ({ name: entry.project, active: true })) ?? []),
     ),
   );
   const { trouble, run } = createLoad();
   if (untrack(() => props.controlMine?.org_admin))
     run(async (current) => {
-      const names = value(await project.list(props.transport, [{}])).projects.map((entry) => entry.name);
-      if (current()) setProjects(names);
+      const result = value(await project.list(props.transport, [{}]));
+      if (current()) setProjects(result.projects);
     });
   return (
     <>
       <Show when={trouble()}>{(message) => <FieldError role="alert">{message()}</FieldError>}</Show>
-      <For each={projects()}>{(name) => <ProjectStatus screen={props} project={name} />}</For>
+      <For each={projects()}>
+        {(entry) => (
+          <section aria-label={entry.name}>
+            <h2>{entry.name}</h2>
+            <Show when={entry.active}>
+              <ProjectStatus screen={props} project={entry.name} />
+            </Show>
+          </section>
+        )}
+      </For>
     </>
   );
 }
@@ -44,11 +60,10 @@ function ProjectStatus(props: { screen: ScreenProps; project: string }) {
       );
   });
   return (
-    <section aria-label={props.project}>
-      <h2>{props.project}</h2>
+    <>
       <Show when={trouble()}>{(message) => <FieldError role="alert">{message()}</FieldError>}</Show>
       <For each={envs()}>{(entry) => <EnvironmentStatus {...props} env={entry.name} />}</For>
-    </section>
+    </>
   );
 }
 
