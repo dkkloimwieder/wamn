@@ -506,7 +506,8 @@ async fn release_history(
     namespace: &str,
     name: &str,
 ) -> anyhow::Result<Vec<ReleaseStatus>> {
-    decode_release_history(release_history_output(target, namespace, name).await?)
+    let output = release_history_output(target, namespace, name).await?;
+    decode_release_history(output, namespace, name)
 }
 
 async fn release_history_output(
@@ -527,8 +528,17 @@ async fn release_history_output(
     .await
 }
 
-fn decode_release_history(output: Output) -> anyhow::Result<Vec<ReleaseStatus>> {
-    serde_json::from_slice(&stdout(output, "helm")?).context("decode Helm history")
+fn decode_release_history(
+    output: Output,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<Vec<ReleaseStatus>> {
+    ensure!(
+        output.status.success(),
+        "helm history for {namespace}/{name} failed with {}",
+        output.status
+    );
+    serde_json::from_slice(&output.stdout).context("decode Helm history")
 }
 
 async fn project_release_history(
@@ -542,7 +552,7 @@ async fn project_release_history(
     {
         return Ok(Vec::new());
     }
-    decode_release_history(output)
+    decode_release_history(output, namespace, name)
 }
 
 fn has_deployed_revision(history: &[ReleaseStatus]) -> bool {
@@ -833,6 +843,28 @@ mod tests {
                 "read the Helm manifest for wamn-helm-acme/app revision 3: helm get manifest failed with {status}"
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_history_command_reports_read_context_and_exit_status() {
+        use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
+
+        let status = ExitStatus::from_raw(17 << 8);
+        let output = Output {
+            status,
+            stdout: Vec::new(),
+            stderr: b"sample-only".to_vec(),
+        };
+        let error = decode_release_history(output, "wamn-helm-acme", "app")
+            .err()
+            .expect("history command failed");
+        let message = format!("{error:#}");
+        assert!(message.contains("helm history"));
+        assert!(message.contains("wamn-helm-acme/app"));
+        assert!(message.contains(&status.to_string()));
+        assert!(!message.contains("sample-only"));
+        assert!(!format!("{error:?}").contains("sample-only"));
     }
 
     #[cfg(unix)]
