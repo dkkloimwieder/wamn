@@ -928,9 +928,17 @@ async fn stop_native_after_control(
     stop_control: impl Future<Output = anyhow::Result<()>>,
     stop_host: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    // An incomplete control shutdown can leave command tasks using plugins.
-    stop_control.await.context("shut down host control")?;
-    stop_host.await
+    // Like wasmCloud when control owns the host, stop it even after a control error.
+    let control = stop_control.await.context("shut down host control");
+    let host = stop_host.await;
+    if let (Err(_), Err(error)) = (&control, &host) {
+        log_shutdown_failure("host stop", error);
+    }
+    control.and(host)
+}
+
+fn log_shutdown_failure(phase: &str, error: &anyhow::Error) {
+    tracing::error!(phase, %error, "combined host cleanup failed");
 }
 
 /// Clean up after the workloads stop, or after their time to stop ends.
@@ -1018,17 +1026,20 @@ async fn stop_combined_after(
             let http = tokio::time::timeout_at(http_deadline, stop_ingress)
                 .await
                 .context("ingress connections exceeded the drain bound")
-                .and_then(std::convert::identity);
+                .and_then(std::convert::identity)
+                .inspect_err(|error| log_shutdown_failure("http drain", error));
             let commits = tokio::time::timeout_at(
                 commit_deadline,
                 shutdown.workload_drain.wait_for_admitted_commits(),
             )
             .await
-            .context("admitted workflow commits exceeded the drain bound");
+            .context("admitted workflow commits exceeded the drain bound")
+            .inspect_err(|error| log_shutdown_failure("commit wait", error));
             let workloads = tokio::time::timeout_at(workload_deadline, stop_workloads)
                 .await
                 .context("workload stops exceeded the drain bound")
-                .and_then(std::convert::identity);
+                .and_then(std::convert::identity)
+                .inspect_err(|error| log_shutdown_failure("workload stops", error));
             if result.is_ok()
                 && let std::task::Poll::Ready(error) = futures_util::poll!(&mut control_gone)
             {
@@ -1037,13 +1048,11 @@ async fn stop_combined_after(
             let native = tokio::time::timeout_at(deadline, cleanup)
                 .await
                 .context("native cleanup exceeded the drain bound")
-                .and_then(std::convert::identity);
+                .and_then(std::convert::identity)
+                .inspect_err(|error| log_shutdown_failure("native cleanup", error));
             http.and(commits).and(workloads).and(native)
         })
         .await;
-    if let Err(error) = &cleanup_result {
-        tracing::error!(%error, "combined host cleanup failed");
-    }
     result.and(cleanup_result)
 }
 
