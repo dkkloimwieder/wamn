@@ -2090,6 +2090,33 @@ fn changes_accept_an_int64_write_revision() {
 }
 
 #[test]
+fn model_columns_cannot_use_platform_changes_row_names() {
+    let document = changes_manifest();
+    let manifest = parsed_manifest(&document);
+    let catalog = catalog(false);
+    let gadget = table(&catalog, "gadget");
+    let rows = super::rust::changes_rows(
+        &"gadget".parse().unwrap(),
+        &manifest.models["gadget"],
+        gadget,
+        crate::key::key_type(gadget).unwrap(),
+    );
+    for field in rows.into_iter().flat_map(|row| row.fields) {
+        let name = field.name.as_str();
+        if gadget.columns().iter().any(|column| column.name() == name) {
+            continue;
+        }
+        let collision = catalog_with_columns(&[(name, SqlValueType::Text, true)]);
+        let error = run(&collision, &document, &[]).expect_err(name);
+        assert_eq!(
+            error.error_type(),
+            GenerateErrorType::InvalidOperation,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn changes_statement_and_data_rows_have_distinct_names() {
     let package = run(&catalog(false), &changes_manifest(), &[]).unwrap();
     let sql = package

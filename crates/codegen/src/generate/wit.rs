@@ -213,7 +213,10 @@ fn query_request_fields(
             Type::option(Type::named("query-changes-input")),
         ));
     }
-    Ok(())
+    super::unique_fields(
+        table.model.name,
+        request.iter().map(|field| field.name().raw_name()),
+    )
 }
 
 fn emit_query_page(
@@ -377,5 +380,50 @@ pub(super) fn detail_name(key: OperationErrorDetailKey) -> &'static str {
         OperationErrorDetailKey::ExpectedRowVersion => "expected-row-version",
         OperationErrorDetailKey::ObservedRowVersion => "observed-row-version",
         _ => key.as_str(),
+    }
+}
+
+#[test]
+fn query_filters_cannot_use_platform_request_names() {
+    use super::generation_fixture::{catalog, manifest, parsed_manifest};
+    use serde_json::json;
+
+    let catalog = catalog(false);
+    let mut document = manifest();
+    let query = &mut document["models"]["gadget"]["operations"]["query"];
+    query.as_object_mut().unwrap().remove("authored_sql");
+    query["filters"] = json!([]);
+    query["search"] = json!({"fields": ["part_code"]});
+    let manifest = parsed_manifest(&document);
+    let transactions = super::StatementTransactionality::default();
+    let input = super::GenerationInput::new(&catalog, &[], &transactions);
+    let validated = super::validate(&input, &manifest).unwrap();
+    let model = &validated.models["gadget"];
+    let shape = super::operations::ModelShape {
+        model,
+        key: model.key().unwrap(),
+        generated_id: true,
+    };
+    let mut operation = manifest.models["gadget"].operations[&CrudAction::Query].clone();
+    let emit = |operation: &OperationDeclaration| {
+        let mut fields = Vec::new();
+        query_request_fields(
+            &mut Interface::new("query"),
+            &mut fields,
+            &shape,
+            operation,
+            true,
+        )?;
+        Ok::<_, GenerateError>(fields)
+    };
+    for field in emit(&operation).unwrap() {
+        let name = field.name().raw_name();
+        operation.filters = vec![
+            serde_json::from_value(json!({
+                "field": name.replace('-', "_"), "match": "is_null"
+            }))
+            .unwrap(),
+        ];
+        assert!(emit(&operation).is_err(), "{name}");
     }
 }

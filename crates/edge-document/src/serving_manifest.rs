@@ -31,7 +31,7 @@ type PackageVersions<'a> = BTreeMap<&'a PackageName, &'a PackageVersion>;
 type RouteTargets<'a> = BTreeSet<(&'a str, &'a str, &'a str)>;
 
 /// The only serving-manifest format admitted by this revision.
-pub const SERVING_MANIFEST_FORMAT_VERSION: u32 = 13;
+pub const SERVING_MANIFEST_FORMAT_VERSION: u32 = 14;
 
 /// File name of the canonical serving manifest in an edge bundle.
 pub const RELEASE_MANIFEST_FILE_NAME: &str = "manifest.json";
@@ -100,6 +100,7 @@ pub struct ServingRoute {
     pub operation: CanonicalName,
     #[serde(rename = "type")]
     pub type_: OperationType,
+    pub supports_changes: bool,
     /// The model relations that a read of this route reads, from the
     /// `relations` of its generated contract. A history table stands for its
     /// model relation, whose version changes in the same transaction. A route
@@ -628,6 +629,7 @@ mod tests {
             component: "http-request".parse().unwrap(),
             operation: "base:widget/get@1.0.0".parse().unwrap(),
             type_: OperationType::Get,
+            supports_changes: false,
             reads: BTreeSet::new(),
             revision: None,
             idempotency: None,

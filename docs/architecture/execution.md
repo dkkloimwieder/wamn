@@ -63,9 +63,11 @@ The parser accepts any parameter order and valid escaping, and parses each value
 The router refuses malformed JSON and targets longer than 8 KiB with HTTP 400 and `invalid-target`.
 The CLI and HTTP router use the same Rust module to write and read the query. [Read queries](../../crates/routes/src/read_query.rs)
 
-The host derives the `Cache-Control` value of each read route from its operation type and auth policy when it serves the route, and the router only writes it.
+The host derives the default `Cache-Control` value of each read route from its operation type and auth policy.
 A `get` sends `no-cache`, and a `query` or `projection` sends `max-age=10, stale-while-revalidate=60`.
-A `query` that requests [changes](#changes) sends `no-cache`.
+`RouteDefinition.supports_changes` records whether the compiled read declares `input.changes`.
+Only on such a route does an object in the request field `changes` select a [changes read](#changes).
+Ingress sends `no-cache` for that read.
 Each is `private`, unless the auth policy of the route is `none`, and then it is `public`.
 A successful read also sends `Vary: Authorization, Cookie`.
 Writes and failed reads send `Cache-Control: no-store`.
@@ -366,7 +368,7 @@ A `get` has a strong ETag from the manifest digest of the release and the revisi
 The generator writes the revision column of the model into each `get` contract. The model's operations name that one column as `revision_field`.
 A `get` of a model with no revision column has no strong ETag, and the generated client index names that model.
 A `query` or `projection` has a weak ETag from the manifest digest, declared relation names, and the WAL position captured at read setup.
-A `query` with its changes part has a weak ETag from the manifest digest and the `next_cursor` it returns.
+A changes read has a weak ETag from the manifest digest and the `next_cursor` it returns.
 The route uses the cursor in place of the saved WAL position.
 The [model version source](data-access.md#model-versions) covers commits from every host and can also change after unrelated writes.
 Deployment reads the relations and revision field from the compiled operation contract. A history table stands for its model relation.
@@ -416,10 +418,10 @@ The typed query returns its page. The host retains the read's WAL position for a
 Platform endpoints use native handlers. Workflows and edge calls use the shared operation entry.
 
 The shared entry calls one typed export under one invocation authority.
-The operation owner claims each write request before execution and returns stored outcomes on replay.
-SQL claims share the transaction of their work. Operations without a host transaction commit their claims before external effects.
 The host refuses an empty command list before it claims a request or calls the guest.
 It sends each command element to the guest in a separate call.
+The operation owner claims each write request before execution and returns stored outcomes on replay.
+SQL claims share the transaction of their work. Operations without a host transaction commit their claims before external effects.
 In the cloud the store is the [write log](data-access.md#the-write-log).
 The edge owns one SQLx SQLite file with one writer.
 Its claims are unique by partition, stable operation reference and caller key. The partition holds the edge organization ID.

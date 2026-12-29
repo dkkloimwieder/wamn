@@ -37,6 +37,22 @@ use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
 
+pub(crate) fn unique_fields<'a>(
+    owner: impl std::fmt::Display,
+    names: impl Iterator<Item = &'a str>,
+) -> Result<(), GenerateError> {
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(GenerateError::new(
+                GenerateErrorType::InvalidOperation,
+                format!("{owner}: the platform uses the field name {name}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 const CURSOR_VERSION: u8 = 1;
 /// Default page size and accepted page range.
 const PAGE_LIMIT: PageLimit = PageLimit {

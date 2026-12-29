@@ -19,7 +19,7 @@ fn throttled(
     let route = serde_json::json!([{
         "attachment_id": "fixture", "path": "/", "method": "POST",
         "body_limit": 4096, "sealed_operation_id": operation.as_str(),
-        "operation_deadline_ms": 1000, "auth_policy": {"modes":["session"]}
+        "supports_changes": false, "operation_deadline_ms": 1000, "auth_policy": {"modes":["session"]}
     }]);
     let app = Arc::new(AppConfig {
         org: target.org,

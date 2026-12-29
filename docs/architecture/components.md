@@ -95,6 +95,7 @@ The application workload starts the route guest separately from the package comp
 The deploy values use the compiled routes and admitted exports of the package and its dependencies.
 Deploy supplies the route table in the workload configuration under `wamn.http.routes`.
 The table includes paths, methods, accepted credentials, read limits, cache rules and the top package digest.
+Each route states whether its operation supports changes.
 The host binds the table and matches each method and path exactly.
 The route component calls `wamn:operation` with JSON.
 The host calls the application's typed `run` export.

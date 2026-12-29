@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::entry_response::boundary;
+use crate::entry_response::{boundary, list_etag, tag_digest};
 use wamn_routes::route_http::response;
 fn node_failure(error: NodeError) -> HttpResponse {
     wamn_routes::node_failure!(error, NodeError)
@@ -29,22 +29,6 @@ pub(super) async fn invoke(
         }));
     }
     response
-}
-
-fn list_etag(route: &RouteDefinition, position: Option<String>) -> Option<String> {
-    let inputs = route.etag_inputs.as_ref()?;
-    let EtagType::List(relations) = &inputs.type_ else {
-        return None;
-    };
-    let position = position?;
-    let relations = relations
-        .iter()
-        .map(|relation| json!([relation.schema, relation.name]))
-        .collect::<Vec<_>>();
-    Some(format!(
-        "W/\"{}\"",
-        tag_digest(&json!(["list", inputs.release, relations, position]))
-    ))
 }
 
 async fn execute(
@@ -76,27 +60,20 @@ async fn execute(
             Err(error) => node_failure(error),
         });
     }
-    let input: Value =
-        serde_json::from_str(&request.payload).map_err(|_| error_response(400, "invalid-input"))?;
     operation::authorize(caller, operation_id.clone())
         .await
         .map_err(|error| boundary(&error, operation_id))?;
     // A changes read takes its tag from the returned cursor and needs no WAL position.
-    let reads_changes = crate::is_changes_read(&input);
     let result = read_call(
         operation_id,
         context(&request, remaining_ms(deadline)),
-        input.to_string(),
-        wants_list_etag(route) && !reads_changes,
+        request.payload,
+        wants_list_etag(route) && !request.reads_changes,
     )
     .await;
     match result {
         Ok((result, wal_position)) => {
-            *etag = if reads_changes {
-                changes_etag(route, &result)
-            } else {
-                list_etag(route, wal_position)
-            };
+            *etag = list_etag(route, request.reads_changes, &result, wal_position);
             operation::finish_read()
                 .await
                 .map_err(|error| boundary(&error, operation_id))?;
@@ -114,7 +91,7 @@ async fn execute(
                     tag_digest(&json!(["get", inputs.release, revision]))
                 ));
             }
-            if matches_tag(&request, etag.as_deref()) {
+            if matches_tag(request.if_none_match.as_deref(), etag.as_deref()) {
                 return Ok(response(304, String::new()));
             }
             Ok(response(
@@ -160,20 +137,6 @@ fn context(request: &OperationRequest<&AuthenticatedCaller>, deadline_ms: u64) -
     }
 }
 
-/// The weak ETag of a changes response comes from its cursor. An empty
-/// result returns the same cursor, so it keeps the ETag.
-fn changes_etag(route: &RouteDefinition, result: &Value) -> Option<String> {
-    let inputs = route.etag_inputs.as_ref()?;
-    let [outcome] = result.as_array()?.as_slice() else {
-        return None;
-    };
-    let cursor = outcome.get("value")?.get("next_cursor")?.as_str()?;
-    Some(format!(
-        "W/\"{}\"",
-        tag_digest(&json!(["changes", inputs.release, cursor]))
-    ))
-}
-
 fn wants_list_etag(route: &RouteDefinition) -> bool {
     route
         .etag_inputs
@@ -198,12 +161,8 @@ async fn read_call(
     wamn_routes::route_http::decode_read(&emission.payload).map(|value| (value, position))
 }
 
-fn tag_digest(value: &Value) -> String {
-    wamn_digest::canonical_json_sha256(value).hex()[..32].to_owned()
-}
-
-fn matches_tag(request: &OperationRequest<&AuthenticatedCaller>, tag: Option<&str>) -> bool {
-    let (Some(value), Some(tag)) = (&request.if_none_match, tag) else {
+fn matches_tag(if_none_match: Option<&str>, tag: Option<&str>) -> bool {
+    let (Some(value), Some(tag)) = (if_none_match, tag) else {
         return false;
     };
     value.split(',').any(|value| {

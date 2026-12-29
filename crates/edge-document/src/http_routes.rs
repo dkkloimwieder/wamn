@@ -35,6 +35,7 @@ pub fn route_data(
             &attachment.auth_policy,
             &operation.operation,
             operation.type_,
+            operation.supports_changes,
             operation
                 .reads
                 .iter()

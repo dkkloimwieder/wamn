@@ -68,6 +68,7 @@ fn operation_contracts(
             operation: contract.operation.clone(),
             route: RouteContract {
                 type_: contract.type_,
+                supports_changes: contract.type_.is_read() && description.input.changes.is_some(),
                 reads,
                 revision,
                 idempotency,
@@ -163,6 +164,13 @@ mod tests {
 
         let write = fixture_route("platform-fixture:widget/hold");
         assert_eq!((write.reads(), write.revision()), (&BTreeSet::new(), None));
+    }
+
+    #[test]
+    fn route_changes_support_follows_the_compiled_input() {
+        assert!(fixture_route("platform-fixture:widget/query").supports_changes);
+        assert!(fixture_route("platform-fixture:changes-line/screen").supports_changes);
+        assert!(!fixture_route("platform-fixture:widget/list").supports_changes);
     }
 
     /// A read and a keyless write name no idempotency field.

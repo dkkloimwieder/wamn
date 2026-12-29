@@ -294,8 +294,20 @@ fn read_input(
     }
     match definition(world, request)? {
         TypeDefKind::Record(record) => {
+            if changes {
+                crate::generate::unique_fields(
+                    name,
+                    record.fields.iter().map(|field| field.name.as_str()),
+                )?;
+            }
             for field in &record.fields {
-                if !changes || field.name != "changes" {
+                if changes && field.name == "changes" {
+                    ensure!(
+                        matches!(member_type(world, field.ty), (true, ty)
+                            if matches!(definition(world, ty), Ok(TypeDefKind::Record(_)))),
+                        "{name}: the platform uses the field name changes"
+                    );
+                } else {
                     read_fields(
                         world,
                         field.ty,
@@ -692,6 +704,33 @@ fn contract_field(path: &str, ty: SqlValueType, nullable: bool) -> ContractField
         label: None,
         description: None,
         references: None,
+    }
+}
+
+#[test]
+fn authored_changes_reserve_the_request_field() {
+    let mut world = Resolve::default();
+    let package = world
+        .push_str(
+            "read.wit",
+            r"
+        package sample:items;
+        interface load {
+            record part { cursor: option<string>, limit: option<u32> }
+            record repeated { changes: option<part>, changes: option<part> }
+            record scalar { changes: string }
+        }
+    ",
+        )
+        .unwrap();
+    let interface = &world.interfaces[world.packages[package].interfaces["load"]];
+    let mut operation: AuthoredOperation = serde_json::from_value(serde_json::json!({
+        "type": "projection", "visibility": "private", "changes": true, "input": {}
+    }))
+    .unwrap();
+    for ty in ["repeated", "scalar"] {
+        let request = Type::Id(interface.types[ty]);
+        assert!(read_input(&world, interface, "load", &mut operation, request).is_err());
     }
 }
 
