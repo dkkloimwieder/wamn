@@ -542,7 +542,7 @@ impl Target {
 
         let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
         let patch = Patch::Merge(serde_json::json!({"data": {key: null}}));
-        match request(secrets.patch(name, &PatchParams::default(), &patch)).await {
+        match request(secrets.patch_metadata(name, &PatchParams::default(), &patch)).await {
             Ok(_) => Ok(()),
             Err(error) if status_matches(&error, 404, "NotFound") => Ok(()),
             Err(error) => Err(error).context("remove project reader credentials"),
@@ -554,8 +554,7 @@ impl Target {
     /// # Errors
     /// Returns the Kubernetes request error or deadline expiry.
     pub async fn read_credentials(&self, name: &str, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
-        let Some(secret) = request(secrets.get_opt(name)).await? else {
+        let Some(secret) = self.client.optional_secret(&self.namespace, name).await? else {
             return Ok(None);
         };
         Ok(secret

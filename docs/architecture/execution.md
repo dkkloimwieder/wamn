@@ -1356,7 +1356,8 @@ The scheduler JWT has no expiry. A restarted container can request another JWT w
 User management has its own limit of 120 requests per org every 60 seconds.
 Identity records the TLS peer address for invitation requests.
 `POST /invitations` takes an active member's `principal_id` and requires mail configuration.
-The service sends the one-time secret through Resend to that principal's stored email.
+Identity sends the invitation link to the stored email address through Resend or writes the mail to the local mail file.
+The link uses `https://<org>.<platformDomain>/invite#<principal>:<secret>`.
 A successful provider response means accepted for delivery, not confirmed inbox delivery.
 The service makes no automatic send retry and reports failed or uncertain sends as unavailable.
 Identity commits the invitation or recovery credential before sending mail.
@@ -1409,8 +1410,13 @@ Before forwarding, web removes both cookies.
 If the session cookie supplied an access token, web puts it in `Authorization: Bearer`.
 An explicit authorization header alongside a session cookie is refused.
 
-`POST /password/recover` accepts `email` and shares the global, source, and account limits.
-The service sends a reset secret only for an active user with an established password.
+`POST /password/recover` requires `email` and `org` and shares the global, source, and account limits.
+A missing or invalid org ID returns HTTP 400.
+The service checks the account and membership in one transaction.
+It issues a reset token and sends mail only for an active user with a password and active membership in the specified active org.
+Only the authentication event records the reason for an org refusal.
+Identity builds the reset link from the request org and the configured platform domain.
+The link uses `https://<org>.<platformDomain>/reset#<secret>`.
 After admission, the account-dependent path has a six-second deadline and a fixed response delay.
 Known and unknown accounts receive HTTP 202 with `{"status":"if_eligible_email_will_arrive"}`.
 That response does not promise delivery. Provider failure does not expose account existence.
@@ -1424,8 +1430,8 @@ The service sends a password-change notification after commit and creates no ses
 HTTP 200 reports `{"status":"password_reset","notification":"accepted_for_delivery"}` when the provider accepts the notification.
 If notification fails, the response reports `"notification":"unavailable"`. The password change remains committed.
 Normal login uses the replacement password. Existing PATs retain their separate revocation path.
-The terminal supports recovery through the same endpoints and requires normal login after reset.
-The web shell does the same at `/recover` and `/reset#<secret>`, and then opens sign in.
+The web shell uses these endpoints at `/recover` and `/reset#<secret>`, and then opens sign in.
+The `wamn` CLI has no recovery command.
 For mailbox loss, an authorized administrator updates the existing principal's email through the [operator procedure](../operations/deployment.md#mailbox-loss-recovery).
 That transaction consumes outstanding email secrets and revokes renewal families. The user then uses normal recovery at the replacement address.
 

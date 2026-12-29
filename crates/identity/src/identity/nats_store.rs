@@ -35,6 +35,13 @@ pub(super) struct ClaimLimits {
     pub(super) pending: Option<Limits>,
 }
 
+impl ClaimLimits {
+    pub(super) fn current(&self, observed: Option<&AccountRevision>) -> Limits {
+        let baseline = self.committed.max(self.pending.unwrap_or(self.committed));
+        observed.map_or(baseline, |revision| baseline.max(revision.limits()))
+    }
+}
+
 #[derive(PartialEq, Eq, sqlx::FromRow)]
 struct StoredEnv {
     #[sqlx(flatten)]
@@ -255,7 +262,7 @@ pub(super) async fn ensure_env(
     authority: &Authority,
     observe: impl AsyncFnOnce(&str, Limits, &ClaimLimits, bool)
         -> Result<(Limits, Option<AccountRevision>), Error>,
-) -> Result<Option<(String, i64, Limits, BTreeMap<String, i64>)>, Error> {
+) -> Result<Option<(String, i64, Limits, i64, BTreeMap<String, i64>)>, Error> {
     let nats_members = authority.nats_members();
     let mut tx = client.begin().await.map_err(database_error)?;
     let existing = read_env(&mut tx, issuer, org, env).await?;
@@ -294,12 +301,13 @@ pub(super) async fn ensure_env(
     let revocations = revoked_users(&mut tx, issuer, org, env).await?;
     tx.commit().await.map_err(database_error)?;
 
-    let (prepared, limits) = if let Some(account) = existing {
+    let revocations_pending = retry && !revocations.is_empty();
+    let (prepared, mut limits) = if let Some(account) = existing {
         let (limits, resolver_revision) = observe(
             &account.key.public_key,
             limits,
             &account.claim_limits.0,
-            retry && !revocations.is_empty(),
+            revocations_pending,
         )
         .await?;
         (
@@ -327,9 +335,12 @@ pub(super) async fn ensure_env(
     };
 
     let mut tx = client.begin().await.map_err(database_error)?;
-    let expected = match &prepared {
-        PreparedEnv::Existing { account, .. } => Some(account),
-        PreparedEnv::New { .. } => None,
+    let (expected, observed) = match &prepared {
+        PreparedEnv::Existing {
+            account,
+            resolver_revision,
+        } => (Some(account), resolver_revision.as_ref()),
+        PreparedEnv::New { .. } => (None, None),
     };
     if read_env(&mut tx, issuer, org, env).await?.as_ref() != expected {
         return Err(Error::new(
@@ -338,20 +349,25 @@ pub(super) async fn ensure_env(
         ));
     }
     let reserved = expected.map_or(0, |account| account.reserved_disk_bytes);
-    let observed_disk = match &prepared {
-        PreparedEnv::Existing {
-            resolver_revision: Some(revision),
-            ..
-        } => revision.limits().disk_storage,
-        _ => 0,
-    };
+    let observed_disk = observed.map_or(0, |revision| revision.limits().disk_storage);
     // An unacknowledged decrease cannot free bytes for another environment.
-    let reservation = per_member_disk_bytes(limits.disk_storage.max(observed_disk), nats_members)
+    let mut disk_bytes = per_member_disk_bytes(limits.disk_storage, nats_members);
+    let mut reservation = disk_bytes
+        .max(per_member_disk_bytes(observed_disk, nats_members))
         .max(reserved);
-    if reservation > reserved {
-        reserve_storage(&mut tx, reservation - reserved, authority.file_store_bytes()).await?;
-    } else {
+    if reservation == reserved {
         bind_actor(&mut tx).await?;
+    } else if let Err(error) =
+        reserve_storage(&mut tx, reservation - reserved, authority.file_store_bytes()).await
+    {
+        let Some(account) = expected.filter(|_| revocations_pending && error.is_limit_refused())
+        else {
+            return Err(error);
+        };
+        // Publish the revocations. The next refresh tries the increase again.
+        limits = account.claim_limits.0.current(observed);
+        reservation = reserved;
+        disk_bytes = reserved;
     }
 
     let (public_key, issued_at) = match prepared {
@@ -437,7 +453,13 @@ pub(super) async fn ensure_env(
         }
     };
     tx.commit().await.map_err(database_error)?;
-    Ok(Some((public_key, issued_at, limits, revocations)))
+    Ok(Some((
+        public_key,
+        issued_at,
+        limits,
+        disk_bytes,
+        revocations,
+    )))
 }
 
 fn limits_to_publish(

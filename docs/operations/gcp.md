@@ -1828,15 +1828,13 @@ If the command fails, stop. Before you deploy the platform, set the mail fields 
 Keep the Secret name that the command prints. The example shows the recorded `resendSecret` value for the first install.
 Keep `oauthEncryption` under `identity` so that identity uses Cloud KMS.
 Set `resendFrom` to your verified Resend sender. The example shows the recorded sender, `noreply@wamn.dev`.
-Set `inviteUrl` to the HTTPS origin of your intended first org. The example shows the recorded value for `dkk`.
 
 ```yaml
   resendSecret: identity-resend
   resendFrom: noreply@wamn.dev
-  inviteUrl: https://dkk.wamn.dev
 ```
 
-Identity uses `inviteUrl` as the base address for invitations and password resets across all orgs (`wamn-der5n.22`).
+Identity uses `https://<org>.<platformDomain>` for invitation and password reset links.
 After platform deploy, make sure that the `identity-settings` ConfigMap in `platform` shows `resend` as the mail mode.
 
 ### Rotate the Resend key

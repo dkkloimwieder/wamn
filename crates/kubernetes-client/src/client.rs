@@ -155,8 +155,56 @@ impl KubernetesApi {
     /// # Errors
     /// Returns the Kubernetes request error or deadline expiry.
     pub async fn secret(&self, name: &str) -> anyhow::Result<Secret> {
-        let secrets = Api::<Secret>::namespaced(self.client(), &self.namespace);
-        Ok(tokio::time::timeout(REQUEST_TIMEOUT, secrets.get(name)).await??)
+        self.namespaced_secret(&self.namespace, name).await
+    }
+
+    /// Read a required Secret in the given namespace.
+    pub async fn namespaced_secret(&self, namespace: &str, name: &str) -> anyhow::Result<Secret> {
+        self.optional_secret(namespace, name)
+            .await?
+            .with_context(|| format!("Secret {namespace}/{name} is absent"))
+    }
+
+    /// Return None only when Kubernetes reports that the Secret is absent.
+    pub async fn optional_secret(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<Secret>> {
+        self.read_secret(namespace, name).await
+    }
+
+    // Client::request logs the response on decode failure. Serde errors can also quote values.
+    async fn read_secret<T: DeserializeOwned>(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<T>> {
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
+            let request = kube::core::Request::new(Secret::url_path(&(), Some(namespace)))
+                .get(name, &GetParams::default())?
+                .map(Body::from);
+            let response = self.client.send(request).await?;
+            let success = response.status().is_success();
+            let body = response.into_body().collect().await?.to_bytes();
+            if !success {
+                // Responses has already removed the details from the Status.
+                let status: kube::core::Status = serde_json::from_slice(&body)
+                    .map_err(|_| anyhow::anyhow!("decode Kubernetes status"))?;
+                let error = kube::Error::Api(status.boxed());
+                if status_matches(&error, 404, "NotFound") {
+                    return Ok(None);
+                }
+                return Err(anyhow::Error::from(error));
+            }
+            serde_json::from_slice(&body)
+                .map(Some)
+                .map_err(|_| anyhow::anyhow!("decode Secret"))
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .flatten()
+        .with_context(|| format!("read Secret {namespace}/{name}"))
     }
 
     /// Return whether every named key exists and the Secret's resource version.
@@ -179,28 +227,20 @@ impl KubernetesApi {
             data: Option<BTreeMap<String, IgnoredAny>>,
         }
 
-        let secrets = Api::<Secret>::namespaced(self.client(), &self.namespace);
-        let request = kube::core::Request::new(secrets.resource_url())
-            .get(name, &GetParams::default())?
-            .map(Body::from);
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let response = self.client.send(request).await?;
-            anyhow::ensure!(
-                response.status().is_success(),
-                "Secret get returned {}",
-                response.status()
-            );
-            let body = response.into_body().collect().await?.to_bytes();
-            let secret: SecretKeys = serde_json::from_slice(&body)
-                .map_err(|_| anyhow::anyhow!("decode Secret metadata and key names"))?;
-            let resource_version = secret.metadata.resource_version;
-            anyhow::ensure!(!resource_version.is_empty(), "Secret has no resource version");
-            let has_keys = secret
-                .data
-                .is_some_and(|data| keys.iter().all(|key| data.contains_key(*key)));
-            Ok((has_keys, resource_version))
-        })
-        .await?
+        let namespace = &self.namespace;
+        let secret = self
+            .read_secret::<SecretKeys>(namespace, name)
+            .await?
+            .with_context(|| format!("Secret {namespace}/{name} is absent"))?;
+        let resource_version = secret.metadata.resource_version;
+        anyhow::ensure!(
+            !resource_version.is_empty(),
+            "Secret {namespace}/{name} has no resource version"
+        );
+        let has_keys = secret
+            .data
+            .is_some_and(|data| keys.iter().all(|key| data.contains_key(*key)));
+        Ok((has_keys, resource_version))
     }
 
     /// Read a public root from the named ConfigMap in the selected namespace.
@@ -239,7 +279,7 @@ impl KubernetesApi {
         let patch = serde_json::json!({"data": {key: STANDARD.encode(value)}});
         tokio::time::timeout(
             REQUEST_TIMEOUT,
-            secrets.patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
+            secrets.patch_metadata(name, &PatchParams::default(), &Patch::Merge(&patch)),
         )
         .await
         .map_err(|error| failure("patch Secret", name, error))?
@@ -398,4 +438,81 @@ pub fn secret_entry<'a>(secret: &'a Secret, key: &str) -> anyhow::Result<&'a [u8
         .and_then(|data| data.get(key))
         .map(|bytes| bytes.0.as_slice())
         .with_context(|| format!("database Secret key {key} is absent"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::{server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> MakeWriter<'a> for Logs {
+        type Writer = <Mutex<Vec<u8>> as MakeWriter<'a>>::Writer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.0.make_writer()
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_secret_values_stay_out_of_logs_and_errors() -> anyhow::Result<()> {
+        const MARKER: &str = "sample-only!";
+        let logs = Arc::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(Logs(Arc::clone(&logs)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::warn!(target: "kube_client::client", "capture check");
+
+        for data in [json!({"entry": MARKER}), json!(MARKER)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = format!("http://{}", listener.local_addr()?);
+            let api = KubernetesApi::from_config(Config::new(endpoint.parse()?))?;
+            let body = Bytes::from(serde_json::to_vec(&json!({
+                "metadata": {"resourceVersion": "1"},
+                "data": data,
+            }))?);
+            let server = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let service = service_fn(|_| {
+                        std::future::ready(Ok::<_, std::convert::Infallible>(Response::new(
+                            Full::new(body.clone()),
+                        )))
+                    });
+                    http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                        .unwrap();
+                }
+            });
+            let check = |error: anyhow::Error| {
+                assert!(!format!("{error:?}").contains(MARKER));
+                assert!(!format!("{error:#}").contains(MARKER));
+            };
+            let required = api.secret("sample").await;
+            check(required.err().context("expected a decode error")?);
+            let optional = api.optional_secret(&api.namespace, "sample").await;
+            check(optional.err().context("expected a decode error")?);
+            let presence = api.secret_key_presence("sample", &["entry"]).await;
+            if data.is_object() {
+                assert!(presence?.0);
+            } else {
+                check(presence.unwrap_err());
+            }
+            server.abort();
+        }
+        let logs = logs.lock().unwrap();
+        let text = std::str::from_utf8(&logs)?;
+        assert!(text.contains("capture check"));
+        assert!(!text.contains(MARKER));
+        Ok(())
+    }
 }

@@ -76,8 +76,8 @@ export async function enroll(
  * every address, so a reply says nothing about the account. A refusal throws
  * with the text the identity service answered.
  */
-export async function recover(email: string, options: SessionOptions = {}): Promise<void> {
-  const response = await post("/password/recover", { email }, options);
+export async function recover(email: string, org: string, options: SessionOptions = {}): Promise<void> {
+  const response = await post("/password/recover", { email, org }, options);
   if (!response.ok) {
     throw await refusalOf("/password/recover", response);
   }

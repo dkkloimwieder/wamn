@@ -58,7 +58,7 @@ pub async fn publish_login(
     });
     tokio::time::timeout(
         REQUEST_TIMEOUT,
-        secrets.patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
+        secrets.patch_metadata(name, &PatchParams::default(), &Patch::Merge(&patch)),
     )
     .await?
     .with_context(|| format!("publish database login to Secret {namespace}/{name}"))?;

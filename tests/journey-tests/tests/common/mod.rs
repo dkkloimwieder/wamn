@@ -1139,12 +1139,15 @@ pub(super) async fn invitation(
             if mail["to"] != email {
                 continue;
             }
-            let (principal, secret) = mail["text"]
+            let link = mail["text"]
                 .as_str()
-                .and_then(|text| {
-                    text.lines()
-                        .find_map(|line| line.strip_prefix("Invitation code: "))
-                })
+                .context("the invitation mail has no text")?
+                .lines()
+                .filter_map(|line| url::Url::parse(line).ok())
+                .find(|url| url.path() == "/invite")
+                .context("the invitation mail has no invitation link")?;
+            let (principal, secret) = link
+                .fragment()
                 .and_then(|code| code.split_once(':'))
                 .context("the invitation mail has no invitation code")?;
             return Ok((principal.parse()?, secret.to_owned()));

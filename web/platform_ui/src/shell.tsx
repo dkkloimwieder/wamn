@@ -99,7 +99,7 @@ export function Shell(props: ShellProps): JSX.Element {
             </Show>
           }
         >
-          {(Identity) => <Identity />}
+          {(Identity) => <Identity org={props.org} />}
         </Show>
       </Loading>
     </Appearance>

@@ -5,6 +5,7 @@ import { createForm, type FormContext } from "@wfe/form";
 import { FormView, type CustomFieldProps, type FormDescription } from "@wfe/generator";
 import { emailError } from "./email";
 import { enroll, recover, resetPassword } from "@wamn/web-runtime";
+import type { Config } from "./config";
 import type { Address } from "./address";
 import { EntryPage, NavigationLink } from "./page";
 import { errorMessage } from "./outcome";
@@ -150,7 +151,7 @@ function ResetPassword(): JSX.Element {
   );
 }
 
-function RecoverPassword(): JSX.Element {
+function RecoverPassword(props: Config): JSX.Element {
   const defaults = { email: "" };
   const [values, setValues] = createSignal(defaults);
   const form = createForm({
@@ -160,7 +161,7 @@ function RecoverPassword(): JSX.Element {
     validate: (snapshot) => ({ fields: { email: emailError(snapshot.email) } }),
     onSubmit: async (snapshot) => {
       try {
-        await recover(snapshot.email);
+        await recover(snapshot.email, props.org);
         return { ok: true };
       } catch (error) {
         return { ok: false, errors: { form: `Recovery failed: ${errorMessage(error)}.` } };
@@ -189,13 +190,13 @@ function RecoverPassword(): JSX.Element {
   );
 }
 
-const pages = new Map<string, Component>([
+const pages = new Map<string, Component<Config>>([
   ["/invite", AcceptInvitation],
   ["/recover", RecoverPassword],
   ["/reset", ResetPassword],
 ]);
 
 /** The identity pages own their address table. */
-export function identityPage(pathname: string): Component | undefined {
+export function identityPage(pathname: string): Component<Config> | undefined {
   return pages.get(pathname.replace(/\/$/, ""));
 }

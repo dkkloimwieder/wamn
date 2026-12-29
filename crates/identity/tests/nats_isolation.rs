@@ -644,6 +644,194 @@ async fn concurrent_env_allocations_share_the_file_store_budget() -> Result<()> 
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn full_file_store_defers_increases_but_publishes_revocations() -> Result<()> {
+    use key_store::DeviceChange;
+    use wamn_identity_protocol::nats::{RevokeDevice, SignDevice};
+
+    let settings = identity_settings(&containers::render_platform_with(json!({}), &[])?)?;
+    let system = database::system().await?;
+    register_envs(&system).await?;
+    register_system_projects(&system).await?;
+    let connect = || connect_identity(&system, &settings.database.username);
+    let mut db = connect().await?;
+    let envelope = local_envelope()?;
+    let issuer = settings.issuer.as_str();
+    let members = settings.nats.nats_members;
+    let capacity = settings.nats.file_store_bytes;
+    edit_disk_limits(&system, capacity / 2).await?;
+    let authority = key_store::bootstrap(&mut db, issuer, &envelope, capacity, members)
+        .await?
+        .authority;
+    let org = ORG.parse()?;
+    let env = "dev".parse()?;
+    let scope = (issuer, &org, &env);
+    let publish = async |authority: &nats::Authority, connection, count, previous: &str| {
+        let mut published = String::new();
+        let result = key_store::ensure_env(
+            authority,
+            connection,
+            &envelope,
+            scope,
+            count,
+            |_, _, _| async { Ok::<_, std::io::Error>(vec![previous.as_bytes()]) },
+            async |_, _, jwt| {
+                published = jwt;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.is_ok() || published.is_empty());
+        result.map(|_| published)
+    };
+    let initial = publish(&authority, connect().await?, Some(2), "").await?;
+    let current = &claims(&initial)?["nats"]["limits"];
+    let project_user = SignUser {
+        purpose: UserPurpose::Cdc {
+            project: "billing".parse()?,
+        },
+        public_key: KeyPair::new_user().public_key(),
+        ..recovery("dev", "billing")?
+    };
+    let project_jwt = key_store::env_user(
+        connect().await?,
+        &envelope,
+        issuer,
+        (&name::env_key(&org, &env), name::ENV_WORKER_ACCOUNT),
+        &project_user,
+        &nats::User {
+            public_key: &project_user.public_key,
+            name: "isolation-probe",
+            permissions: &every_subject(),
+            expires_at: None,
+        },
+    )
+    .await?
+    .context("missing project user")?;
+    let mut signed = String::new();
+    let device_jwt = key_store::change_device(
+        &authority,
+        connect().await?,
+        &envelope,
+        (issuer, &org),
+        DeviceChange::Sign(SignDevice {
+            env: "dev".parse()?,
+            project: "billing".parse()?,
+            device: "printer".into(),
+            public_key: KeyPair::new_user().public_key(),
+            expires_at: wamn_identity::session_token::unix_seconds()? + 300,
+        }),
+        |_, _, _| async { Ok::<_, std::io::Error>(vec![initial.as_bytes()]) },
+        async |_, _, jwt| {
+            signed = jwt;
+            Ok(())
+        },
+    )
+    .await?
+    .context("missing device user")?;
+    let device = claims(&device_jwt)?;
+    let device_key = device["sub"].as_str().context("device subject")?;
+    let project = claims(&project_jwt)?;
+    let project_key = project["sub"].as_str().context("project subject")?;
+
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let reserved = async |db: &mut PgConnection| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT sum(reserved_disk_bytes)::bigint FROM identity.nats_key WHERE key_type = 'env'",
+        )
+        .fetch_one(db)
+        .await
+    };
+    let before = reserved(&mut observer).await?;
+    let mut admin = system.admin().await?;
+    let mut tx =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+    sqlx::query(
+        "UPDATE registry.env
+         SET nats_disk_bytes_per_project = $1, nats_connections = nats_connections + 1
+         WHERE org = $2 AND env = 'dev'",
+    )
+    .bind(capacity)
+    .bind(ORG)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut check_deferred = async |previous: &str| -> Result<()> {
+        assert_eq!(reserved(&mut observer).await?, before);
+        let pending = key_store::accounts_to_refresh(&mut db, issuer, &authority).await?;
+        assert!(pending.iter().any(|(org, env)| org == ORG && env == "dev"));
+        for count in [None, Some(2)] {
+            let result = publish(&authority, connect().await?, count, previous).await;
+            assert!(result.is_err_and(|error| error.is_limit_refused()));
+        }
+        Ok(())
+    };
+    let mut revoked = String::new();
+    key_store::change_device(
+        &authority,
+        connect().await?,
+        &envelope,
+        (issuer, &org),
+        DeviceChange::Revoke(RevokeDevice {
+            env: "dev".parse()?,
+            project: "billing".parse()?,
+            device: "printer".into(),
+        }),
+        |_, _, _| async { Ok::<_, std::io::Error>(vec![signed.as_bytes()]) },
+        async |_, _, jwt| {
+            revoked = jwt;
+            Ok(())
+        },
+    )
+    .await?;
+    let first = &claims(&revoked)?["nats"];
+    assert_eq!(&first["limits"], current);
+    assert!(first["revocations"][device_key] == device["iat"]);
+    assert!(first["revocations"][project_key].is_null());
+    check_deferred(&revoked).await?;
+
+    let mut tx =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+    sqlx::query("UPDATE registry.project SET active = false WHERE org = $1 AND id = 'billing'")
+        .bind(ORG)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    // An apply still fails while the project revocation awaits publication.
+    let apply = publish(&authority, connect().await?, Some(2), &revoked).await;
+    assert!(apply.is_err_and(|error| error.is_limit_refused()));
+    let deactivated = publish(&authority, connect().await?, None, &revoked).await?;
+    let second = &claims(&deactivated)?["nats"];
+    assert_eq!(&second["limits"], current);
+    assert!(second["revocations"][device_key] == device["iat"]);
+    assert!(second["revocations"][project_key] == project["iat"]);
+    check_deferred(&deactivated).await?;
+
+    let enlarged = key_store::bootstrap(&mut db, issuer, &envelope, capacity * 2, members)
+        .await?
+        .authority;
+    let increased = publish(&enlarged, connect().await?, None, &deactivated).await?;
+    let final_claim = &claims(&increased)?["nats"];
+    assert_eq!(
+        final_claim["limits"]["disk_storage"],
+        capacity * 2 * i64::from(members.get())
+    );
+    assert_eq!(
+        final_claim["limits"]["conn"],
+        current["conn"].as_i64().context("connection limit")? + 1
+    );
+    assert!(final_claim["revocations"] == second["revocations"]);
+    assert_eq!(reserved(&mut observer).await?, capacity * 2);
+    assert!(
+        key_store::accounts_to_refresh(&mut db, issuer, &enlarged)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn disk_shrink_waits_for_stream_capacity_to_be_released() -> Result<()> {
     let mut platform = platform().await?;
     let (_, initial) = platform.env("dev").await?;
@@ -940,7 +1128,11 @@ async fn env_account_limits_refuse_the_next_connection_and_subscription() -> Res
 }
 
 async fn register_projects<T>(platform: &Platform<T>) -> Result<()> {
-    let mut admin = platform.system.admin().await?;
+    register_system_projects(&platform.system).await
+}
+
+async fn register_system_projects(system: &System) -> Result<()> {
+    let mut admin = system.admin().await?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
     sqlx::query(

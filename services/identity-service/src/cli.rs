@@ -32,6 +32,7 @@ pub struct Cli {
 #[serde(deny_unknown_fields)]
 struct Settings {
     issuer: String,
+    platform_domain: wamn_registry::platform_domain::PlatformDomain,
     database: wamn_postgres::database::ConnectionConfig,
     envelope: Configuration,
     mail: Option<MailSettings>,
@@ -41,13 +42,8 @@ struct Settings {
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 enum MailSettings {
-    Local {
-        spool: PathBuf,
-    },
-    Resend {
-        sender: String,
-        invite_url: Option<String>,
-    },
+    Local { spool: PathBuf },
+    Resend { sender: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -97,17 +93,18 @@ pub async fn run(cli: Cli) -> Result<(), IdentityServiceError> {
     if let Command::Serve { password_port, .. } = cli.command {
         config.nats = settings.nats;
         let config = match settings.mail {
-            Some(MailSettings::Local { spool }) => config.with_local_mail(spool),
-            Some(MailSettings::Resend { sender, invite_url }) => {
+            Some(MailSettings::Local { spool }) => {
+                config.with_local_mail(spool, settings.platform_domain)
+            }
+            Some(MailSettings::Resend { sender }) => {
                 let mut key = tokio::fs::read_to_string(RESEND_TOKEN)
                     .await
                     .map_err(|_| IdentityServiceError::new("read identity Resend token failed"))?;
                 key.truncate(key.trim_end().len());
-                let mut resend = crate::mail::ResendConfig::new(key, sender)?;
-                if let Some(base) = invite_url {
-                    resend = resend.with_invite_url(&base)?;
-                }
-                config.with_resend(resend)
+                config.with_resend(
+                    crate::mail::ResendConfig::new(key, sender)?,
+                    settings.platform_domain,
+                )
             }
             None => config,
         };
