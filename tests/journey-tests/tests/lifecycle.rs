@@ -9,6 +9,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use common::activity::{
+    CALL_DEADLINE, COMMAND_DEADLINE, Call, OBSERVE_DEADLINE, Version, captured_widget,
+    command_status, create_widget_with_code, fixture_release, require_version,
+    require_widget_event, widget_version, within,
+};
 use common::host::{
     FIXTURE, FIXTURE_PACKAGE, control, fixture, ready, runtime, workflow_list_status,
 };
@@ -37,14 +42,9 @@ use wamn_env::app_chart::plan::workload_name;
 use wamn_event::{Op, SourceEvent};
 use wamn_http_client::HttpClient;
 use wamn_kubernetes::job::OPERATION_ANNOTATION;
-use wamn_kubernetes::web_release::PACKAGE_DIGEST_ANNOTATION;
 use wamn_registry::{name, resource_names};
 
-/// The CLI allows 16 minutes for a Job after submission, including the host drain.
-const COMMAND_DEADLINE: Duration = Duration::from_mins(17);
 const FAILED_ROLLOUT_DEADLINE: Duration = Duration::from_mins(20);
-const OBSERVE_DEADLINE: Duration = Duration::from_mins(5);
-const CALL_DEADLINE: Duration = Duration::from_secs(10);
 
 common::journey! {
     "requires: cluster, bin:helm, env:WAMN_CAPTURE_DISABLED_SOURCE",
@@ -487,19 +487,6 @@ common::journey! {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Version {
-    One,
-    Two,
-}
-
-#[derive(Debug)]
-struct Call {
-    time: Duration,
-    status: Option<StatusCode>,
-    result: anyhow::Result<Version>,
-}
-
 async fn call_during_rollback(
     routes: &Routes,
     widget: &str,
@@ -525,75 +512,6 @@ async fn call_during_rollback(
             return (calls, version_one);
         }
     }
-}
-
-async fn widget_version(routes: &Routes, widget: &str, start: Instant) -> Call {
-    let time = start.elapsed();
-    let mut status = None;
-    let result = async {
-        let mut url = url::Url::parse(&format!("{}/widget/list", routes.endpoint))
-            .context("parse widget list URL")?;
-        url.query_pairs_mut().append_pair("selector", "{}");
-        // Keep the status even if the body cannot be read within the call deadline.
-        let response = routes
-            .client
-            .request(hyper::Method::GET, url.as_str())
-            .header("Host", &routes.host)
-            .bearer_auth(&routes.bearer)
-            .send()
-            .await
-            .context("send widget list request")?;
-        status = Some(response.status());
-        ensure!(
-            response.status() == StatusCode::OK,
-            "unexpected HTTP status"
-        );
-        let bytes = common::response_body(response)
-            .await
-            .context("read widget list body")?;
-        let answer: Value = serde_json::from_slice(&bytes).context("decode widget list body")?;
-        let Some([element]) = answer.as_array().map(Vec::as_slice) else {
-            anyhow::bail!("invalid widget list answer: {answer}");
-        };
-        let rows = element["value"]["rows"]
-            .as_array()
-            .with_context(|| format!("widget list has no rows: {answer}"))?;
-        let mut matching = rows.iter().filter(|row| row["id"] == widget);
-        let row = matching
-            .next()
-            .with_context(|| format!("widget {widget} is missing: {answer}"))?;
-        ensure!(
-            matching.next().is_none(),
-            "widget {widget} occurs twice: {answer}"
-        );
-        match row["code"].as_str() {
-            Some("standard") => Ok(Version::One),
-            Some("priority") => Ok(Version::Two),
-            _ => anyhow::bail!("widget {widget} has invalid code: {row}"),
-        }
-    }
-    .await;
-    Call {
-        time,
-        status,
-        result,
-    }
-}
-
-async fn require_version(routes: &Routes, widget: &str, version: Version) -> anyhow::Result<()> {
-    let start = Instant::now();
-    let last_call = std::cell::Cell::new(None);
-    let waiting = format!("fixture {version:?} answers through web");
-    until(OBSERVE_DEADLINE, &waiting, || async {
-        let call = widget_version(routes, widget, start).await;
-        if call.result.as_ref().is_ok_and(|found| *found == version) {
-            return Ok(Some(()));
-        }
-        last_call.set(Some(call));
-        Ok(None)
-    })
-    .await
-    .with_context(|| format!("{waiting}, last call: {:?}", last_call.into_inner()))
 }
 
 fn rollback_source(export: &str) -> anyhow::Result<PathBuf> {
@@ -664,7 +582,7 @@ common::journey! {
         let original = Compute::observe(env).await?;
         let target = || serde_json::json!({"project": triple.project, "env": triple.env});
 
-        control(org, "env.deactivate", target()).await?;
+        command_status(org, "env.deactivate", target(), "inactive").await?;
         original.require_stopped(env).await?;
         let before = worker_jobs(env).await?;
         let mut deploy = target();
@@ -677,13 +595,9 @@ common::journey! {
         );
         ensure!(worker_jobs(env).await? == before, "refused deploy changed the worker Jobs");
 
-        control(org, "env.activate", target()).await?;
+        command_status(org, "env.activate", target(), "active").await?;
         original.require_restored(&app, &widget).await?;
-        within(OBSERVE_DEADLINE, "capture after environment activation", async {
-            let (_forward, messages) = capture_messages(env).await?;
-            let second = create_widget_with_code(&app.routes, "priority").await?;
-            require_widget_event(messages, &second, Op::Insert).await
-        }).await?;
+        captured_widget(&app, "priority").await?;
 
         let mut deactivate = org.cluster.command();
         deactivate.args(["org", "deactivate", org.name.as_str()]);
@@ -874,34 +788,19 @@ impl Compute {
         let client = &env.org.cluster.client;
         let namespace = env.namespace();
         let triple = &env.triple;
-        let owners =
-            common::host::app_objects(env, "WorkloadDaemonSet", "workloaddaemonsets", FIXTURE)
-                .await?;
-        let [owner] = owners.as_slice() else {
-            anyhow::bail!("expected the fixture WorkloadDaemonSet");
-        };
+        let release = fixture_release(env).await?;
         let instances = runtime(client, &namespace, "Workload", "workloads");
-        let uid = owner
-            .metadata
-            .uid
-            .as_deref()
-            .context("fixture WorkloadDaemonSet UID")?;
-        let workloads = owned_instances(&instances, uid).await?.len();
+        let workloads = owned_instances(&instances, &release.uid).await?.len();
         let hosts = common::host::host_pods(env).await?.len();
         ensure!(
             hosts > 0 && workloads > 0,
             "fixture has no hosts or workloads"
         );
-        let release = owner
-            .annotations()
-            .get(PACKAGE_DIGEST_ANNOTATION)
-            .context("fixture release digest")?
-            .to_owned();
         Ok(Self {
             capture,
             hosts,
             workloads,
-            release,
+            release: release.digest,
             pods: ComputePods::new(&env.org, triple).await?,
             retained: retained_resources(env).await?,
         })
@@ -1219,28 +1118,6 @@ async fn require_update_event(
     require_widget_event(messages, widget, Op::Update).await
 }
 
-async fn require_widget_event(
-    mut messages: async_nats::jetstream::consumer::pull::Stream,
-    widget: &str,
-    op: Op,
-) -> anyhow::Result<()> {
-    while let Some(message) = messages.next().await {
-        let SourceEvent::Cdc(event) = SourceEvent::decode(&message?.payload)?;
-        if event.op == op
-            && event
-                .new
-                .as_ref()
-                .and_then(|row| row.get("id"))
-                .and_then(Value::as_str)
-                == Some(widget)
-        {
-            ensure!(event.key["id"] == widget, "widget key mismatch");
-            return Ok(());
-        }
-    }
-    anyhow::bail!("the stream ended before the CDC reader published widget {widget}")
-}
-
 async fn probe_project_primary(env: &Env, project: &str, expected: &str) -> anyhow::Result<()> {
     const POSTGRES: u16 = 5432;
     let triple = &env.triple;
@@ -1387,21 +1264,6 @@ async fn create_widget(routes: &Routes) -> anyhow::Result<String> {
     create_widget_with_code(routes, "standard").await
 }
 
-async fn create_widget_with_code(routes: &Routes, code: &str) -> anyhow::Result<String> {
-    let id = uuid::Uuid::now_v7().to_string();
-    let created = within(
-        CALL_DEADLINE,
-        "create the fixture widget",
-        routes.create(&id, &id, &id, code),
-    )
-    .await?;
-    ensure!(
-        created["value"]["id"] == id,
-        "creating widget {id} answered {created}"
-    );
-    Ok(id)
-}
-
 async fn plain_delete(env: &Env) -> anyhow::Result<()> {
     let coordinate = env.triple.to_string();
     // The shared Drop also accepts a deployment that is already inactive.
@@ -1490,15 +1352,4 @@ async fn wait_cluster_ready(clusters: &Api<DynamicObject>, name: &str) -> anyhow
         },
     )
     .await
-}
-
-async fn within<T>(
-    deadline: Duration,
-    action: &str,
-    future: impl Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<T> {
-    timeout(deadline, future)
-        .await
-        .with_context(|| format!("{action} within {deadline:?}"))?
-        .with_context(|| action.to_owned())
 }

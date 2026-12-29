@@ -16,7 +16,16 @@ pub struct Routes {
 
 impl Routes {
     pub fn for_app(env: &Env, app: &str, bearer: String) -> anyhow::Result<Self> {
-        let mount = app_mount(&env.triple.project, &app.parse()?);
+        Self::for_project(env, &env.triple.project, app, bearer)
+    }
+
+    pub fn for_project(
+        env: &Env,
+        project: &wamn_registry::ProjectId,
+        app: &str,
+        bearer: String,
+    ) -> anyhow::Result<Self> {
+        let mount = app_mount(project, &app.parse()?);
         Ok(Self {
             endpoint: format!("http://{}{mount}api", env.org.cluster.outputs.web_address),
             host: env.public_host()?,
