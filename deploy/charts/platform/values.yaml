@@ -303,7 +303,6 @@ identity:
   oauthSecret: wamn-oauth
   resendSecret: ""
   resendFrom: ""
-  inviteUrl: ""
   localMail: ""
   authNats:
     tlsSecret: wasmcloud-nats-tls

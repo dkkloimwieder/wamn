@@ -37,7 +37,7 @@ describe("identity pages", () => {
     }
   });
 
-  it("links sign in to recovery, and posts the email to recover", async () => {
+  it("links sign in to recovery, and posts the email and shell org to recover", async () => {
     const seen: { url: string; body: unknown }[] = [];
     const fetch = (url: string | URL | Request, init?: RequestInit) => {
       if (url === "/password/renew") return Promise.resolve(new Response(null, { status: 401 }));
@@ -58,6 +58,7 @@ describe("identity pages", () => {
       const observed = seen;
       expect(observed).toHaveProperty(["length"], 1);
       expect(observed).toHaveProperty(["0", "url"], "/password/recover");
+      expect(observed).toHaveProperty(["0", "body", "org"], "acme");
       expect(observed).toHaveProperty(["0", "body", "email"], "someone@wamn.dev");
     }
   });

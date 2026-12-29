@@ -113,14 +113,15 @@ pub async fn invite(
     }
 }
 
-/// Issue a recovery credential for an active account.
+/// Issue a recovery credential for an active member of the requested org.
 pub async fn recover<'email>(
     store: &mut Issuer<'_>,
     email: &'email str,
+    org: &OrgId,
     event: &mut Event,
 ) -> Result<Invitation, DeliveryFailure<'email>> {
     let principal = store
-        .recovery_principal(email, event)
+        .recovery_principal(email, Some(org), event)
         .await
         .map_err(|_| DeliveryFailure::Unavailable)?
         .ok_or(DeliveryFailure::UnknownPrincipal)?;
@@ -188,7 +189,7 @@ pub async fn reset<'email>(
     event: &mut Event,
 ) -> Result<(), DeliveryFailure<'email>> {
     let principal = store
-        .recovery_principal(email, event)
+        .recovery_principal(email, None, event)
         .await
         .map_err(|_| DeliveryFailure::Unavailable)?
         .ok_or(DeliveryFailure::UnknownPrincipal)?;

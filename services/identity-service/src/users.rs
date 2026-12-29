@@ -294,7 +294,7 @@ async fn reconcile_login(
     response(StatusCode::NO_CONTENT, "application/json", Vec::new())
 }
 
-async fn invite(
+pub(super) async fn invite(
     mut database: Database,
     mail: &Mailer,
     org: &OrgId,
@@ -322,6 +322,7 @@ async fn invite(
     };
     let accepted = mail
         .invite(
+            org,
             &invitation.email,
             &principal,
             invitation.token.secret(),
@@ -414,11 +415,11 @@ mod tests {
         .await
         .unwrap();
         // A full disk refuses the local mail record.
-        let full = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/full")
-            .unwrap();
-        let mail = Mailer::Local(tokio::sync::Mutex::new(tokio::fs::File::from_std(full)));
+        let mail = Mailer::new(crate::mail::MailConfig::Local(
+            "/dev/full".into(),
+            "example.invalid".parse().unwrap(),
+        ))
+        .unwrap();
         let reply = invite(
             issuer,
             &mail,

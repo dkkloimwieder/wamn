@@ -167,6 +167,7 @@ impl Issuer<'_> {
     pub(crate) async fn recovery_principal(
         &mut self,
         email: &str,
+        org: Option<&OrgId>,
         event: &mut Event,
     ) -> Result<Option<PrincipalId>, IdentityError> {
         let mut tx =
@@ -182,7 +183,6 @@ impl Issuer<'_> {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| database_error(&error))?;
-        tx.commit().await.map_err(|error| database_error(&error))?;
         let Some((id, active, enrolled)) = account else {
             event.outcome = Some(Outcome::UnknownEmail);
             return Ok(None);
@@ -197,6 +197,13 @@ impl Issuer<'_> {
             });
             return Ok(None);
         }
+        if let Some(org) = org
+            && let Some(outcome) = membership_refusal(&mut tx, &principal, org).await?
+        {
+            event.outcome = Some(outcome);
+            return Ok(None);
+        }
+        tx.commit().await.map_err(|error| database_error(&error))?;
         Ok(Some(principal))
     }
 

@@ -48,6 +48,7 @@ use wamn_identity::session_exchange::DEFAULT_KEY_ROTATION;
 use wamn_identity_protocol::issuer::JWKS_PATH;
 use wamn_identity_protocol::nats::{REFRESH_ACCOUNT_PATH, REVOKE_DEVICE_PATH, SIGN_DEVICE_PATH};
 use wamn_kubernetes_client::client::KubernetesApi;
+use wamn_registry::platform_domain::PlatformDomain;
 
 // Match the public-key client's total fetch bound. No retry or stale response
 // is introduced when TLS, request headers, or the authoritative read stalls.
@@ -120,14 +121,14 @@ impl IdentityConfig {
     }
 
     /// Enable invitation and password endpoints with explicit mail configuration.
-    pub fn with_resend(mut self, mail: mail::ResendConfig) -> Self {
-        self.mail = Some(mail::MailConfig::Resend(mail));
+    pub fn with_resend(mut self, mail: mail::ResendConfig, domain: PlatformDomain) -> Self {
+        self.mail = Some(mail::MailConfig::Resend(mail, domain));
         self
     }
 
     /// Record local identity mail in a private file without a network sender.
-    pub fn with_local_mail(mut self, path: std::path::PathBuf) -> Self {
-        self.mail = Some(mail::MailConfig::Local(path));
+    pub fn with_local_mail(mut self, path: std::path::PathBuf, domain: PlatformDomain) -> Self {
+        self.mail = Some(mail::MailConfig::Local(path, domain));
         self
     }
 }

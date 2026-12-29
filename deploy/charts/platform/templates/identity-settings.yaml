@@ -7,7 +7,7 @@
 {{- fail "Set identity.resendSecret when identity.resendFrom is enabled." -}}
 {{- end -}}
 {{- $database := dict "host" $system.host "port" $system.port "database" $system.name "username" $system.identityRole.name "credential_root" $system.credentialRoot "credentials" (dict "namespace" $system.namespace "name" $system.identityTlsSecret) "server_ca" (dict "namespace" $system.namespace "name" $system.serverTls) -}}
-{{- $settings := dict "issuer" .Values.global.identityIssuer "database" $database "envelope" $identity.oauthEncryption -}}
+{{- $settings := dict "issuer" .Values.global.identityIssuer "platform_domain" .Values.platformDomain "database" $database "envelope" $identity.oauthEncryption -}}
 {{- if $identity.authNats.tlsSecret -}}
 {{- $_ := set $settings "nats" (dict "url" .Values.global.nats.schedulerUrl "tls_ca" "/var/run/wamn-identity/nats/ca.crt" "file_store_bytes" (int64 .Values.global.natsFileStoreBytes) "nats_members" (include "wamn-platform.natsMembers" . | int)) -}}
 {{- end -}}
@@ -15,11 +15,7 @@
 {{- $_ := set $settings "mail" (dict "mode" "local" "spool" $identity.localMail) -}}
 {{- else if $identity.resendSecret -}}
 {{- $sender := required "Set identity.resendFrom when identity.resendSecret is enabled." $identity.resendFrom -}}
-{{- $mail := dict "mode" "resend" "sender" $sender -}}
-{{- if $identity.inviteUrl -}}
-{{- $_ := set $mail "invite_url" $identity.inviteUrl -}}
-{{- end -}}
-{{- $_ := set $settings "mail" $mail -}}
+{{- $_ := set $settings "mail" (dict "mode" "resend" "sender" $sender) -}}
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap

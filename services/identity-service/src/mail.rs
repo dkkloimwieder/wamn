@@ -9,13 +9,13 @@ use zeroize::Zeroizing;
 
 use crate::IdentityServiceError;
 use wamn_http_client::HttpClient;
+use wamn_registry::{OrgId, name::org_host, platform_domain::PlatformDomain};
 
 /// Validated sender and API credential for invitation delivery.
 #[derive(Clone)]
 pub struct ResendConfig {
     key: Zeroizing<String>,
     from: String,
-    invite_url: Option<String>,
 }
 
 impl fmt::Debug for ResendConfig {
@@ -23,7 +23,6 @@ impl fmt::Debug for ResendConfig {
         f.debug_struct("ResendConfig")
             .field("key", &"[REDACTED]")
             .field("from", &self.from)
-            .field("invite_url", &self.invite_url)
             .finish()
     }
 }
@@ -42,47 +41,35 @@ impl ResendConfig {
         {
             return Err(IdentityServiceError::new("Resend configuration refused"));
         }
-        Ok(Self {
-            key,
-            from,
-            invite_url: None,
-        })
-    }
-
-    /// Send the invitation as one link to `<base>/invite#<code>`, and the
-    /// reset as one link to `<base>/reset#<secret>`. Without a base, each mail
-    /// shows the code to paste into the terminal prompt.
-    pub fn with_invite_url(mut self, base: &str) -> Result<Self, IdentityServiceError> {
-        if !base.starts_with("https://")
-            || base.len() > 2048
-            || base
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == '#')
-        {
-            return Err(IdentityServiceError::new("invitation URL refused"));
-        }
-        self.invite_url = Some(base.trim_end_matches('/').to_owned());
-        Ok(self)
+        Ok(Self { key, from })
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum MailConfig {
-    Resend(ResendConfig),
-    Local(PathBuf),
+    Resend(ResendConfig, PlatformDomain),
+    Local(PathBuf, PlatformDomain),
 }
 
 #[derive(Debug)]
-pub(super) enum Mailer {
+pub(super) struct Mailer {
+    domain: PlatformDomain,
+    delivery: Delivery,
+}
+
+#[derive(Debug)]
+enum Delivery {
     Resend(ResendMailer),
     Local(tokio::sync::Mutex<tokio::fs::File>),
 }
 
 impl Mailer {
     pub(super) fn new(config: MailConfig) -> Result<Self, IdentityServiceError> {
-        match config {
-            MailConfig::Resend(config) => Ok(Self::Resend(ResendMailer::new(config)?)),
-            MailConfig::Local(path) => {
+        let (domain, delivery) = match config {
+            MailConfig::Resend(config, domain) => {
+                (domain, Delivery::Resend(ResendMailer::new(config)?))
+            }
+            MailConfig::Local(path, domain) => {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 let file = std::fs::OpenOptions::new()
                     .append(true)
@@ -90,66 +77,60 @@ impl Mailer {
                     .mode(0o600)
                     .open(path)
                     .map_err(|_| IdentityServiceError::new("open local mail file failed"))?;
-                Ok(Self::Local(tokio::sync::Mutex::new(
-                    tokio::fs::File::from_std(file),
-                )))
+                (
+                    domain,
+                    Delivery::Local(tokio::sync::Mutex::new(tokio::fs::File::from_std(file))),
+                )
             }
-        }
+        };
+        Ok(Self { domain, delivery })
     }
 
     pub(super) async fn invite(
         &self,
+        org: &OrgId,
         email: &str,
         principal: &wamn_identity_protocol::PrincipalId,
         secret: &str,
         expires_at: &str,
     ) -> Result<(), IdentityServiceError> {
-        match self {
-            Self::Resend(mail) => mail.invite(email, principal, secret, expires_at).await,
-            Self::Local(file) => {
-                record(
-                    file,
-                    email,
-                    "Your WAMN invitation",
-                    &Zeroizing::new(invitation_text(None, principal, secret, expires_at)),
-                )
-                .await
-            }
-        }
+        let host = org_host(org, &self.domain);
+        let text = Zeroizing::new(format!(
+            "Open this link to set your WAMN password.\nhttps://{host}/invite#{principal}:{secret}\nThe link expires at {expires_at} UTC.\n"
+        ));
+        self.send(email, "Your WAMN invitation", &text).await
     }
 
     pub(super) async fn reset(
         &self,
+        org: &OrgId,
         email: &str,
         secret: &str,
         expires_at: &str,
     ) -> Result<(), IdentityServiceError> {
-        match self {
-            Self::Resend(mail) => mail.reset(email, secret, expires_at).await,
-            Self::Local(file) => {
-                record(
-                    file,
-                    email,
-                    "Reset your WAMN password",
-                    &Zeroizing::new(reset_text(None, secret, expires_at)),
-                )
-                .await
-            }
-        }
+        let host = org_host(org, &self.domain);
+        let text = Zeroizing::new(format!(
+            "Open this link to reset your WAMN password.\nhttps://{host}/reset#{secret}\nThe link expires at {expires_at} UTC.\n"
+        ));
+        self.send(email, "Reset your WAMN password", &text).await
     }
 
     pub(super) async fn password_changed(&self, email: &str) -> Result<(), IdentityServiceError> {
-        match self {
-            Self::Resend(mail) => mail.password_changed(email).await,
-            Self::Local(file) => {
-                record(
-                    file,
-                    email,
-                    "Your WAMN password changed",
-                    "Your WAMN password changed.",
-                )
-                .await
+        self.send(email, "Your WAMN password changed", "Your WAMN password changed. Sign in with your new password. If you did not make this change, contact your administrator immediately.").await
+    }
+
+    async fn send(
+        &self,
+        email: &str,
+        subject: &'static str,
+        text: &str,
+    ) -> Result<(), IdentityServiceError> {
+        match &self.delivery {
+            Delivery::Resend(mail) => {
+                mail.send("https://api.resend.com/emails", email, subject, text)
+                    .await
             }
+            Delivery::Local(file) => record(file, email, subject, text).await,
         }
     }
 }
@@ -198,53 +179,6 @@ impl ResendMailer {
         Ok(Self { config, client })
     }
 
-    pub(super) async fn invite(
-        &self,
-        email: &str,
-        principal: &wamn_identity_protocol::PrincipalId,
-        secret: &str,
-        expires_at: &str,
-    ) -> Result<(), IdentityServiceError> {
-        let text = Zeroizing::new(invitation_text(
-            self.config.invite_url.as_deref(),
-            principal,
-            secret,
-            expires_at,
-        ));
-        let endpoint = "https://api.resend.com/emails";
-        self.send(endpoint, email, "Your WAMN invitation", &text)
-            .await
-    }
-
-    pub(super) async fn reset(
-        &self,
-        email: &str,
-        secret: &str,
-        expires_at: &str,
-    ) -> Result<(), IdentityServiceError> {
-        let text = Zeroizing::new(reset_text(
-            self.config.invite_url.as_deref(),
-            secret,
-            expires_at,
-        ));
-        self.password_email(email, "Reset your WAMN password", &text)
-            .await
-    }
-
-    pub(super) async fn password_changed(&self, email: &str) -> Result<(), IdentityServiceError> {
-        self.password_email(email, "Your WAMN password changed", "Your WAMN password changed. Sign in with your new password. If you did not make this change, contact your administrator immediately.").await
-    }
-
-    async fn password_email(
-        &self,
-        email: &str,
-        subject: &'static str,
-        text: &str,
-    ) -> Result<(), IdentityServiceError> {
-        let endpoint = "https://api.resend.com/emails";
-        self.send(endpoint, email, subject, text).await
-    }
-
     async fn send(
         &self,
         endpoint: &str,
@@ -273,34 +207,6 @@ impl ResendMailer {
     }
 }
 
-/// `expires_at` is the token row's expiry in UTC, as `YYYY-MM-DD HH:MM`.
-fn invitation_text(
-    invite_url: Option<&str>,
-    principal: &wamn_identity_protocol::PrincipalId,
-    secret: &str,
-    expires_at: &str,
-) -> String {
-    match invite_url {
-        Some(base) => format!(
-            "Open this link to set your WAMN password.\n{base}/invite#{principal}:{secret}\nThe link expires at {expires_at} UTC.\n"
-        ),
-        None => format!(
-            "You have been invited to WAMN.\n\nInvitation code: {principal}:{secret}\n\nPaste this complete code into the invitation prompt. No PAT is needed. The link expires at {expires_at} UTC. It can be used once. If you did not expect this invitation, ignore this email."
-        ),
-    }
-}
-
-fn reset_text(invite_url: Option<&str>, secret: &str, expires_at: &str) -> String {
-    match invite_url {
-        Some(base) => format!(
-            "Open this link to reset your WAMN password.\n{base}/reset#{secret}\nThe link expires at {expires_at} UTC.\n"
-        ),
-        None => format!(
-            "Reset your WAMN password.\n\nReset secret: {secret}\n\nEnter your email and this secret in the password reset prompt. The link expires at {expires_at} UTC. It works once. If you did not request this, ignore this email."
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,14 +216,22 @@ mod tests {
     async fn local_sender_appends_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mail.jsonl");
-        let mail = Mailer::new(MailConfig::Local(path.clone())).unwrap();
+        let mail = Mailer::new(MailConfig::Local(
+            path.clone(),
+            "example.invalid".parse().unwrap(),
+        ))
+        .unwrap();
         mail.password_changed("first@example.invalid")
             .await
             .unwrap();
         drop(mail);
         let before = std::fs::read(&path).unwrap();
 
-        let mail = Mailer::new(MailConfig::Local(path.clone())).unwrap();
+        let mail = Mailer::new(MailConfig::Local(
+            path.clone(),
+            "example.invalid".parse().unwrap(),
+        ))
+        .unwrap();
         mail.password_changed("second@example.invalid")
             .await
             .unwrap();
@@ -327,7 +241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_sender_records_invitation_code_without_a_network_client() {
+    async fn local_sender_records_mail_without_a_network_client() {
         use std::os::unix::fs::PermissionsExt as _;
         let path = std::env::temp_dir().join(format!(
             "wamn-local-mail-{}-{}.jsonl",
@@ -337,9 +251,15 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let mail = Mailer::new(MailConfig::Local(path.clone())).unwrap();
-        assert!(matches!(mail, Mailer::Local(_)));
+        let mail = Mailer::new(MailConfig::Local(
+            path.clone(),
+            "example.invalid".parse().unwrap(),
+        ))
+        .unwrap();
+        assert!(matches!(mail.delivery, Delivery::Local(_)));
+        let org = "demo".parse().unwrap();
         mail.invite(
+            &org,
             "person@example.invalid",
             &"00000000-0000-4000-8000-000000000001".parse().unwrap(),
             "wamn_inv_secret",
@@ -348,6 +268,7 @@ mod tests {
         .await
         .unwrap();
         mail.reset(
+            &org,
             "person@example.invalid",
             "wamn_reset_secret",
             "2026-10-19 12:00",

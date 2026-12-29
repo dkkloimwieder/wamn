@@ -50,7 +50,8 @@ For local encryption, supply the existing `identity.oauthSecret` with a 32-byte 
 
 For local mail, set `identity.localMail` to the outbox path.
 For Resend, set `identity.resendSecret` to a Secret in `platform` with an `api-key` entry.
-Set `identity.resendFrom` to the verified sender and `identity.inviteUrl` to the web client base.
+Set `identity.resendFrom` to the verified sender.
+Identity uses the org and `platformDomain` to build invitation and password reset links for both mail modes.
 
 cert-manager issues the identity, NATS, and system database roots in `platform`. trust-manager distributes the public roots to the orgs and the identity root to `hosts`. Platform database clients verify the server with `ca.crt` from cert-manager leaf Secrets.
 

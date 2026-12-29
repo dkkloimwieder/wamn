@@ -18,6 +18,7 @@ use wamn_identity::password_requests::{self, Attempt, DeliveryFailure};
 use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure, RenewalAction, Session};
 use wamn_identity::session_token;
 use wamn_identity_protocol::{PrincipalId, wire};
+use wamn_registry::OrgId;
 
 use zeroize::Zeroizing;
 
@@ -72,6 +73,7 @@ struct RenewalRequest {
 #[serde(deny_unknown_fields)]
 struct RecoveryRequest {
     email: String,
+    org: OrgId,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,22 +248,26 @@ async fn handle(
             }
         }
         wire::PASSWORD_RECOVER_PATH | wire::PASSWORD_RESET_PATH => {
-            let resetting = parts.uri.path() == wire::PASSWORD_RESET_PATH;
-            let (email, reset) = if resetting {
+            enum Action {
+                Recover(OrgId),
+                Reset(Zeroizing<String>, String),
+            }
+            let (email, action) = if parts.uri.path() == wire::PASSWORD_RESET_PATH {
                 let Ok(request) = serde_json::from_slice::<ResetRequest>(&bytes) else {
                     capture_lossy_email(&bytes, event);
                     return invalid();
                 };
                 (
                     request.email,
-                    Some((Zeroizing::new(request.secret), request.password)),
+                    Action::Reset(Zeroizing::new(request.secret), request.password),
                 )
             } else {
                 let Ok(request) = serde_json::from_slice::<RecoveryRequest>(&bytes) else {
                     capture_lossy_email(&bytes, event);
                     return invalid();
                 };
-                (request.email, None)
+                event.org = Some(request.org.clone());
+                (request.email, Action::Recover(request.org))
             };
             event.attempted_email(&email);
             let Some(email) = password_requests::password_email(&email) else {
@@ -277,29 +283,34 @@ async fn handle(
                 return reply;
             }
             event.outcome = Some(Outcome::Unavailable);
-            if let Some((secret, password)) = reset {
-                match password_requests::reset(
-                    &mut store,
-                    &state.work,
-                    &email,
-                    &secret,
-                    password,
-                    event,
-                )
-                .await
-                {
-                    Ok(()) => (),
-                    Err(error) => return delivery_failure(&error, &email, event),
+            let org = match action {
+                Action::Recover(org) => org,
+                Action::Reset(secret, password) => {
+                    match password_requests::reset(
+                        &mut store,
+                        &state.work,
+                        &email,
+                        &secret,
+                        password,
+                        event,
+                    )
+                    .await
+                    {
+                        Ok(()) => (),
+                        Err(error) => return delivery_failure(&error, &email, event),
+                    }
+                    let notified = state.mail.password_changed(&email).await.is_ok();
+                    return response(StatusCode::OK, "application/json", serde_json::to_vec(&serde_json::json!({"status":"password_reset", "notification": if notified { "accepted_for_delivery" } else { "unavailable" }})).expect("fixed response"));
                 }
-                let notified = state.mail.password_changed(&email).await.is_ok();
-                return response(StatusCode::OK, "application/json", serde_json::to_vec(&serde_json::json!({"status":"password_reset", "notification": if notified { "accepted_for_delivery" } else { "unavailable" }})).expect("fixed response"));
-            }
+            };
             let completed = password_requests::pad_recovery(async {
-                match password_requests::recover(&mut Issuer(&mut database), &email, event).await {
+                match password_requests::recover(&mut Issuer(&mut database), &email, &org, event)
+                    .await
+                {
                     Ok(token) => {
                         let accepted = state
                             .mail
-                            .reset(&email, token.secret(), token.expires_at())
+                            .reset(&org, &email, token.secret(), token.expires_at())
                             .await
                             .is_ok();
                         authentication_event::finish_delivery(database, token, accepted, event)
@@ -524,7 +535,18 @@ pub(crate) mod tests {
     use tokio::net::TcpListener;
     use wamn_http_client::{HttpClient, HttpResponse};
     use wamn_identity_protocol::PlatformComponent;
-    use wamn_test_infrastructure::database::{PASSWORD, System, database_admin_url, system};
+    use wamn_test_infrastructure::database::{
+        PASSWORD, System, database_admin_url, observer, system,
+    };
+
+    fn mail_link(mail: &serde_json::Value) -> url::Url {
+        mail["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find_map(|line| url::Url::parse(line).ok())
+            .unwrap()
+    }
 
     async fn response_body(mut response: HttpResponse) -> Vec<u8> {
         const LIMIT: usize = 64 * 1024;
@@ -609,7 +631,10 @@ pub(crate) mod tests {
             IdentityConfig::new(issuer, url.as_str())
                 .await
                 .unwrap()
-                .with_local_mail(scratch.path().join("outbox.jsonl")),
+                .with_local_mail(
+                    scratch.path().join("outbox.jsonl"),
+                    "example.invalid".parse().unwrap(),
+                ),
             wamn_key::from_file(&key).unwrap(),
         )
         .await
@@ -745,6 +770,172 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
+    async fn invitation_and_recovery_use_the_requested_active_membership() {
+        use wamn_identity::authentication_event::{ClientAddress, EventType};
+
+        let system = system().await.unwrap();
+        let email = "alice@example.invalid";
+        let (mut admin, url, members) = demo_members(&system, &[("alice", email, "Alice")]).await;
+        let alice = members[0];
+        let mut tx =
+            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin.client)
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO registry.org (id, active) VALUES ('second', true), ('other', true), ('inactive', false)")
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO identity.org_membership (principal_id, org) VALUES ($1, 'second'), ($1, 'inactive')")
+            .bind(sqlx::types::Uuid::from(alice)).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("mail.jsonl");
+        let service = IdentityService::connect(
+            IdentityConfig::new(&system.identity_issuer, url.as_str())
+                .await
+                .unwrap()
+                .with_local_mail(path.clone(), "example.invalid".parse().unwrap()),
+            wamn_key::from_secret(&[42; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let state = service.inner.passwords.as_ref().unwrap();
+        let address = ClientAddress::Socket("127.0.0.1".parse().unwrap());
+        let mut event = Event::new(EventType::InvitationRequest, address);
+        let org: OrgId = "second".parse().unwrap();
+        event.org = Some(org.clone());
+        let reply = crate::users::invite(
+            connect_database(url.as_str()).await.unwrap(),
+            &state.mail,
+            &org,
+            alice,
+            &mut event,
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::CREATED);
+        let mail = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let link = mail_link(&mail);
+        assert_eq!(link.scheme(), "https");
+        assert_eq!(link.host_str(), Some("second.example.invalid"));
+        assert_eq!(link.path(), "/invite");
+        let (principal, secret) = link.fragment().unwrap().split_once(':').unwrap();
+        assert!(principal == alice.to_string());
+        let mut issuer = connect_database(url.as_str()).await.unwrap();
+        Issuer(&mut issuer.client)
+            .enroll(
+                &state.work,
+                &alice,
+                secret,
+                Password::new("a long enough password".into()).unwrap(),
+                &mut Event::new(EventType::PasswordEnroll, address),
+            )
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/password/recover", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let (tcp, peer) = listener.accept().await.unwrap();
+                let inner = Arc::clone(&service.inner);
+                tokio::spawn(async move {
+                    let service = IdentityService { inner };
+                    let handler = service_fn(|request| {
+                        service.respond(request, peer.ip(), Listener::Password)
+                    });
+                    hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(tcp), handler)
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+        let client = HttpClient::builder(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        for body in [
+            json!({"email":email}),
+            json!({"email":email,"org":"bad.org"}),
+        ] {
+            let reply = client.post(&endpoint).json(&body).send().await.unwrap();
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        }
+        let recover = async |email: &str, org: &str| {
+            let sent = tokio::time::Instant::now();
+            let reply = client
+                .post(&endpoint)
+                .json(&json!({"email":email,"org":org}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::ACCEPTED);
+            // Every answer waits for the fixed delay of the recovery path.
+            assert!(sent.elapsed() >= Duration::from_secs(6), "{org}");
+            response_body(reply).await
+        };
+        let (unknown, missing, inactive, first, second) = tokio::join!(
+            recover("unknown@example.invalid", "other"),
+            recover(email, "other"),
+            recover(email, "inactive"),
+            recover(email, "demo"),
+            recover(email, "second"),
+        );
+        server.abort();
+        for body in [missing, inactive, first, second] {
+            assert!(body == unknown);
+        }
+        let mut hosts = Vec::new();
+        for line in std::fs::read_to_string(&path).unwrap().lines().skip(1) {
+            let mail = serde_json::from_str(line).unwrap();
+            let link = mail_link(&mail);
+            assert_eq!(link.scheme(), "https");
+            assert_eq!(link.path(), "/reset");
+            assert!(link.fragment().is_some_and(|secret| !secret.is_empty()));
+            hosts.push(link.host_str().unwrap().to_owned());
+        }
+        hosts.sort();
+        assert_eq!(hosts, ["demo.example.invalid", "second.example.invalid"]);
+        let mut observer = observer(&system.postgres, &system.database).await.unwrap();
+        let tokens: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM identity.password_token WHERE purpose = 'reset'",
+        )
+        .fetch_one(&mut observer)
+        .await
+        .unwrap();
+        assert_eq!(tokens, 2);
+
+        let outcomes = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let rows: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT org, outcome FROM identity.authentication_event
+                     WHERE event_type = 'password_recovery_request' AND org IS NOT NULL
+                     AND attempted_email = $1 ORDER BY org",
+                )
+                .bind(email)
+                .fetch_all(&mut observer)
+                .await
+                .unwrap();
+                if rows.len() >= 4 {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcomes,
+            [
+                ("demo".into(), "delivery_accepted".into()),
+                ("inactive".into(), "org_inactive".into()),
+                ("other".into(), "membership_missing".into()),
+                ("second".into(), "delivery_accepted".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn operator_invitation_recovery_and_shared_admission() {
         let system = system().await.unwrap();
         let issuer = &system.identity_issuer;
@@ -772,7 +963,7 @@ pub(crate) mod tests {
             IdentityConfig::new(issuer, url.as_str())
                 .await
                 .unwrap()
-                .with_local_mail(mail_path.clone()),
+                .with_local_mail(mail_path.clone(), "example.invalid".parse().unwrap()),
             wamn_key::from_file(&key).unwrap(),
         )
         .await
@@ -832,12 +1023,8 @@ pub(crate) mod tests {
         );
         let mail = next_mail();
         assert_eq!(mail["to"], "alice@example.invalid");
-        let text = mail["text"].as_str().unwrap();
-        let secret = text
-            .lines()
-            .find_map(|l| l.strip_prefix("Invitation code: "))
-            .and_then(|code| code.split_once(':').map(|(_, secret)| secret))
-            .unwrap();
+        let link = mail_link(&mail);
+        let (_, secret) = link.fragment().unwrap().split_once(':').unwrap();
         let reply = client.post(format!("{password_endpoint}/password/enroll")).json(&json!({"principal_id":alice.to_string().as_str(),"invitation":secret,"password":"a long enough password"})).send().await.unwrap();
         assert_eq!(reply.status(), 204);
         // `/users` creates a user once, folds its email into the subject and
@@ -914,7 +1101,7 @@ pub(crate) mod tests {
         assert_eq!(disabled.status(), 409);
         let unknown = client
             .post(format!("{password_endpoint}/password/recover"))
-            .json(&json!({"email":"unknown@example.invalid"}))
+            .json(&json!({"email":"unknown@example.invalid", "org":"demo"}))
             .send()
             .await
             .unwrap();
@@ -922,7 +1109,7 @@ pub(crate) mod tests {
         let unknown_body = response_body(unknown).await;
         let recovery = client
             .post(format!("{password_endpoint}/password/recover"))
-            .json(&json!({"email":"alice@example.invalid"}))
+            .json(&json!({"email":"alice@example.invalid", "org":"demo"}))
             .send()
             .await
             .unwrap();
@@ -930,12 +1117,8 @@ pub(crate) mod tests {
         assert_eq!(response_body(recovery).await, unknown_body);
         let mail = next_mail();
         assert!(!mail["subject"].as_str().unwrap().is_empty());
-        let secret = mail["text"]
-            .as_str()
-            .unwrap()
-            .lines()
-            .find_map(|line| line.strip_prefix("Reset secret: "))
-            .unwrap();
+        let link = mail_link(&mail);
+        let secret = link.fragment().unwrap();
         let reset_body = json!({"email":"alice@example.invalid", "secret":secret, "password":"a replacement long password"});
         let reset = client
             .post(format!("{password_endpoint}/password/reset"))
