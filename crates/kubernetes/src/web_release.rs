@@ -196,7 +196,7 @@ impl Discovery {
         change.update(
             &mut self.services,
             |meta| Some((meta.name.take()?, meta.namespace.take()?)),
-            service_release,
+            |key, meta| service_release(key, meta),
         )
     }
 
@@ -295,7 +295,7 @@ impl<T> Change<T> {
         self,
         index: &mut Option<BTreeMap<K, V>>,
         key: impl Fn(&mut T) -> Option<K>,
-        value: impl Fn(&K, &T) -> Option<V>,
+        value: impl Fn(&K, &mut T) -> Option<V>,
     ) -> bool {
         match self {
             Self::List(objects) => {
@@ -303,7 +303,7 @@ impl<T> Change<T> {
                     .into_iter()
                     .filter_map(|mut meta| {
                         let key = key(&mut meta)?;
-                        let value = value(&key, &meta)?;
+                        let value = value(&key, &mut meta)?;
                         Some((key, value))
                     })
                     .collect();
@@ -320,7 +320,7 @@ impl<T> Change<T> {
                 let Some(index) = index.as_mut() else {
                     return false;
                 };
-                match value(&key, &meta) {
+                match value(&key, &mut meta) {
                     Some(value) if index.get(&key) != Some(&value) => {
                         index.insert(key, value);
                         true
@@ -413,7 +413,13 @@ pub enum ServiceAddress {
 
 type SliceHosts = BTreeMap<(String, String), String>;
 
-fn slice_host((namespace, _): &(String, String), slice: &EndpointSlice) -> Option<String> {
+struct Slice {
+    key: Option<(String, String)>,
+    host: Option<String>,
+}
+
+fn slice_host(slice: &EndpointSlice) -> Option<String> {
+    let namespace = slice.metadata.namespace.as_deref()?;
     let service = slice
         .metadata
         .labels
@@ -518,17 +524,15 @@ impl Releases {
             watch(
                 Api::<EndpointSlice>::all(client),
                 "wasmcloud.dev/route-manager=true",
-                std::convert::identity,
+                |slice| Slice {
+                    host: slice_host(&slice),
+                    key: slice.metadata.namespace.zip(slice.metadata.name),
+                },
                 |change| {
                     change.update(
                         &mut self.slices.write().expect("write Service addresses"),
-                        |slice| {
-                            Some((
-                                slice.metadata.namespace.take()?,
-                                slice.metadata.name.take()?,
-                            ))
-                        },
-                        slice_host,
+                        |slice| slice.key.take(),
+                        |_, slice| slice.host.take(),
                     );
                     std::future::ready(())
                 }
@@ -759,10 +763,11 @@ mod tests {
             };
             let host = &route.upstream_host;
             assert_eq!(address(host), ServiceAddress::Unknown);
+            let third = slice("third", "acme--test", &endpoints);
             list.send(
                 json!({"metadata":{"resourceVersion":"2"},"items":[
                     slice("first", ns, &endpoints), slice("second", ns, &json!([])),
-                    slice("first", "acme--other", &endpoints)
+                    slice("first", "acme--other", &endpoints), third
                 ]})
                 .to_string(),
             )
@@ -771,16 +776,20 @@ mod tests {
             assert!(watching);
             assert_eq!(address(host), ServiceAddress::Listed);
             assert_eq!(address("missing"), ServiceAddress::Absent);
+            let deleted_host = name::service_host("app-http", "acme--test");
+            assert_eq!(address(&deleted_host), ServiceAddress::Listed);
             events
                 .send(format!(
-                    "{}\n{}\n",
+                    "{}\n{}\n{}\n",
                     json!({"type":"MODIFIED","object":slice("first", ns, &json!([]))}),
+                    json!({"type":"DELETED","object":third}),
                     json!({"type":"ERROR","object":{"code":410,"reason":"Expired"}})
                 ))
                 .unwrap();
             let (watching, relist) = slices.recv().await.unwrap();
             assert!(!watching);
             assert_eq!(address(host), ServiceAddress::Absent);
+            assert_eq!(address(&deleted_host), ServiceAddress::Absent);
             assert_eq!(
                 address(&name::service_host("app-http", "acme--other")),
                 ServiceAddress::Listed

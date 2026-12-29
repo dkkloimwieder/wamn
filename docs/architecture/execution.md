@@ -1688,7 +1688,7 @@ If a kept connection closes, the edge retries a request only if Hyper still hold
 
 When the edge needs a new application connection, it always dials first. It sends the request only once, after the dial succeeds.
 If the edge finds no address for the application Service in the EndpointSlices, each dial timeout counts toward the three tries.
-If an application has no running host, for example in a stopped project, the caller gets HTTP 502 after about five seconds.
+After three such timeouts, about five seconds, the caller gets HTTP 502. An application of a stopped project gives this answer.
 If an address remains, or before the first EndpointSlice list arrives, the edge retries dial timeouts for up to 60 seconds.
 At that limit, the caller gets HTTP 504.
 The wasmCloud operator can keep a lost host's address in an EndpointSlice until it detects the loss.
