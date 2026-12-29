@@ -497,6 +497,15 @@ pub const ORG_AUDIENCE_PREFIX: &str = "urn:wamn:org:";
 pub fn org_audience(org: &crate::OrgId) -> String {
     format!("{ORG_AUDIENCE_PREFIX}{org}")
 }
+
+/// The label key for a project configured on a wasmCloud host.
+pub fn project_host_label(project: &crate::ProjectId) -> String {
+    format!("project.wamn.dev/{project}")
+}
+
+/// The value hosts advertise for each configured project.
+pub const PROJECT_HOST_LABEL_VALUE: &str = "true";
+
 /// Select the host pods belonging to one group.
 pub fn host_selector(group: &str) -> String {
     format!("wasmcloud.com/hostgroup={group}")
@@ -515,6 +524,18 @@ pub fn control_settings(org: &crate::OrgId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn longest_project_id_fits_kubernetes_label_key() {
+        let project = crate::ProjectId::try_from("x".repeat(crate::identifiers::MAX_PROJECT_ID_LEN))
+            .unwrap();
+        let key = project_host_label(&project);
+        let (prefix, name) = key.split_once('/').unwrap();
+        assert!((1..=253).contains(&prefix.len()));
+        assert!((1..=63).contains(&name.len()));
+        assert_eq!(name, project.as_str());
+    }
+
     #[test]
     fn public_hosts_and_mounts_keep_their_coordinate_boundaries() {
         let org = "acme".parse().unwrap();

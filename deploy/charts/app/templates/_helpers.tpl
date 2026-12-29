@@ -11,6 +11,7 @@ wamn.app: {{ keys . | first | quote }}
 {{/* The route workload runs on the shared environment host. */}}
 {{- define "app.hostSelector" -}}
 hostgroup: {{ required "hostGroup is required" .Values.hostGroup | quote }}
+{{ required "projectHostLabel is required" .Values.projectHostLabel | quote }}: {{ required "projectHostLabelValue is required" .Values.projectHostLabelValue | quote }}
 {{- end }}
 
 {{/* Require both guests of the route workload. */}}
