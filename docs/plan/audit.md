@@ -4,6 +4,8 @@ Dec 4, 2026 · @D Kloimwieder
 
 Project admin grants per environment (epic `wamn-cw49p`) merged on 2026-12-28. The OAuth callback now checks the admin right of the user who started the authorization (`wamn-f4ap6`). Role administration in the org console (epic `wamn-25b3k`, including `wamn-vx67j`) merged on 2026-12-28.
 
+Four fixes are in epic `wamn-fmmrt`: mail links per org, revocations at full NATS storage, one reader for Kubernetes Secrets, and Helm history errors without the Helm output.
+
 **Amended after external review:** current CDC rulings recorded, Decision 26 reduced to the immediate configuration work, retention/upgrade gaps added, and resolved CDC findings consolidated. Main reviewed at `4a7910656`; acceptance source checked at `feacb641d`. Runtime qualification remains separate.  
 **Amended 2026-12-12 (evening), owner request:** this is now the one plan. The new section "Plan of work" owns the order and carries in the open work of `docs/plan/review-restructure.md`. Section 27.3 and decision 24.6 are rewritten to the capture rulings of that evening.  
 **Amended 2026-12-13:** group A is done and on main at `34cf410d9`. Its results and the owner's rulings on them are in "Plan of work", group A, and in 27.3.
@@ -127,7 +129,7 @@ This is the repository plan's Epic 7. It was the open epic when the benchmarks b
 | A certificate, a map entry and DNS for `mgmt.<org>.<domain>` per org, and the new OAuth callback address at each provider | Decision 21; `wamn-wv5ja` | Open. |
 | Edge NetworkPolicy and egress policy on GCP | T16; `wamn-der5n.12` | Open. Both templates render on kind only (F, `deploy/charts/platform/templates/edge-network-policy.yaml`, `edge-egress-policy.yaml`). |
 | Host egress to a file store on GCP | `wamn-1f445` | Open. |
-| The invitation link per org | `wamn-der5n.22` | Open. One `identity.inviteUrl` value serves every org (F, `deploy/charts/platform/templates/identity-settings.yaml`). No cluster. |
+| The mail links per org | `wamn-der5n.22`, `wamn-owlc2` | Built (`wamn-fmmrt`). The links of invitation and reset mails use `https://<org>.<platformDomain>` (`services/identity-service/src/mail.rs`). `identity.inviteUrl` is removed. Not run on a cluster. |
 | Prior-release upgrade test | DEP-03, 27.4; `wamn-der5n.28` | Missing. Built at the first production install, when the migrations freeze (owner decision 2026-12-19). |
 | Durable traces and the trace sampler | T16 | Open. Decision 8 covers logs, not traces. |
 | Host KMS use on GKE shown with one OAuth connection | `wamn-dx5sl` | Open. |
@@ -1077,7 +1079,7 @@ Part 1 is built and on main (`wamn-mbhmt`). It adds the project `parameters` map
 
 The completion contract: after Helm, WAMN waits for the CloudNativePG Ready condition for the current Cluster generation, the Database resource and the certificates. If the role limits rise or capacity is pending, it also waits for the role limits and `max_connections`. One limit of 600 s covers these waits. WAMN does not compare running PostgreSQL settings. The Ready condition does not prove that every configuration change is complete. A later reload or restart can interrupt the remaining database work in the same apply, or occur after apply completes.
 
-Open findings: `wamn-q0bwz` and `wamn-gmddn` (P3, the restart limit below) and `wamn-w7hla` (a primary restart refuses new connections for about three minutes). The ordering of 26.4 is not built.
+Open finding: `wamn-w7hla` (a primary restart refuses new connections for about three minutes). The owner closed `wamn-q0bwz`, `wamn-gmddn` and `wamn-0rx53` on 2026-12-28, because the restart limit below is accepted. The ordering of 26.4 is not built.
 
 **Rollout and platform values (26.3), 2026-12-20.** `platform rollout` now sees a changed platform value. `registry.env` stores the digest of the `wamn-org-inputs` data beside the bundle digest. `env.refresh` records both in the transaction of its success event, and each step that clears one clears both. An environment is skipped only when both are equal to the current digests. The digest covers all of `wamn-org-inputs`, not only the values that one environment uses. This keeps one owner for the digest. Its cost is that each changed value refreshes every environment. Host pods restart only if the new value changes the host pod template. The digest does not cover values that stay outside `wamn-org-inputs`, such as the PostgreSQL parameters of a project, which `env apply` applies.
 
