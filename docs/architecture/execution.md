@@ -295,6 +295,9 @@ Control rejects a missing or invalid `env`. For `connection.copy`, control check
 Membership and project admin changes require administration in the environment of the grant.
 
 For `env.list`, `integration_type.list` and `member.list` without `env`, a project admin must administer at least one environment of the named project.
+For an inactive project, `env.list` returns 200 to an org admin.
+The org admin's list is empty today.
+For the same project, `env.list` returns 403 with `permission-denied` to a project admin.
 With `env`, `member.list` requires administration in that environment.
 For `user.list` and `user.access`, one environment of any project in the org suffices.
 

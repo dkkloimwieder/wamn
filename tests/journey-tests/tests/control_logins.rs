@@ -102,8 +102,8 @@ common::journey! {
         };
         require_stopped(&mut mirrors[0]).await?;
 
-        let refused = control_response(org, "env.list", target_input()).await?;
-        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let response = control_response(org, "env.list", target_input()).await?;
+        assert_eq!(response.status(), StatusCode::OK);
         let result = control(org, "env.list", sibling_input()).await?;
         let envs = result["envs"].as_array().context("sibling envs")?;
         let dev = envs
