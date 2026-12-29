@@ -872,7 +872,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn host_stop_timeout_preserves_control_failure() {
+    async fn host_stop_timeout_after_control_failure_returns_deadline_error() {
         let (error, phases) = shutdown_failures(
             &WorkloadDrain::default(),
             async { Ok(()) },
@@ -880,7 +880,7 @@ mod tests {
             std::future::pending(),
         )
         .await;
-        assert!(error.is::<std::io::Error>());
+        assert!(error.is::<tokio::time::error::Elapsed>());
         assert_eq!(phases, ["control shutdown", "native cleanup"]);
     }
 

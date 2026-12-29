@@ -1685,7 +1685,9 @@ Ingress failure, probe failure, or control failure ends the drain delay and star
 The process bounds plugin coordination, auxiliary task cleanup, telemetry flush, and final runtime shutdown.
 The host starts global plugin cleanup when control shutdown returns, even on error.
 If control shutdown reaches the deadline without returning, the host skips global plugin cleanup.
-The host logs each failed phase and returns the first error. A cleanup timeout remains an error.
+The host logs each failure and returns the first failed phase's error.
+If native cleanup finishes, it returns the first error from control shutdown or host stop.
+If native cleanup times out, it returns the deadline error even if control shutdown failed.
 Upstream ingress stop ends the accept loop without gracefully retiring existing HTTP or HTTPS connections.
 It sends no stop-triggered HTTP/1 connection close or HTTP/2 GOAWAY.
 The platform edge reuses connections to the host, control, and identity for up to the configured renewal time.

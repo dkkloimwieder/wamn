@@ -924,29 +924,19 @@ async fn watch_probes(tasks: &mut tokio::task::JoinSet<()>) -> anyhow::Error {
     }
 }
 
-tokio::task_local! {
-    static FIRST_NATIVE_ERROR: std::cell::OnceCell<anyhow::Error>;
-}
-
-/// This function must run inside the `FIRST_NATIVE_ERROR` scope.
-/// It returns `Ok(())` even on failure because `stop_combined_after` takes
-/// the first error from that scope.
+/// Stop the host even if control shutdown fails. Log each failure and return the first error.
 async fn stop_native_after_control(
     stop_control: impl Future<Output = anyhow::Result<()>>,
     stop_host: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    let report = |phase: &str, error| {
-        log_shutdown_failure(phase, &error);
-        let _ = FIRST_NATIVE_ERROR.with(|first| first.set(error));
-    };
-    // Like wasmCloud when control owns the host, stop it even after a control error.
-    if let Err(error) = stop_control.await.context("shut down host control") {
-        report("control shutdown", error);
-    }
-    if let Err(error) = stop_host.await {
-        report("host stop", error);
-    }
-    Ok(())
+    let control = stop_control
+        .await
+        .context("shut down host control")
+        .inspect_err(|error| log_shutdown_failure("control shutdown", error));
+    let host = stop_host
+        .await
+        .inspect_err(|error| log_shutdown_failure("host stop", error));
+    control.and(host)
 }
 
 fn log_shutdown_failure(phase: &str, error: &anyhow::Error) {
@@ -1057,17 +1047,11 @@ async fn stop_combined_after(
             {
                 result = error;
             }
-            // Keep the first failure even if the host or topic drain outlasts the deadline.
-            let mut cleanup = std::pin::pin!(FIRST_NATIVE_ERROR.scope(Default::default(), cleanup));
-            let native = tokio::time::timeout_at(deadline, cleanup.as_mut())
+            let native = tokio::time::timeout_at(deadline, cleanup)
                 .await
                 .context("native cleanup exceeded the drain bound")
                 .inspect_err(|error| log_shutdown_failure("native cleanup", error))
                 .and_then(std::convert::identity);
-            let native = cleanup
-                .take_value()
-                .and_then(std::cell::OnceCell::into_inner)
-                .map_or(native, Err);
             http.and(commits).and(workloads).and(native)
         })
         .await;
