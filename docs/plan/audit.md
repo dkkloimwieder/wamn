@@ -4,7 +4,7 @@ Dec 4, 2026 · @D Kloimwieder
 
 Project admin grants per environment (epic `wamn-cw49p`) merged on 2026-12-28. The OAuth callback now checks the admin right of the user who started the authorization (`wamn-f4ap6`). Role administration in the org console (epic `wamn-25b3k`, including `wamn-vx67j`) merged on 2026-12-28.
 
-Four fixes are in epic `wamn-fmmrt`: mail links per org, revocations at full NATS storage, one reader for Kubernetes Secrets, and Helm history errors without the Helm output.
+Four fixes (epic `wamn-fmmrt`) merged on 2026-12-29: mail links per org, revocations at full NATS storage, one reader for Kubernetes Secrets, and Helm history errors without the Helm output. One kind journey passed, `project_admin_reads_only_the_requested_app`.
 
 **Amended after external review:** current CDC rulings recorded, Decision 26 reduced to the immediate configuration work, retention/upgrade gaps added, and resolved CDC findings consolidated. Main reviewed at `4a7910656`; acceptance source checked at `feacb641d`. Runtime qualification remains separate.  
 **Amended 2026-12-12 (evening), owner request:** this is now the one plan. The new section "Plan of work" owns the order and carries in the open work of `docs/plan/review-restructure.md`. Section 27.3 and decision 24.6 are rewritten to the capture rulings of that evening.  
@@ -129,7 +129,7 @@ This is the repository plan's Epic 7. It was the open epic when the benchmarks b
 | A certificate, a map entry and DNS for `mgmt.<org>.<domain>` per org, and the new OAuth callback address at each provider | Decision 21; `wamn-wv5ja` | Open. |
 | Edge NetworkPolicy and egress policy on GCP | T16; `wamn-der5n.12` | Open. Both templates render on kind only (F, `deploy/charts/platform/templates/edge-network-policy.yaml`, `edge-egress-policy.yaml`). |
 | Host egress to a file store on GCP | `wamn-1f445` | Open. |
-| The mail links per org | `wamn-der5n.22`, `wamn-owlc2` | Built (`wamn-fmmrt`). The links of invitation and reset mails use `https://<org>.<platformDomain>` (`services/identity-service/src/mail.rs`). `identity.inviteUrl` is removed. Not run on a cluster. |
+| The mail links per org | `wamn-der5n.22`, `wamn-owlc2` | Merged on 2026-12-29 (`wamn-fmmrt`). The links of invitation and reset mails use `https://<org>.<platformDomain>` (`services/identity-service/src/mail.rs`). `identity.inviteUrl` is removed. In one kind journey, identity started with the new settings from the chart, and the setup used the invitation link from the mail. Not run on GCP. |
 | Prior-release upgrade test | DEP-03, 27.4; `wamn-der5n.28` | Missing. Built at the first production install, when the migrations freeze (owner decision 2026-12-19). |
 | Durable traces and the trace sampler | T16 | Open. Decision 8 covers logs, not traces. |
 | Host KMS use on GKE shown with one OAuth connection | `wamn-dx5sl` | Open. |
