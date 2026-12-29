@@ -507,7 +507,7 @@ async fn release_history(
     name: &str,
 ) -> anyhow::Result<Vec<ReleaseStatus>> {
     let output = release_history_output(target, namespace, name).await?;
-    decode_release_history(output, namespace, name)
+    decode_release_history(&output, namespace, name)
 }
 
 async fn release_history_output(
@@ -529,7 +529,7 @@ async fn release_history_output(
 }
 
 fn decode_release_history(
-    output: Output,
+    output: &Output,
     namespace: &str,
     name: &str,
 ) -> anyhow::Result<Vec<ReleaseStatus>> {
@@ -552,7 +552,7 @@ async fn project_release_history(
     {
         return Ok(Vec::new());
     }
-    decode_release_history(output, namespace, name)
+    decode_release_history(&output, namespace, name)
 }
 
 fn has_deployed_revision(history: &[ReleaseStatus]) -> bool {
@@ -856,7 +856,7 @@ mod tests {
             stdout: Vec::new(),
             stderr: b"sample-only".to_vec(),
         };
-        let error = decode_release_history(output, "wamn-helm-acme", "app")
+        let error = decode_release_history(&output, "wamn-helm-acme", "app")
             .err()
             .expect("history command failed");
         let message = format!("{error:#}");
