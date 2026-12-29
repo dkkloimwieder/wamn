@@ -4,7 +4,6 @@ use std::{error, num::NonZeroU32};
 
 use crate::nats::{
     self, AccountRevision, Authority, Bootstrap, BootstrapKeys, Error, Limits, User,
-    per_member_disk_bytes,
 };
 use nkeys::KeyPairType;
 use sqlx::PgConnection;
@@ -165,18 +164,19 @@ where
 {
     nats_store::stage_revocations(client, issuer, org, env).await?;
     // Keep the resolver lookup and usage checks off the request future's stack.
-    let Some((public_key, issued_at, limits, revocations)) = Box::pin(nats_store::ensure_env(
-        client,
-        envelope,
-        issuer,
-        (org, env),
-        project_count,
-        authority,
-        async |subject, desired, stored, revocations_pending| {
-            observe_account(subject, desired, stored, revocations_pending, &request).await
-        },
-    ))
-    .await?
+    let Some((public_key, issued_at, limits, disk_bytes, revocations)) =
+        Box::pin(nats_store::ensure_env(
+            client,
+            envelope,
+            issuer,
+            (org, env),
+            project_count,
+            authority,
+            async |subject, desired, stored, revocations_pending| {
+                observe_account(subject, desired, stored, revocations_pending, &request).await
+            },
+        ))
+        .await?
     else {
         return Ok(None);
     };
@@ -184,7 +184,6 @@ where
     publish(&public_key, issued_at, jwt)
         .await
         .map_err(|source| Error::new("publish NATS environment account", source))?;
-    let disk_bytes = per_member_disk_bytes(limits.disk_storage, authority.nats_members());
     nats_store::acknowledge(client, issuer, (org, env), issued_at, limits, disk_bytes).await?;
     Ok(Some(public_key))
 }
@@ -289,12 +288,7 @@ where
             )
         })?;
     let observed = nats::account_revision(jwt.as_ref())?;
-    let baseline = stored
-        .committed
-        .max(stored.pending.unwrap_or(stored.committed));
-    let current = observed
-        .as_ref()
-        .map_or(baseline, |revision| baseline.max(revision.limits()));
+    let current = stored.current(observed.as_ref());
     if current.exceeds(desired)
         && let Err(error) = nats::check_shrink(subject, current, desired, request).await
     {

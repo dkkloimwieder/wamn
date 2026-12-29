@@ -551,6 +551,7 @@ In an inactive environment of an active org, identity issues only the worker Job
 Activation sets the account limits from the current project count, including retained streams.
 An issued `StreamAdmin` credential remains valid until its Job deadline.
 Identity publishes project and environment revocations in the retained account JWT. The environment keeps its namespace and streams.
+If the NATS file store lacks space for an increase, identity publishes pending revocations with the current limits. Identity retries the increase on the next refresh.
 On reactivation, the worker replaces revoked host and reader credentials before it starts the pods.
 
 The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
