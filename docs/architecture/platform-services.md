@@ -76,7 +76,7 @@ HTTP method authorization and object-store access enforce a declaration's read m
 
 The host resolves private credentials through one reader shared by its workloads.
 The reader uses the trusted organization, environment, project, and credential UUID.
-It reads the project's Kubernetes Secret by name on a cache miss.
+On a cache miss, it reads the encrypted credential from the project database and decrypts it.
 Credential changes use the current generation without a host restart.
 
 Guest SQL, queue maintenance, HTTP admission, and event materialization use distinct authority classes.

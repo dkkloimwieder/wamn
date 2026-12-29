@@ -3,11 +3,9 @@
 //! from one Secret and keeps the PEM bytes in memory only.
 
 use anyhow::Context as _;
-use k8s_openapi::api::core::v1::Secret;
-use kube::Api;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT};
+use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix};
 
 /// Control's reads of its project logins in its org.
@@ -68,12 +66,13 @@ impl ProjectLogins {
         &self,
         namespace: &str,
     ) -> anyhow::Result<wamn_envelope::encryption::Envelope> {
-        let secrets = Api::<Secret>::namespaced(self.kubernetes.client(), namespace);
-        let secret = tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            secrets.get(wamn_platform_install::provision_org::OAUTH_SECRET),
-        )
-        .await??;
+        let secret = self
+            .kubernetes
+            .namespaced_secret(
+                namespace,
+                wamn_platform_install::provision_org::OAUTH_SECRET,
+            )
+            .await?;
         let key = secret
             .data
             .and_then(|mut data| data.remove("key"))
@@ -91,10 +90,10 @@ impl ProjectLogins {
         let platform_login = WorkloadRoleFamily::Platform.login_name().parse()?;
         let config = wamn_postgres::database::connection_for(triple, instance, namespace)
             .with_login(platform_login);
-        let secrets = Api::<Secret>::namespaced(self.kubernetes.client(), namespace);
-        let login = tokio::time::timeout(REQUEST_TIMEOUT, secrets.get(&config.credentials.name))
+        let login = self
+            .kubernetes
+            .namespaced_secret(namespace, &config.credentials.name)
             .await
-            .with_context(|| format!("read the login of {triple}"))?
             .with_context(|| format!("read the login of {triple}"))?;
         let mut login = login
             .data

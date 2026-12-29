@@ -105,6 +105,8 @@ Each library has one concern.
 | `web` | Browser runtime, wfe packages, and shared browser tooling |
 
 The host and `wamn-connection` use `wamn-kubernetes-client` for Kubernetes access.
+The client decodes Secret responses directly. It omits response text and decoder details from errors and logs.
+Secret patches request only metadata in the response.
 The control service selects the resources for environment status and the registry credentials for operation Jobs.
 
 ## Release identity
