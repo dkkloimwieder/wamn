@@ -24,7 +24,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing::Instrument as _;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
-use wamn_kubernetes::web_release::{LiveRelease, PublicHost, Releases, RouteLookup};
+use wamn_kubernetes::web_release::{
+    LiveRelease, PublicHost, Releases, RouteLookup, ServiceAddress,
+};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{
     name::{management_host, org_audience, org_host, valid_resource_segment},
@@ -642,13 +644,16 @@ fn response_headers(headers: &mut hyper::HeaderMap) {
 
 #[cfg(test)]
 fn proxy(ca: &[u8], renewal: Duration) -> anyhow::Result<Proxy> {
-    configured_proxy(ca, renewal, default_max_streams())
+    configured_proxy(ca, renewal, default_max_streams(), |_| {
+        ServiceAddress::Unknown
+    })
 }
 
 fn configured_proxy(
     ca: &[u8],
     renewal: Duration,
     max_streams: NonZeroUsize,
+    address: impl Fn(&str) -> ServiceAddress + Send + Sync + 'static,
 ) -> anyhow::Result<Proxy> {
     ensure!(
         max_streams.get() <= Semaphore::MAX_PERMITS,
@@ -668,7 +673,7 @@ fn configured_proxy(
     .with_no_client_auth();
     let connector =
         http_transport::tls_connector(tls, connector, Schemes::HttpAndHttps, Protocols::Http1);
-    Ok(Proxy::new(connector, renewal, max_streams))
+    Ok(Proxy::new(connector, renewal, max_streams, address))
 }
 
 fn parse_bucket(setting: &str) -> anyhow::Result<Option<(&str, &str)>> {
@@ -713,6 +718,7 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
         &std::fs::read(IDENTITY_CA)?,
         Duration::from_secs(config.upstream_connection_renewal_seconds),
         config.max_streams,
+        releases.address_lookup(),
     )?;
     let listener = listen(SocketAddr::from(([0, 0, 0, 0], LISTEN_PORT)))?;
     let health = listen(SocketAddr::from(([0, 0, 0, 0], HEALTH_PORT)))?;
@@ -1168,6 +1174,7 @@ mod tests {
                 include_bytes!("fixtures/rollout-ca.pem"),
                 Duration::from_secs(3),
                 NonZeroUsize::MIN,
+                |_| ServiceAddress::Unknown,
             )
             .unwrap(),
         );
@@ -1275,6 +1282,7 @@ mod tests {
                     include_bytes!("fixtures/rollout-ca.pem"),
                     Duration::from_secs(3),
                     NonZeroUsize::MIN,
+                    |_| ServiceAddress::Unknown,
                 )
                 .unwrap(),
             );

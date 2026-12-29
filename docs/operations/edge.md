@@ -411,8 +411,11 @@ wamn-web --settings <path>
 
 Web watches Services with the `wamn.dev/web-release=true` label and Namespaces with the `wamn.dev/org-name` label.
 It keeps its route table in memory.
-Web returns HTTP 503 for routed requests and `/healthz` until both initial lists finish. Then `/healthz` returns HTTP 200, even for an empty route table.
-If a watch ends, web keeps its routes while it requests a fresh list.
+Web returns HTTP 503 for routed requests and `/healthz` until it receives the initial Service and Namespace lists. Then `/healthz` returns HTTP 200, even for an empty route table.
+If a route watch ends, web keeps its routes while it requests a fresh list.
+
+Web also lists and watches EndpointSlices with the `wasmcloud.dev/route-manager=true` label in all namespaces.
+Web uses this list for application connection retries. Readiness does not wait for it.
 
 ### Health port, connection limit and pod count
 
@@ -443,7 +446,7 @@ The chart spreads the edge pods evenly over the nodes that they can use, with a 
 With more than one pod, a rollout removes one old pod before it adds a new pod, so the new pod goes to the free node. With one pod, a rollout adds the new pod first.
 Any count of 1 or more is correct:
 
-- Each pod watches the routes and keeps its own route table. A new pod serves HTTP 503 for routes until its own lists finish.
+- Each pod watches the routes and keeps its own route table. A new pod serves HTTP 503 for routes until it receives its own route lists.
 - Browser sessions live in cookies. The edge sends them to identity and keeps no session state.
 - Each pod keeps its own pool of idle upstream connections.
 - The connection limit applies to each pod. The limit of the service is the pod count times `max_connections`.

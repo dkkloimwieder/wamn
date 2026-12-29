@@ -1686,6 +1686,14 @@ Endpoint withdrawal must reach every edge node early enough that withdrawal time
 The defaults allow two seconds for withdrawal.
 If a kept connection closes, the edge retries a request only if Hyper still holds the whole unsent request.
 
+When the edge needs a new application connection, it always dials first. It sends the request only once, after the dial succeeds.
+If the edge finds no address for the application Service in the EndpointSlices, each dial timeout counts toward the three tries.
+If an application has no running host, for example in a stopped project, the caller gets HTTP 502 after about five seconds.
+If an address remains, or before the first EndpointSlice list arrives, the edge retries dial timeouts for up to 60 seconds.
+At that limit, the caller gets HTTP 504.
+The wasmCloud operator can keep a lost host's address in an EndpointSlice until it detects the loss.
+The longer retry period lets the replacement host answer.
+
 Queue shutdown bounds its current turn and auxiliary cleanup.
 A turn beyond the budget retains the existing durable lease for recovery.
 The host sets one deadline for the drain delay, ingress shutdown, and native cleanup.
