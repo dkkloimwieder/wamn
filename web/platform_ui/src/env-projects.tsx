@@ -196,8 +196,10 @@ export function EnvironmentProjects(props: {
     return names;
   };
   let read = 0;
+  let projectRead = 0;
   const refresh = async () => {
     const request = ++read;
+    const listRequest = ++projectRead;
     const [result, listed] = await Promise.all([
       envRoutes.document(props.transport, [{ env: props.env }], options),
       project.list(props.transport, [{}], options),
@@ -205,10 +207,12 @@ export function EnvironmentProjects(props: {
     if (!active() || request !== read) return;
     props.onMissing(result.status === "refused" && result.code === "env_not_found");
     const saved = value(result);
-    updateActiveNames(value(listed).projects);
+    if (listRequest === projectRead) {
+      updateActiveNames(value(listed).projects);
+      setTrouble(undefined);
+    }
     setDocument(saved);
     setNeedsReload(false);
-    setTrouble(undefined);
   };
   run(refresh);
 
@@ -216,9 +220,10 @@ export function EnvironmentProjects(props: {
     if (busy()) return;
     setBusy(true);
     setTrouble(undefined);
+    const listRequest = ++projectRead;
     try {
       const listed = await project.list(props.transport, [{}], options);
-      if (!active()) return;
+      if (!active() || listRequest !== projectRead) return;
       const names = updateActiveNames(value(listed).projects);
       const choices = [...names].filter((name) => !projects().some((entry) => entry.name === name));
       if (choices.length) setEditor({ choices });

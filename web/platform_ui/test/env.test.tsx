@@ -290,10 +290,12 @@ describe("Projects in this environment", () => {
   }
   const panel = async () => within(await screen.findByRole("region", { name: "Projects in this environment" }));
 
-  function setup(initial = projectDocument, path = "projects/widgets/dev", failure?: string) {
+  function setup(initial = projectDocument, path = "projects/widgets/dev", workerError?: string) {
     const base = fixture();
     let document = initial;
     const inactive = new Set(["retired"]);
+    let failure: string | undefined;
+    let delayList: Promise<void> | undefined;
     let failNextDocument = false;
     const calls: { action: string; request: Record<string, unknown> }[] = [];
     const found = (value: unknown) => new Response(JSON.stringify([{ value }]));
@@ -309,9 +311,13 @@ describe("Projects in this environment", () => {
         return found(document);
       }
       if (action.endsWith("/project/list")) {
-        return found({
+        const result = found({
           projects: ["billing", "widgets", "retired"].map((name) => ({ name, active: !inactive.has(name) })),
         });
+        const delay = delayList;
+        delayList = undefined;
+        await delay;
+        return result;
       }
       if (document.projects.length === 0 && action.endsWith("/env/status")) {
         return new Response(JSON.stringify([{ error: { code: "env_not_found", detail: { field: "env" } } }]));
@@ -326,6 +332,9 @@ describe("Projects in this environment", () => {
       if (action.endsWith("/env/configure") || action.endsWith("/project_env/deactivate")) {
         const [{ request_id, value: request }] = JSON.parse(String(init?.body));
         calls.push({ action, request });
+        const submitted: EnvironmentDocument | undefined = request.document;
+        const stopped = submitted?.projects.find(({ name }) => inactive.has(name));
+        failure = stopped ? `Project ${stopped.name} is inactive. Activate it first.` : workerError;
         if (!failure) {
           document = action.endsWith("/env/configure")
             ? request.document
@@ -337,6 +346,9 @@ describe("Projects in this environment", () => {
     });
     return {
       inactive,
+      delayNextList: (delay: Promise<void>) => {
+        delayList = delay;
+      },
       request: (action: string) => calls.find((entry) => entry.action.endsWith(`/${action}`))?.request,
       failDocumentReload: () => {
         failNextDocument = true;
@@ -409,10 +421,27 @@ describe("Projects in this environment", () => {
     expect(within(scope.getByRole("row", { name: /billing/ })).getByRole("cell", { name: "25Gi" })).toBeTruthy();
   });
 
+  it("keeps the active projects from Add project when an older refresh finishes", async () => {
+    const data = setup();
+    const scope = await panel();
+    const refresh = await scope.findByRole<HTMLButtonElement>("button", { name: "Refresh results" });
+    let finish!: () => void;
+    data.delayNextList(new Promise<void>((resolve) => (finish = resolve)));
+    fireEvent.click(refresh);
+    await waitFor(() => expect(refresh.disabled).toBe(true));
+    data.inactive.add(projectDocument.projects[0]!.name);
+    fireEvent.click(scope.getByRole("button", { name: "Add project" }));
+    const form = within(await scope.findByRole("form", { name: "Add project" }));
+    fireEvent.click(form.getByRole("button", { name: "Cancel" }));
+    finish();
+    await waitFor(() => expect(refresh.disabled).toBe(false));
+    expect(scope.getByRole<HTMLButtonElement>("button", { name: "Apply" }).disabled).toBe(true);
+  });
+
   it("shows the worker refusal when a project stops between the read and Apply", async () => {
     const entry = projectDocument.projects[0]!;
     const refusal = `Project ${entry.name} is inactive. Activate it first.`;
-    const data = setup(projectDocument, undefined, refusal);
+    const data = setup();
     const scope = await panel();
     const apply = await scope.findByRole("button", { name: "Apply" });
     data.inactive.add(entry.name);
