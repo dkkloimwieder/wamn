@@ -818,7 +818,8 @@ mod tests {
     async fn shutdown_failures(
         drain: &WorkloadDrain,
         ingress: impl Future<Output = anyhow::Result<()>>,
-        cleanup: impl Future<Output = anyhow::Result<()>>,
+        control: impl Future<Output = anyhow::Result<()>>,
+        host: impl Future<Output = anyhow::Result<()>>,
     ) -> (anyhow::Error, Vec<String>) {
         use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -835,7 +836,7 @@ mod tests {
             std::future::pending(),
             ingress,
             async { Ok(()) },
-            cleanup,
+            stop_native_after_control(control, host),
             Shutdown {
                 stop_http: tokio::sync::watch::channel(false).0,
                 probes: &ProbeState::default(),
@@ -853,7 +854,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn host_stop_after_control_failure_reports_both_errors() {
         let control_returned = Cell::new(false);
-        let cleanup = stop_native_after_control(
+        let (error, phases) = shutdown_failures(
+            &WorkloadDrain::default(),
+            async { Ok(()) },
             async {
                 control_returned.set(true);
                 Err(std::io::Error::other("control failed").into())
@@ -862,11 +865,23 @@ mod tests {
                 assert!(control_returned.get());
                 anyhow::bail!("host stop failed")
             },
-        );
-        let (error, phases) =
-            shutdown_failures(&WorkloadDrain::default(), async { Ok(()) }, cleanup).await;
+        )
+        .await;
         assert!(error.is::<std::io::Error>());
-        assert_eq!(phases, ["host stop", "native cleanup"]);
+        assert_eq!(phases, ["control shutdown", "host stop"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_stop_timeout_preserves_control_failure() {
+        let (error, phases) = shutdown_failures(
+            &WorkloadDrain::default(),
+            async { Ok(()) },
+            async { Err(std::io::Error::other("control failed").into()) },
+            std::future::pending(),
+        )
+        .await;
+        assert!(error.is::<std::io::Error>());
+        assert_eq!(phases, ["control shutdown", "native cleanup"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -874,7 +889,10 @@ mod tests {
         let drain = WorkloadDrain::default();
         let _commit = drain.admit_commit().unwrap();
         let (error, phases) =
-            shutdown_failures(&drain, std::future::pending(), async { Ok(()) }).await;
+            shutdown_failures(&drain, std::future::pending(), async { Ok(()) }, async {
+                Ok(())
+            })
+            .await;
         assert!(error.is::<tokio::time::error::Elapsed>());
         assert_eq!(phases, ["http drain", "commit wait"]);
     }
