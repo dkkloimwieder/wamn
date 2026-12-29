@@ -108,6 +108,7 @@ export default function Layout(props: {
         const label = screenSection?.screens.length === 1 ? screenSection.label : route.label;
         const segment = route.path.split("/").at(-1)!;
         const params = matchPath(route.path, path)!;
+        if (params.env && !activeProjects().has(params.project!) && index < parts.length - 1) continue;
         entries.push({
           label:
             segment === ":principal"

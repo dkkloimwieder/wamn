@@ -169,6 +169,10 @@ function createProjectLoad(
   const loading = createLoad();
   const { active, setTrouble, run } = loading;
   const [state, setState] = createSignal<ReturnType<typeof projectState>>();
+  const setProjectActive = (active: boolean) => {
+    setState(projectState(active));
+    props.reportProjectActive?.(active);
+  };
   const [missing, setMissing] = createSignal(false);
   const [loaded, setLoaded] = createSignal(false);
   let generation = 0;
@@ -181,10 +185,9 @@ function createProjectLoad(
         (entry) => entry.name === props.params.project,
       );
       if (!current()) return;
-      props.reportProjectActive?.(found?.active === true);
+      setProjectActive(found?.active === true);
       setMissing(!found);
       if (!found) return;
-      setState(projectState(found.active));
       if (!found.active && !loadInactive) {
         setLoaded(true);
         return;
@@ -209,7 +212,7 @@ function createProjectLoad(
       };
     },
   );
-  return { ...loading, refresh, state, missing, loaded };
+  return { ...loading, refresh, state, setProjectActive, missing, loaded };
 }
 
 async function listProjectMembers(props: ScreenProps, current: () => boolean) {
@@ -280,7 +283,7 @@ function ProjectPage(props: ScreenProps): JSX.Element {
       const result = await command(transport, [{ project: target }]);
       if (load.active() && name() === target) {
         if (result.status === "completed") {
-          props.reportProjectActive?.(result.value.status === "active");
+          load.setProjectActive(result.value.status === "active");
           jobs.start(result.value.jobs);
         } else if (result.status === "refused" && result.code === "job_not_started") {
           const { env, completed } = jobNotStarted(result.detail);

@@ -297,6 +297,43 @@ describe("control hierarchy navigation", () => {
     await selectedTarget("Workloads");
   });
 
+  it("omits the environment link from breadcrumbs for a stopped project", async () => {
+    renderControl(
+      "projects/widgets/dev/members",
+      controlSections,
+      async () => Response.json([{ value: { projects: [{ name: "widgets", active: false }] } }]),
+      { org_admin: true, projects: [] },
+    );
+    const trail = within(await screen.findByRole("navigation", { name: "Platform location" }));
+    await trail.findByRole("heading", { name: "Members" });
+    expect(trail.queryByRole("link", { name: "dev" })).toBeNull();
+  });
+
+  it("keeps the activation result when the project list fails to refresh", async () => {
+    let activated = false;
+    renderControl(
+      "projects/widgets",
+      controlSections,
+      async (url, init) => {
+        const path = new URL(String(url), "http://localhost").pathname;
+        if (path.endsWith("/project/list"))
+          return activated
+            ? new Response(null, { status: 503 })
+            : Response.json([{ value: { projects: [{ name: "widgets", active: false }] } }]);
+        if (path.endsWith("/env/list")) return Response.json([{ value: { envs: [{ name: "dev", state: "active" }] } }]);
+        const [{ request_id }] = JSON.parse(String(init?.body));
+        activated = true;
+        return Response.json([{ request_id, value: { project: "widgets", status: "active", jobs: [] } }]);
+      },
+      { org_admin: true, projects: [] },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Activate project" }));
+    await screen.findByRole("alert");
+    expect(screen.getByText("active")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Deactivate project" })).toBeTruthy();
+    await screen.findByRole("link", { name: "dev" });
+  });
+
   it("updates environment links after project activation and deactivation", async () => {
     let active = false;
     renderControl(
