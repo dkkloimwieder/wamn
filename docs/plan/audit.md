@@ -6,6 +6,8 @@ Project admin grants per environment (epic `wamn-cw49p`) merged on 2026-12-28. T
 
 Four fixes (epic `wamn-fmmrt`) merged on 2026-12-29: mail links per org, revocations at full NATS storage, one reader for Kubernetes Secrets, and Helm history errors without the Helm output. One kind journey passed, `project_admin_reads_only_the_requested_app`.
 
+Five corrections (epic `wamn-p0amx`) merged on 2026-12-29. The host refuses an empty command list (`wamn-bglau`). It stops after a control error and logs each failed phase (`wamn-ma497`). Generation refuses names that the platform uses, and the route data says which reads support changes (`wamn-01bwe`). An org admin sees the environments of a stopped project (`wamn-pykk7`), and Apply works while a project is stopped (`wamn-4n10u`). The serving manifest format is 14. One kind journey passed, `list_etags_follow_wal_changes`. Not run on GCP.
+
 **Amended after external review:** current CDC rulings recorded, Decision 26 reduced to the immediate configuration work, retention/upgrade gaps added, and resolved CDC findings consolidated. Main reviewed at `4a7910656`; acceptance source checked at `feacb641d`. Runtime qualification remains separate.  
 **Amended 2026-12-12 (evening), owner request:** this is now the one plan. The new section "Plan of work" owns the order and carries in the open work of `docs/plan/review-restructure.md`. Section 27.3 and decision 24.6 are rewritten to the capture rulings of that evening.  
 **Amended 2026-12-13:** group A is done and on main at `34cf410d9`. Its results and the owner's rulings on them are in "Plan of work", group A, and in 27.3.
@@ -101,7 +103,7 @@ Spot checks on main, to show this group is still open: the wait is still called 
 
 | Decision or finding | The open point |
 | --- | --- |
-| 1, host shutdown and two hosts | The cluster test, and the three points ruled on its result. Beads `wamn-5irew`, `wamn-in5yf`, `wamn-0vdmr` and `wamn-ma497` describe the same handover. The acceptance branch already changes it (`838c9f3ca`, `ed2385a2f`). Check each bead against A1's result before any new work (I). |
+| 1, host shutdown and two hosts | The cluster test, and the three points ruled on its result. Beads `wamn-5irew`, `wamn-in5yf`, `wamn-0vdmr` and `wamn-ma497` describe the same handover. `wamn-ma497` merged on 2026-12-29, and its open point about event messages is `wamn-12e7l`. The acceptance branch already changes it (`838c9f3ca`, `ed2385a2f`). Check each bead against A1's result before any new work (I). |
 | 14, forged OAuth callback | The signed state is built (`9cbee453e`). The browser binding is open. It is built with the platform UI connection screens (group F). Its two points (CLI handoff, lifetime of two flows at once) are settled when that build is scoped. |
 | 21, what `mgmt` carries | Done on main at `b9b103cd5`. |
 | 23, control assumes one pod | A read of control and the web proxy for two pods. Not an owner decision. |
