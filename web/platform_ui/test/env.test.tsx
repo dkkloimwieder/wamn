@@ -56,6 +56,8 @@ function fixture(initial: "active" | "inactive" = "active", digest: string | nul
         ]),
       );
     }
+    if (path.includes("/project/list"))
+      return Response.json([{ value: { projects: ["billing", "widgets"].map((name) => ({ name, active: true })) } }]);
     const value = path.includes("/member/list")
       ? { members: [] }
       : path.includes("/env/document")
@@ -291,6 +293,7 @@ describe("Projects in this environment", () => {
   function setup(initial = projectDocument, path = "projects/widgets/dev", failure?: string) {
     const base = fixture();
     let document = initial;
+    const inactive = new Set(["retired"]);
     let failNextDocument = false;
     const calls: { action: string; request: Record<string, unknown> }[] = [];
     const found = (value: unknown) => new Response(JSON.stringify([{ value }]));
@@ -307,7 +310,7 @@ describe("Projects in this environment", () => {
       }
       if (action.endsWith("/project/list")) {
         return found({
-          projects: ["billing", "widgets", "retired"].map((name) => ({ name, active: name !== "retired" })),
+          projects: ["billing", "widgets", "retired"].map((name) => ({ name, active: !inactive.has(name) })),
         });
       }
       if (document.projects.length === 0 && action.endsWith("/env/status")) {
@@ -333,6 +336,7 @@ describe("Projects in this environment", () => {
       return base.fetch(url, init);
     });
     return {
+      inactive,
       request: (action: string) => calls.find((entry) => entry.action.endsWith(`/${action}`))?.request,
       failDocumentReload: () => {
         failNextDocument = true;
@@ -366,6 +370,55 @@ describe("Projects in this environment", () => {
     const scope = await panel();
     expect(((await scope.findByRole("button", { name: "Apply" })) as HTMLButtonElement).disabled).toBe(true);
     await scope.findByText(/Add a project before applying/);
+  });
+
+  it("allows removal but disables Edit and Apply when all projects are inactive", async () => {
+    setup({ ...projectDocument, projects: [{ ...projectDocument.projects[0]!, name: "retired" }] });
+    const scope = await panel();
+    const row = within(await scope.findByRole("row", { name: /retired/ }));
+    expect(row.getByRole("cell", { name: "inactive" })).toBeTruthy();
+    expect(scope.getByRole<HTMLButtonElement>("button", { name: "Apply" }).disabled).toBe(true);
+    expect(scope.getByText(/Apply requires an active project/)).toBeTruthy();
+    fireEvent.keyDown(row.getByRole("button", { name: "Actions for retired" }), { key: "Enter" });
+    const edit = await screen.findByRole("menuitem", { name: "Edit" });
+    expect(edit.getAttribute("aria-disabled")).toBe("true");
+    for (const name of ["Remove from environment", "Remove and delete data"]) {
+      expect(screen.getByRole("menuitem", { name }).getAttribute("aria-disabled")).not.toBe("true");
+    }
+  });
+
+  it("applies only active projects and keeps the draft of a stopped project", async () => {
+    const entry = projectDocument.projects[0]!;
+    const other = { name: "widgets", database: entry.database, apps: {} };
+    const data = setup({ ...projectDocument, projects: [entry, other] });
+    const scope = await panel();
+    await projectAction(within(await scope.findByRole("row", { name: /billing/ })), "Edit");
+    const form = within(await scope.findByRole("form", { name: "Edit billing" }));
+    input(form.getByLabelText("Storage"), "25Gi");
+    fireEvent.click(form.getByRole("button", { name: "Save project" }));
+    await scope.findByRole("cell", { name: "25Gi" });
+    data.inactive.add(entry.name);
+    fireEvent.click(scope.getByRole("button", { name: "Refresh results" }));
+    await scope.findByRole("cell", { name: "inactive" });
+    const apply = scope.getByRole<HTMLButtonElement>("button", { name: "Apply" });
+    fireEvent.click(apply);
+    const status = within(await scope.findByRole("region", { name: "Operation status" }));
+    await status.findByText(/succeeded/);
+    await waitFor(() => expect(apply.disabled).toBe(false));
+    expect(data.request("env/configure")).toMatchObject({ project: other.name, document: { projects: [other] } });
+    expect(within(scope.getByRole("row", { name: /billing/ })).getByRole("cell", { name: "25Gi" })).toBeTruthy();
+  });
+
+  it("shows the worker refusal when a project stops between the read and Apply", async () => {
+    const entry = projectDocument.projects[0]!;
+    const refusal = `Project ${entry.name} is inactive. Activate it first.`;
+    const data = setup(projectDocument, undefined, refusal);
+    const scope = await panel();
+    const apply = await scope.findByRole("button", { name: "Apply" });
+    data.inactive.add(entry.name);
+    fireEvent.click(apply);
+    const status = within(await scope.findByRole("region", { name: "Operation status" }));
+    await status.findByText(refusal);
   });
 
   it("adds an available project with database sizing and empty application selections", async () => {

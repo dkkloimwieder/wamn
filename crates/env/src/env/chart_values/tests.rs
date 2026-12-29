@@ -467,6 +467,11 @@ async fn inactive_projects_keep_pending_limits_and_leave_the_host_until_reactiva
         crate::env_sql_effects::save_project_applied(&lock, &project.triple, &applied).await?;
     }
 
+    let mut observer =
+        wamn_test_infrastructure::database::observer(&system.postgres, &system.database).await?;
+    let (_, mut expected) = configuration::read_applied(&mut observer, &second)
+        .await?
+        .expect("the second project has saved settings");
     let mut resized = lifecycle::reserve_projects(
         &lock,
         &documents[..1],
@@ -486,6 +491,14 @@ async fn inactive_projects_keep_pending_limits_and_leave_the_host_until_reactiva
     };
     assert_eq!(saved.project, second.project);
     refresh::save_pending_capacity(&lock, &second, &mut saved.applied, resized.sizing).await?;
+    let omitted = configuration::active_applied(&mut observer, org, env)
+        .await?
+        .into_iter()
+        .find(|project| project.project == second.project)
+        .expect("the omitted project keeps its deployment");
+    assert!(!omitted.active);
+    expected.pending_capacity = Some(requested);
+    assert_eq!(omitted.applied, expected);
     // A flag change during the Job must leave the original stop decision in effect.
     set_project_active(&mut admin, &second, true).await?;
     let (hosted, _) = read_host_projects(&lock, org, env, &[saved.project.as_str()], None).await?;
