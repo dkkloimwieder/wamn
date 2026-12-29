@@ -512,7 +512,7 @@ fn emit_query(
     let tie_breaker = rust_ident(crate::key::ID_FIELD);
     let id_type = cursor_key_type(table.key.column_type());
 
-    let mut members = TokenStream::new();
+    let mut members = Vec::new();
     let mut binds = TokenStream::new();
     let mut arguments = TokenStream::new();
     let mut derive_eq = true;
@@ -594,15 +594,25 @@ fn emit_query(
             ),
         };
         uses_scalar |= needs_scalar;
-        members.extend(quote!(pub #name: #member,));
+        members.push((name, member));
         binds.extend(quote!(let #parameter = #bind;));
         arguments.extend(quote!(#parameter,));
     }
     if operation.search.is_some() {
-        members.extend(quote!(pub search: Option<String>,));
+        members.push((rust_ident("search"), quote!(Option<String>)));
         binds.extend(quote!(let search = input.search;));
         arguments.extend(quote!(search,));
     }
+    members.extend([
+        (rust_ident("sort_field"), quote!(Option<String>)),
+        (rust_ident("sort_direction"), quote!(Option<String>)),
+        (rust_ident("cursor"), quote!(Option<String>)),
+        (rust_ident("limit"), quote!(i64)),
+    ]);
+    super::unique_fields(model, members.iter().map(|(name, _)| name))?;
+    let members = members
+        .into_iter()
+        .map(|(name, ty)| quote!(pub #name: #ty,));
     let changes_split = changes.then(|| {
         let live_row = model_live_row(table, &row);
         quote!(let (changes_cursor, rows) = changes::page::<_, _, #id_type>(MODEL, rows, |row| row.changes_cursor, #live_row)?;)
@@ -659,11 +669,7 @@ fn emit_query(
         #[doc = #input_doc]
         #[derive(Clone, Debug, Default, #eq PartialEq)]
         pub struct QueryInput {
-            #members
-            pub sort_field: Option<String>,
-            pub sort_direction: Option<String>,
-            pub cursor: Option<String>,
-            pub limit: i64,
+            #(#members)*
         }
         fn query_statement(error: &wamn_guest::postgres_statements::StatementError) -> Error {
             Error::from_statement(error, &Constraints::NONE, #permission)

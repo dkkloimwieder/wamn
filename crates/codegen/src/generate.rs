@@ -37,9 +37,9 @@ use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
 
-pub(crate) fn unique_fields<'a>(
+pub(crate) fn unique_fields<'a, T: Ord + std::fmt::Display + ?Sized + 'a>(
     owner: impl std::fmt::Display,
-    names: impl Iterator<Item = &'a str>,
+    names: impl Iterator<Item = &'a T>,
 ) -> Result<(), GenerateError> {
     let mut seen = BTreeSet::new();
     for name in names {
