@@ -44,7 +44,7 @@ The first digest is the `appChart` digest. The second digest is the SHA-256 of t
 A platform upgrade changes the first digest. A changed platform value that reaches `wamn-org-inputs` changes the second digest.
 The rollout then refreshes every environment with applied project settings. Host pods restart only if the new value changes the host pod template.
 For an environment without applied projects, every rollout runs `wamn env create` again.
-Environment creation, environment apply, and project deactivation clear both stored digests. Only `env.refresh` on an active environment sets them.
+Environment creation, environment apply, and project deployment removal clear both stored digests. Only `env.refresh` on an active environment sets them.
 If a step fails, the command reports the first error and stops.
 Fix the error and run `wamn platform rollout` again to continue.
 The command reads active environments in active orgs in org and environment order.
@@ -115,7 +115,7 @@ tar -xOzf deploy/charts/platform/charts/runtime-operator-2.14.0.tgz \
 
 ## Move applications to WorkloadDaemonSet
 
-An application release now runs as a WorkloadDaemonSet, with one instance on each host pod. Before this release, an application ran as a WorkloadDeployment with one instance.
+An application release now runs as a WorkloadDaemonSet, with one instance on each matching host pod. Before this release, an application ran as a WorkloadDeployment with one instance.
 `wamn platform rollout` does not deploy applications again. Until its next deploy, each existing application keeps its WorkloadDeployment. Control status leaves it out, `wamn rollback` refuses it, and only one host pod serves it.
 After the platform upgrade, deploy each application once. Find the package digest of each application in its WorkloadDeployment:
 
@@ -138,6 +138,9 @@ The interface version stays 0.1.0, so the version does not show whether a host s
 The upgrade and rollback orders in this section come from the code. Nobody tried them on a cluster yet.
 
 `wamn platform rollout` replaces the hosts. It does not replace the ingress guest, because each application release pins its own ingress image.
+The rollout also gives hosts a label for each project they serve.
+An older application release selects only the host group. It can keep running after project deactivation until you deploy it again.
+The new release also selects the project label. Without a matching host, the application has no instance.
 Upgrade in this order:
 
 1. Run `wamn platform deploy`.
@@ -1165,6 +1168,20 @@ The shared host group uses the runtime operator chart at version 2.14.0.
 At startup, the host uses `POD_NAME` as its host ID and generates a scheduler user key in memory.
 It sends the public key and its projected service account token to identity over HTTPS using `/etc/identity-ca/ca.crt`.
 The host reads its other NATS credentials from `/etc/wamn/nats/` and trusts the broker CA at `/etc/wamn/nats-ca/ca.crt`.
+
+Use an org admin session to stop or start a project or an entire environment.
+
+```bash
+wamn project deactivate PROJECT
+wamn project activate PROJECT
+wamn env deactivate ORG/ENV/PROJECT
+wamn env activate ORG/ENV/PROJECT
+```
+
+On success, the CLI waits for each compute Job that Control returns.
+A project command starts one Job in each active environment where the project has a deployment.
+An environment command starts one Job for the whole environment.
+If a Job fails or does not start, correct the error and run the same command again.
 
 Use `wamn env deactivate-project ORG/ENV/PROJECT` to deactivate a project deployment. The registry keeps the inactive deployment and removes its project env memberships.
 By default, deactivation keeps the Cluster, ObjectStore, and project certificate resources for recovery.

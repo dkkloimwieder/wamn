@@ -95,7 +95,7 @@ Spot checks on main, to show this group is still open: the wait is still called 
 
 - The owner accepted the worker's `UPDATE (active)` grant for row locks on org memberships. See the [threat model](review-restructure.md#5-threat-model).
 - Inactive org logins at the Pooler need no separate change. Epic `wamn-s5pox` covers this entry. The org control pod stays.
-- Deactivation stops compute (`wamn-s5pox`). Env and org deactivation take hosts, workloads and CDC readers to zero. A plain project delete also stops the reader. Activation or a later apply resumes capture at the stored position. See [T16](review-restructure.md#t16-before-any-real-customer).
+- Deactivation stops compute (`wamn-s5pox`). Env and org deactivation take hosts, workloads and CDC readers to zero. Branch `project-stop` also stops one project’s workloads and reader without stopping other projects (epic `wamn-cfykv`). A plain project delete also stops the reader. Activation or a later apply resumes capture at the stored position. See [T16](review-restructure.md#t16-before-any-real-customer).
 
 ### C. Ruled work that is not built yet
 
@@ -147,7 +147,7 @@ This is the repository plan's Epic 7. It was the open epic when the benchmarks b
 | Inventory client follow-ups | `wamn-reuv3`, `wamn-ypi2j`, `wamn-mliel`, `wamn-ryze9`, `wamn-grcxv` (an owner question), `wamn-vux3x` | Open. |
 | The example application uses a connection | Owner direction 2026-10-31 | Not started. `apps/wamn_inventory/wamn.k` declares none (F). |
 | Inventory application leftovers | `wamn-q4i6i.22` to `.27` | Open, P3. |
-| The activation and deactivation routes return their compute Job, and the CLI and platform UI wait for it, as a deploy does | Owner ruling 2026-12-14; `wamn-5ekrd` | Not built, P2. Planned with the platform UI work. |
+| Environment and project activation and deactivation routes return compute Jobs. The CLI and platform UI wait for them. | Owner ruling 2026-12-14, `wamn-5ekrd` | Epic `wamn-cfykv` on `project-stop` (`wamn-sl4zc`, `wamn-mbdzv`, `wamn-cfykv.1`). Not merged. No kind run. |
 | Connection screens in the platform UI, with the OAuth browser binding of decision 14 | Owner decision 2026-12-14; decision 14 | Not built. |
 
 Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of its web client, the issue tracker MVP (`wamn-xfq4y`) and the object store on kind (`wamn-mvndj`).
