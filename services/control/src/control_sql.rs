@@ -74,6 +74,7 @@ pub(crate) struct StatusMirror {
     pub(crate) project: ProjectId,
     pub(crate) env: EnvName,
     pub(crate) active: bool,
+    pub(crate) env_active: bool,
     pub(crate) version: i64,
     pub(crate) instance: InstanceSuffix,
 }
@@ -97,8 +98,8 @@ pub(crate) async fn status_mirrors(
     project: Option<&ProjectId>,
     env: Option<&EnvName>,
 ) -> Result<Vec<StatusMirror>, sqlx::Error> {
-    sqlx::query_as::<_, (String, String, bool, String, i64)>(
-        "SELECT d.project, d.env, p.active AND e.active, d.instance_suffix, o.status_version
+    sqlx::query_as::<_, (String, String, bool, String, i64, bool)>(
+        "SELECT d.project, d.env, p.active AND e.active, d.instance_suffix, o.status_version, e.active
          FROM registry.project_env d
          JOIN registry.org o ON o.id=d.org
          JOIN registry.project p ON p.org=d.org AND p.id=d.project
@@ -113,12 +114,13 @@ pub(crate) async fn status_mirrors(
     .fetch_all(pool)
     .await?
     .into_iter()
-    .map(|(project, env, active, instance, version)| {
+    .map(|(project, env, active, instance, version, env_active)| {
         Ok(StatusMirror {
             project: wamn_postgres::decode_text(project, 0)?,
             env: wamn_postgres::decode_text(env, 1)?,
             instance: wamn_postgres::decode_text(instance, 3)?,
             active,
+            env_active,
             version,
         })
     })

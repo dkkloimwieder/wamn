@@ -871,6 +871,7 @@ pub(crate) async fn control_sessions(
 struct KubernetesResponses {
     workloads: Option<(u16, Value)>,
     missing_secret: bool,
+    refuse_jobs_in: Option<String>,
 }
 
 pub(crate) struct TestServer {
@@ -930,6 +931,19 @@ async fn serve_kubernetes(
                 if request.method == Method::POST {
                     let bytes = body.collect().await?.to_bytes();
                     let mut object: Value = serde_json::from_slice(&bytes)?;
+                    if request.uri.path().ends_with("/jobs")
+                        && let Some(namespace) = &replies.lock().await.refuse_jobs_in
+                        && request.uri.path()
+                            == format!("/apis/batch/v1/namespaces/{namespace}/jobs")
+                    {
+                        return Ok(wamn_http::native_routes::json_response(
+                            403,
+                            &json!({
+                                "apiVersion":"v1","kind":"Status","status":"Failure",
+                                "reason":"Forbidden","message":"Job creation refused","code":403
+                            }),
+                        ));
+                    }
                     object["metadata"]["uid"] = uuid::Uuid::new_v4().to_string().into();
                     let name = object["metadata"]["name"].as_str().context("object name")?;
                     let path = format!("{}/{name}", request.uri.path());
@@ -945,6 +959,19 @@ async fn serve_kubernetes(
                             object["spec"]["suspend"] = suspend.into();
                         }
                         return Ok(wamn_http::native_routes::json_response(200, object));
+                    }
+                }
+                if request.method == Method::GET {
+                    if let Some(object) = objects.lock().await.get(request.uri.path()) {
+                        return Ok(wamn_http::native_routes::json_response(200, object));
+                    }
+                    if request.uri.path().ends_with("/pods") {
+                        return Ok(wamn_http::native_routes::json_response(
+                            200,
+                            &json!({
+                                "apiVersion":"v1","kind":"PodList","metadata":{},"items":[]
+                            }),
+                        ));
                     }
                 }
                 let replies = replies.lock().await;

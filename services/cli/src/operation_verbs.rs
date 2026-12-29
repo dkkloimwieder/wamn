@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
 use serde_json::{Value, json};
+use wamn_registry::{EnvName, ProjectId};
+use wamn_routes::host_wire::EnvJob;
 
 pub(crate) use crate::session::ControlHost;
 
@@ -38,25 +40,72 @@ impl ControlHost {
     async fn run_value(
         &self,
         operation: &str,
-        value: Value,
+        mut value: Value,
         status_operation: &str,
     ) -> anyhow::Result<()> {
         let started = self.call(operation, &value).await?;
-        let job = started["job"].as_str().context("operation Job name")?;
-        let mut target = json!({"job":job});
+        let mut target = json!({"job":started["job"]});
         for field in ["project", "env"] {
-            if let Some(value) = value.get(field) {
-                target[field] = value.clone();
+            if let Some(input) = value.get_mut(field) {
+                target[field] = input.take();
             }
         }
+        self.wait(operation, status_operation, &target, false).await
+    }
+
+    pub(crate) async fn change_status(
+        &self,
+        operation: &str,
+        project: &ProjectId,
+        env: Option<&EnvName>,
+    ) -> anyhow::Result<()> {
+        if let Some(env) = env {
+            let mut target = json!({"project":project,"env":env});
+            let answer = self.call(operation, &target).await?;
+            target["job"] = answer["job"].as_str().context("operation Job name")?.into();
+            return self
+                .wait(operation, "env.operation_status", &target, true)
+                .await
+                .with_context(|| format!("{operation} failed in {env}"));
+        }
+        let mut answer = self.call(operation, &json!({"project":project})).await?;
+        let jobs: Vec<EnvJob> =
+            serde_json::from_value(answer.get_mut("jobs").context("project Jobs")?.take())?;
+        let mut failures = Vec::new();
+        for EnvJob { env, job } in jobs {
+            let target = json!({"project":project, "env":env, "job":job});
+            if let Err(error) = self
+                .wait(operation, "env.operation_status", &target, true)
+                .await
+            {
+                failures.push(format!("{env}: {error}"));
+            }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join(", "));
+        Ok(())
+    }
+
+    async fn wait(
+        &self,
+        operation: &str,
+        status_operation: &str,
+        target: &Value,
+        show_env: bool,
+    ) -> anyhow::Result<()> {
+        let job = target["job"].as_str().context("operation Job name")?;
         tokio::time::timeout(POLL_LIMIT, async {
             let mut previous = Value::Null;
             loop {
-                let mut status = self.call(status_operation, &target).await?;
+                let mut status = self.call(status_operation, target).await?;
                 let state = status["state"].take();
                 let name = state.as_str().context("operation state")?;
                 if state != previous {
-                    println!("{}", json!({"job":job, "state":name}));
+                    let progress = if show_env {
+                        json!({"env":target["env"], "job":job, "state":name})
+                    } else {
+                        json!({"job":job, "state":name})
+                    };
+                    println!("{progress}");
                 }
                 match name {
                     "succeeded" | "failed" => {

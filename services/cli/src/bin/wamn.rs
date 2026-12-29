@@ -21,6 +21,8 @@ enum Command {
     Logout(wamn_cli::session::LogoutArgs),
     #[command(subcommand)]
     Env(wamn_cli::env_requests::Command),
+    #[command(subcommand)]
+    Project(wamn_cli::env_requests::ProjectCommand),
     RevokePat(wamn_cli::env_requests::RevokePat),
     RecoverCaptureGap(wamn_cli::provisioning_verbs::RecoverCaptureGapArgs),
     CloseCaptureGap(wamn_cli::provisioning_verbs::CloseCaptureGapArgs),
@@ -122,6 +124,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Env(command) => {
             wamn_cli::env_requests::run(command, registry_auth_file.as_deref()).await
         }
+        Command::Project(command) => command.run().await,
         Command::RevokePat(args) => wamn_cli::env_requests::revoke_pat(args).await,
         Command::RecoverCaptureGap(args) => {
             wamn_cli::provisioning_verbs::recover_capture_gap(args).await

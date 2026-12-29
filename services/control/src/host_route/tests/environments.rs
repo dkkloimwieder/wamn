@@ -1,7 +1,9 @@
 use super::*;
 use std::collections::BTreeMap;
+use wamn_app::native_routes::Refusal;
 use wamn_identity::identity::{create_or_reuse_user, org};
 use wamn_identity_protocol::records::MemberGrants;
+use wamn_routes::host_wire::EnvJob;
 use wamn_test_infrastructure::database;
 
 #[path = "roles.rs"]
@@ -372,5 +374,190 @@ async fn revoke_refuses_missing_env_and_removes_retained_admin_without_projectio
         WHERE principal_id=$1 AND org='acme' AND project='alpha' AND env='dev' AND role='project-admin')")
         .bind(uuid::Uuid::from(f.admin)).fetch_one(&mut reader).await?;
     assert!(!retained);
+    Ok(())
+}
+
+impl Environments {
+    async fn change_status(&self, route: &str, input: Value) -> anyhow::Result<()> {
+        let (status, body) = self.post(&self.owner, route, input).await?;
+        assert_eq!(status, 200);
+        // The fixture has no project database addresses.
+        assert_eq!(body[0]["error"]["code"], "app_write_incomplete");
+        Ok(())
+    }
+
+    async fn project_jobs(&self) -> Result<Vec<EnvJob>, Refusal> {
+        let routes = self.routes();
+        let project = "alpha".parse().unwrap();
+        let mirrors =
+            crate::control_sql::status_mirrors(routes.control, routes.org, Some(&project), None)
+                .await
+                .unwrap();
+        routes.start_jobs(&project, None, mirrors).await
+    }
+
+    fn submitted_job(&mut self, env: &str) -> anyhow::Result<Value> {
+        let job = self.server.created.try_recv()?;
+        let config = self.server.created.try_recv()?;
+        let name = &job["metadata"]["name"];
+        assert_eq!(config["metadata"]["ownerReferences"][0]["name"], *name);
+        let task = serde_json::from_str(
+            config["data"]["request.json"]
+                .as_str()
+                .context("worker input")?,
+        )?;
+        let wamn_env::env::worker::Task::EnvCompute { env: submitted, .. } = task else {
+            anyhow::bail!("expected an environment compute task");
+        };
+        assert_eq!(submitted.as_str(), env);
+        Ok(json!({"env":env,"job":name}))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn project_jobs_require_active_deployments_and_envs() -> anyhow::Result<()> {
+    let mut f = Environments::start().await?;
+    let mut db = f.system.admin().await?;
+    let mut tx = wamn_postgres::provisioning_transaction::provisioning_transaction(&mut db).await?;
+    sqlx::raw_sql(
+        "SELECT registry.provision_env('acme','paused');
+         SELECT registry.provision_env('acme','removed');
+         UPDATE registry.env SET active=false WHERE org='acme' AND env='paused';
+         INSERT INTO registry.project_env (org,project,env,instance_suffix,active)
+         VALUES ('acme','alpha','paused','aaaaaaa3',true),('acme','alpha','removed','aaaaaaa4',false);",
+    ).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let mut reader = database::observer(&f.system.postgres, &f.system.database).await?;
+    for (route, active) in [("project/deactivate", false), ("project/activate", true)] {
+        f.change_status(route, json!({"project":"alpha"})).await?;
+        f.submitted_job("dev")?;
+        f.submitted_job("prod")?;
+        assert!(f.server.created.is_empty());
+        let stored: bool = sqlx::query_scalar(
+            "SELECT active FROM registry.project WHERE org='acme' AND id='alpha'",
+        )
+        .fetch_one(&mut reader)
+        .await?;
+        assert_eq!(stored, active);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn project_job_refusal_keeps_the_flag_and_retry_starts_all_jobs() -> anyhow::Result<()> {
+    let mut f = Environments::start().await?;
+    let mut reader = database::observer(&f.system.postgres, &f.system.database).await?;
+    let namespace = f
+        .delivery
+        .handlers
+        .logins
+        .namespace(&"dev".parse()?)
+        .await?;
+    f.server.responses.lock().await.refuse_jobs_in = Some(namespace);
+    f.change_status("project/deactivate", json!({"project":"alpha"}))
+        .await?;
+    let first = f.submitted_job("prod")?;
+    assert!(f.server.created.is_empty());
+    let Err(Refusal::Declared(error)) = f.project_jobs().await else {
+        anyhow::bail!("expected a declared refusal");
+    };
+    let completed = f.submitted_job("prod")?;
+    assert_eq!(
+        serde_json::to_value(error)?,
+        json!({
+            "code":"job_not_started","detail":{"env":["dev"],"completed":[completed]}
+        })
+    );
+    let active: bool =
+        sqlx::query_scalar("SELECT active FROM registry.project WHERE org='acme' AND id='alpha'")
+            .fetch_one(&mut reader)
+            .await?;
+    assert!(!active);
+    f.server.responses.lock().await.refuse_jobs_in = None;
+    f.change_status("project/deactivate", json!({"project":"alpha"}))
+        .await?;
+    f.submitted_job("dev")?;
+    assert_ne!(f.submitted_job("prod")?["job"], first["job"]);
+    assert!(f.server.created.is_empty());
+    let result = f.project_jobs().await.unwrap();
+    let jobs = [f.submitted_job("dev")?, f.submitted_job("prod")?];
+    assert_ne!(jobs[1]["job"], completed["job"]);
+    assert_eq!(json!(result), json!(jobs));
+    assert!(f.server.created.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn only_org_admin_reads_compute_job_while_project_is_inactive() -> anyhow::Result<()> {
+    let mut f = Environments::start().await?;
+    let prod = f
+        .delivery
+        .handlers
+        .logins
+        .namespace(&"prod".parse()?)
+        .await?;
+    f.server.responses.lock().await.refuse_jobs_in = Some(prod);
+    f.change_status("project/deactivate", json!({"project":"alpha"}))
+        .await?;
+    let job = f.submitted_job("dev")?;
+    assert!(f.server.created.is_empty());
+    f.server.responses.lock().await.refuse_jobs_in = None;
+    let input = || json!({"project":"alpha","env":"dev","job":job["job"]});
+    let route = "env/operation_status";
+    let (status, body) = f.read(&f.owner, route, input()).await?;
+    assert_eq!(status, 200);
+    assert_eq!(body[0]["value"]["job"], job["job"]);
+    let (status, body) = f.dev_read(route, input()).await?;
+    assert_eq!(status, 403);
+    assert_eq!(body["error"]["code"], "permission-denied");
+    f.change_status("project/activate", json!({"project":"alpha"}))
+        .await?;
+    let (status, body) = f.dev_read(route, input()).await?;
+    assert_eq!(status, 200);
+    assert_eq!(body[0]["value"]["job"], job["job"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn env_status_returns_the_submitted_job() -> anyhow::Result<()> {
+    let mut f = Environments::start().await?;
+    let mut reader = database::observer(&f.system.postgres, &f.system.database).await?;
+    for (route, active) in [("env/deactivate", false), ("env/activate", true)] {
+        f.change_status(route, json!({"project":"alpha","env":"dev"}))
+            .await?;
+        f.submitted_job("dev")?;
+        assert!(f.server.created.is_empty());
+        let stored: bool =
+            sqlx::query_scalar("SELECT active FROM registry.env WHERE org='acme' AND env='dev'")
+                .fetch_one(&mut reader)
+                .await?;
+        assert_eq!(stored, active);
+        let result = f
+            .routes()
+            .start_jobs(&"alpha".parse()?, Some("dev".parse()?), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(json!(result), json!([f.submitted_job("dev")?]));
+        assert!(f.server.created.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn env_job_start_failure_returns_an_operation_error() -> anyhow::Result<()> {
+    let f = Environments::start().await?;
+    let env = "dev".parse()?;
+    let namespace = f.delivery.handlers.logins.namespace(&env).await?;
+    f.server.responses.lock().await.refuse_jobs_in = Some(namespace);
+    let result = f
+        .routes()
+        .start_jobs(&"alpha".parse()?, Some(env), Vec::new())
+        .await;
+    assert!(matches!(result, Err(Refusal::Failed(_))));
     Ok(())
 }

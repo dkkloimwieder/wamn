@@ -80,6 +80,9 @@ impl Execution<'_> {
             _ => unreachable!("execution requires org or project administration"),
         };
         let admission = match &target {
+            Some(target) if operation == HostOperation::EnvOperationStatus => {
+                Admission::EnvOperationStatus(&target.project, &target.env)
+            }
             Some(target) => Admission::Envs(&target.project, &target.env, None),
             None => Admission::Org,
         };

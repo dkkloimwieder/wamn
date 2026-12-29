@@ -58,14 +58,14 @@ impl Execution<'_> {
         &self,
         project: &ProjectId,
         env: &EnvName,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<String> {
         let task = Task::EnvCompute {
             env: env.clone(),
             command_id: uuid::Uuid::new_v4(),
             stop: false,
         };
-        self.submit_env_job(project, env, &task, None).await?;
-        Ok(())
+        let mut result = self.submit_env_job(project, env, &task, None).await?;
+        Ok(serde_json::from_value(result["job"].take())?)
     }
 
     async fn submit_env_job(

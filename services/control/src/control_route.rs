@@ -38,10 +38,10 @@ use wamn_routes::HostOperation;
 use wamn_routes::HostRouteAuthority;
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    DeclaredRefusal, EnvDocumentResult, EnvListResult, EnvListResultEnv, EnvListResultEnvState,
-    MemberGrantResult, MemberListResult, MemberListResultMember, OrgAdminGrantResult,
-    ProjectAdminGrantResult, ProjectCreated, ProjectListResult, ProjectListResultProject,
-    ProjectStatus, UserAccessRequest, UserActivateResult, UserListResult,
+    DeclaredRefusal, EnvDocumentResult, EnvJob, EnvListResult, EnvListResultEnv,
+    EnvListResultEnvState, MemberGrantResult, MemberListResult, MemberListResultMember,
+    OrgAdminGrantResult, ProjectAdminGrantResult, ProjectCreated, ProjectListResult,
+    ProjectListResultProject, ProjectStatus, UserAccessRequest, UserActivateResult, UserListResult,
 };
 mod connection_test;
 pub(crate) mod integration;
@@ -197,6 +197,7 @@ pub(crate) struct ControlRoutes<'a> {
 pub(crate) enum Admission<'a> {
     Org,
     Any(&'a ProjectId),
+    EnvOperationStatus(&'a ProjectId, &'a EnvName),
     Envs(&'a ProjectId, &'a EnvName, Option<&'a EnvName>),
 }
 
@@ -877,20 +878,19 @@ impl ControlRoutes<'_> {
                 } else {
                     &routes::ENV_DEACTIVATE
                 };
-                let request = parse_route(route, &payload)?;
-                self.set_status(
-                    attachment,
-                    caller,
-                    &request.project,
-                    Some(&request.env),
-                    active,
-                )
-                .await?;
+                let request = parse_route(route, payload)?;
+                let project = request.project;
+                let EnvJob { env, job } = self
+                    .set_status(attachment, caller, &project, Some(request.env), active)
+                    .await?
+                    .pop()
+                    .context("missing environment compute Job")?;
                 Ok(route
                     .answer(wamn_routes::host_wire::EnvStatus {
-                        project: request.project,
-                        env: request.env,
+                        project,
+                        env,
                         status: status_literal(active),
+                        job,
                     })
                     .map_err(anyhow::Error::from)?)
             }
@@ -901,13 +901,15 @@ impl ControlRoutes<'_> {
                 } else {
                     &routes::PROJECT_DEACTIVATE
                 };
-                let request = parse_route(route, &payload)?;
-                self.set_status(attachment, caller, &request.project, None, active)
+                let project = parse_route(route, payload)?.project;
+                let jobs = self
+                    .set_status(attachment, caller, &project, None, active)
                     .await?;
                 Ok(route
                     .answer(ProjectStatus {
-                        project: request.project,
+                        project,
                         status: status_literal(active),
+                        jobs,
                     })
                     .map_err(anyhow::Error::from)?)
             }
@@ -935,8 +937,8 @@ impl ControlRoutes<'_> {
         }
     }
 
-    /// Change one registry flag and mirror effective admission into the affected databases.
-    async fn set_status(
+    /// Commit the flag before any external work.
+    async fn commit_status(
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
@@ -946,7 +948,6 @@ impl ControlRoutes<'_> {
     ) -> Result<(), Refusal> {
         let mut writer = self.writer.lock().await?;
         let mut transaction = self.begin(&mut writer, attachment, caller).await?;
-        let project_scope = env.is_none().then_some(project);
         if let Some(env) = env {
             let envs = if active {
                 vec![env.clone()]
@@ -970,25 +971,75 @@ impl ControlRoutes<'_> {
             }
         }
         transaction.commit().await.map_err(anyhow::Error::from)?;
-        drop(writer);
+        Ok(())
+    }
 
-        let status = async {
-            let mirrors =
-                crate::control_sql::status_mirrors(self.control, self.org, project_scope, env)
-                    .await
-                    .map_err(anyhow::Error::from)?;
-            let refresh = self.refresh_nats_revocations(env, &mirrors).await;
-            self.write_statuses(attachment, caller, &mirrors).await?;
-            refresh
+    /// Attempt compute even when the revocation refresh or a database copy fails.
+    async fn set_status(
+        &self,
+        attachment: &HostAttachment,
+        caller: &PrincipalId,
+        project: &ProjectId,
+        env: Option<EnvName>,
+        active: bool,
+    ) -> Result<Vec<EnvJob>, Refusal> {
+        self.commit_status(attachment, caller, project, env.as_ref(), active)
+            .await?;
+        let scope = env.is_none().then_some(project);
+        let mirrors =
+            crate::control_sql::status_mirrors(self.control, self.org, scope, env.as_ref()).await;
+        let (mirrors, status) = match mirrors {
+            Ok(mirrors) => {
+                let refresh = self.refresh_nats_revocations(env.as_ref(), &mirrors).await;
+                let copies = self.write_statuses(attachment, caller, &mirrors).await;
+                (mirrors, copies.and(refresh))
+            }
+            Err(error) => (Vec::new(), Err(anyhow::Error::from(error).into())),
+        };
+        let jobs = self.start_jobs(project, env, mirrors).await;
+        status?;
+        jobs
+    }
+
+    pub(crate) async fn start_jobs(
+        &self,
+        project: &ProjectId,
+        env: Option<EnvName>,
+        mirrors: Vec<crate::control_sql::StatusMirror>,
+    ) -> Result<Vec<EnvJob>, Refusal> {
+        let single = env.is_some();
+        let deployments = mirrors
+            .into_iter()
+            .filter(|mirror| !single && mirror.env_active)
+            .map(|mirror| mirror.env);
+        let mut jobs = Vec::new();
+        let mut failed = Vec::new();
+        for env in env.into_iter().chain(deployments) {
+            match self.execution.compute_job(project, &env).await {
+                Ok(job) => jobs.push(EnvJob { env, job }),
+                Err(error) => {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        %project,
+                        %env,
+                        "environment compute Job did not start"
+                    );
+                    if single {
+                        return Err(operation_refusal(error));
+                    }
+                    failed.push(env);
+                }
+            }
         }
-        .await;
-        if let Some(env) = env {
-            self.execution
-                .compute_job(project, env)
-                .await
-                .map_err(operation_refusal)?;
+        if failed.is_empty() {
+            Ok(jobs)
+        } else {
+            Err(DeclaredRefusal::JobNotStarted {
+                env: failed,
+                completed: jobs,
+            }
+            .into())
         }
-        status
     }
 
     async fn refresh_nats_revocations(
@@ -1310,6 +1361,14 @@ impl ControlRoutes<'_> {
                         .map_err(identity_refusal)?
                         .is_empty(),
                 )
+            }
+            Admission::EnvOperationStatus(project, env) => {
+                Ok(is_org_admin(client, caller, self.org)
+                    .await
+                    .map_err(identity_refusal)?
+                    || is_project_admin(client, caller, self.org, project, env)
+                        .await
+                        .map_err(identity_refusal)?)
             }
             Admission::Envs(project, env, source) => {
                 for name in std::iter::once(env).chain(source) {
