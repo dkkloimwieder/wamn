@@ -66,19 +66,19 @@ mod tests {
     fn an_app_request_keeps_the_mounted_api_base() {
         let (_, attachment) = wamn_routes::HostRouteSet::App
             .attachments()
-            .find(|(_, attachment)| attachment.route.operation.name() == "role.create")
-            .expect("the application declares role.create");
+            .find(|(_, attachment)| attachment.route.operation.name() == "workflow.enable")
+            .expect("the application declares workflow.enable");
         let request = request(
             "https://dev.acme.example.test/shop/stock/api/",
             "token",
             attachment,
-            &json!({"role":"clerk"}),
+            &json!({"workflow_id":"review","version":1}),
         )
         .expect("build a request for the mounted app");
         assert_eq!(request.method(), hyper::Method::POST);
         assert_eq!(
             request.uri().path(),
-            "/shop/stock/api/wamn_control/role/create"
+            "/shop/stock/api/wamn_control/workflow/enable"
         );
     }
 }

@@ -45,9 +45,9 @@ common::journey! {
         env.deploy(&caller, CALLER).await?;
         let org = &env.org;
         let api = env.app_api_url(FIXTURE)?;
-        common::prepare_caller_role(org, &source, &api).await?;
+        common::prepare_caller_role(org, &env.triple, &env.file, &source).await?;
         let caller_api = env.app_api_url(CALLER)?;
-        let (_, bearer) = common::prepare_caller(org, &env.triple, &env.file, &caller, &caller_api).await?;
+        let (_, bearer) = common::prepare_caller(org, &env.triple, &env.file, &caller).await?;
         let mut observer = env.observe().await?;
         let db = &mut observer.connection;
         let private = tempfile::Builder::new()

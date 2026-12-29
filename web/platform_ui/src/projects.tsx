@@ -9,6 +9,8 @@ import {
   controlFields,
   envRoutes,
   member,
+  permission,
+  role,
   project,
   type ControlMineResult,
   type EnvListResultEnvs,
@@ -19,6 +21,7 @@ import { RecordPage, MissingPage, Page, RecordLink } from "./page";
 import { AccessTable, GrantMembership } from "./membership";
 import { errorMessage, value } from "./outcome";
 import { ControlHome } from "./control-home";
+import { Roles, Role } from "./roles";
 import { Environment } from "./env";
 import { envSegment } from "./address";
 import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
@@ -452,6 +455,7 @@ function MemberPage(props: ScreenProps): JSX.Element {
               ]}
             />
             <AccessTable
+              orgAdmin={current().org_admin}
               screen={props}
               refresh={refresh}
               pending={pending}
@@ -525,6 +529,17 @@ export const projectPages = {
     component: (props) => <Environment {...props} table="live-releases" />,
     scroll: "content",
   },
+  roles: {
+    path: "projects/:project/:env/roles",
+    label: "Roles",
+    operation: role.list.route.operation,
+    component: Roles,
+  },
+  role: {
+    path: "projects/:project/:env/roles/details/:role",
+    operation: permission.list.route.operation,
+    component: Role,
+  },
   environmentMembers: {
     path: "projects/:project/:env/members",
     label: "Members",
@@ -572,6 +587,8 @@ export const controlSections: readonly ShellSection[] = [
       projectPages.workloads,
       projectPages.liveReleases,
       projectPages.environmentMembers,
+      projectPages.roles,
+      projectPages.role,
       {
         path: "projects/:project/:env/members/grant",
         label: "Grant membership",

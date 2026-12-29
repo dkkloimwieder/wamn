@@ -14,6 +14,10 @@ export const controlFields = {
   apply: requestFields(paths["/wamn_control/schema/apply"]),
   createProject: requestFields(paths["/wamn_control/project/create"]),
   inviteUser: requestFields(paths["/wamn_control/user/invite"]),
+  createRole: requestFields(paths["/wamn_control/role/create"]),
+  role: resultFields(paths["/wamn_control/role/list"]).roles.items.properties,
+  permission: resultFields(paths["/wamn_control/permission/list"]).operations.items.properties,
+  roleUser: resultFields(paths["/wamn_control/user_role/list"]).users.items.properties,
   grantMember: requestFields(paths["/wamn_control/member/grant"]),
   current: resultFields(paths["/wamn_control/control/mine"]),
   env: resultFields(paths["/wamn_control/env/list"]).envs.items.properties,
@@ -113,3 +117,27 @@ export const user = {
 export type UserAccessResult = OperationResult<typeof user.access>;
 export type UserListResult = OperationResult<typeof user.list>;
 export type UserListResultUsers = OperationResult<typeof user.list>["users"][number];
+
+export const role = {
+  list: bind<Api.WamnControlRoleList0100Data, Api.WamnControlRoleList0100Response>("role.list"),
+  create: bind<Api.WamnControlRoleCreate0100Data, Api.WamnControlRoleCreate0100Response>("role.create"),
+  activate: bind<Api.WamnControlRoleActivate0100Data, Api.WamnControlRoleActivate0100Response>("role.activate"),
+  deactivate: bind<Api.WamnControlRoleDeactivate0100Data, Api.WamnControlRoleDeactivate0100Response>("role.deactivate"),
+};
+export type RoleRow = OperationResult<typeof role.list>["roles"][number];
+
+export const permission = {
+  list: bind<Api.WamnControlPermissionList0100Data, Api.WamnControlPermissionList0100Response>("permission.list"),
+  grant: bind<Api.WamnControlPermissionGrant0100Data, Api.WamnControlPermissionGrant0100Response>("permission.grant"),
+  revoke: bind<Api.WamnControlPermissionRevoke0100Data, Api.WamnControlPermissionRevoke0100Response>(
+    "permission.revoke",
+  ),
+};
+export type PermissionRow = OperationResult<typeof permission.list>["operations"][number];
+
+export const userRole = {
+  list: bind<Api.WamnControlUserRoleList0100Data, Api.WamnControlUserRoleList0100Response>("user_role.list"),
+  grant: bind<Api.WamnControlUserRoleGrant0100Data, Api.WamnControlUserRoleGrant0100Response>("user_role.grant"),
+  revoke: bind<Api.WamnControlUserRoleRevoke0100Data, Api.WamnControlUserRoleRevoke0100Response>("user_role.revoke"),
+};
+export type UserRoleRow = OperationResult<typeof userRole.list>["users"][number];

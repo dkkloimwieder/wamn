@@ -78,17 +78,27 @@ wamn deploy packages/apps/wamn_issue_tracker --app wamn-issue-tracker --env env.
 
 ## Operations and permissions
 
-An admin creates each role with `role.create` and adds its permissions with `permission.grant`.
-Before you assign a role, grant the user project environment membership. [Project environment membership](../../../docs/operations/deployment.md#project-environment-membership)
+[Sign in](../../../docs/operations/deployment.md#user-roles) as an org admin or a project admin of the target environment.
 Set `PROJECT` to the project name in `env.yaml`.
+[Grant membership](../../../docs/operations/deployment.md#project-environment-membership) before you assign a role.
 Set `PRINCIPAL_ID` to the user's principal UUID.
 
 ```bash
 wamn grant-project-env-membership --project "$PROJECT" --env env.yaml --principal-id "$PRINCIPAL_ID"
+wamn list-role-users --project "$PROJECT" --env env.yaml
+wamn list-roles --project "$PROJECT" --env env.yaml
 ```
 
-The admin assigns the role to users with `user_role.grant`. [User roles](../../../docs/operations/deployment.md#user-roles)
-Grant each permission by its stable reference. For example, `issue.add_dependency` requires `wamn-issue-tracker:issue/add-dependency`.
+Create each role once. This example grants one permission to `tracker-editor`.
+Repeat the grant for each reference in the table, including the read permissions.
+
+```bash
+wamn create-role --project "$PROJECT" --env env.yaml --role tracker-editor
+wamn grant-permission --project "$PROJECT" --env env.yaml --role tracker-editor --operation wamn-issue-tracker:issue/add-dependency
+wamn list-permissions --project "$PROJECT" --env env.yaml --role tracker-editor
+wamn grant-role --project "$PROJECT" --env env.yaml --role tracker-editor --user-id "$PRINCIPAL_ID"
+```
+
 The `issue.files` operation lists attached files at `GET /issue/file-list`.
 Assigning an issue to a user grants no permission.
 

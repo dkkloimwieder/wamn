@@ -46,7 +46,8 @@ pub(super) fn credentials(
     let mode = password_mode(&terminal)?;
     write!(output, "Password: ")?;
     output.flush()?;
-    let password = read_terminal_password(input, mode);
+    let password = read_terminal_password(input, &mode);
+    drop(mode);
     let newline = writeln!(output);
     let password = password?;
     newline?;
@@ -66,7 +67,7 @@ fn read_piped_password(mut input: impl Read) -> io::Result<SecretString> {
 
 fn read_terminal_password(
     input: impl BufRead,
-    mode: PasswordMode<'_>,
+    mode: &PasswordMode<'_>,
 ) -> anyhow::Result<SecretString> {
     let interrupt = mode.original.special_codes[SpecialCodeIndex::VINTR];
     let mut password = Vec::new();
@@ -193,7 +194,8 @@ mod tests {
                     })
                 )? > 0
             );
-            let result = read_terminal_password(BufReader::new(&terminal), mode);
+            let result = read_terminal_password(BufReader::new(&terminal), &mode);
+            drop(mode);
             assert!(matches!(result, Err(error) if error.to_string() == "sign-in cancelled"));
             let restored = tcgetattr(&terminal)?;
             assert_eq!(restored.local_modes, original.local_modes);

@@ -51,6 +51,7 @@ mod oauth_authorization_store;
 pub(crate) mod oauth_callback;
 mod oauth_state;
 pub(crate) mod operations;
+pub(crate) mod roles;
 pub(crate) mod users;
 
 use anyhow::Context as _;
@@ -322,7 +323,7 @@ impl ControlRoutes<'_> {
         result
     }
 
-    async fn authorize_command(
+    pub(crate) async fn authorize_command(
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
@@ -428,6 +429,19 @@ impl ControlRoutes<'_> {
                     authorization,
                 )
                 .await
+            }
+            HostOperation::RoleList
+            | HostOperation::RoleCreate
+            | HostOperation::RoleDeactivate
+            | HostOperation::RoleActivate
+            | HostOperation::PermissionList
+            | HostOperation::PermissionGrant
+            | HostOperation::PermissionRevoke
+            | HostOperation::UserRoleGrant
+            | HostOperation::UserRoleRevoke
+            | HostOperation::UserRoleList => {
+                authorization?;
+                self.role_administration(attachment, caller, &payload).await
             }
             HostOperation::IntegrationTypeList
             | HostOperation::ExternalSystemWrite

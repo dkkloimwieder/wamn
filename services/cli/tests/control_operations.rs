@@ -232,6 +232,62 @@ fn membership_posts_the_environment_from_the_file() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn role_commands_target_the_environment_from_the_file() -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let user = "00112233-4455-6677-8899-aabbccddeeff";
+    let role = ["--role", "reader"];
+    let assignment = ["--role", "reader", "--user-id", user];
+    let permission = ["--role", "reader", "--operation", "log.read"];
+    for (verb, method, path, args) in [
+        ("list-roles", "GET", "role/list", &[][..]),
+        ("list-role-users", "GET", "user_role/list", &[]),
+        ("list-permissions", "GET", "permission/list", &role),
+        ("create-role", "POST", "role/create", &role),
+        ("activate-role", "POST", "role/activate", &role),
+        ("deactivate-role", "POST", "role/deactivate", &role),
+        ("grant-role", "POST", "user_role/grant", &assignment),
+        ("revoke-role", "POST", "user_role/revoke", &assignment),
+        ("grant-permission", "POST", "permission/grant", &permission),
+        (
+            "revoke-permission",
+            "POST",
+            "permission/revoke",
+            &permission,
+        ),
+    ] {
+        let mut arguments = vec![verb, "--project", "apps"];
+        arguments.extend_from_slice(args);
+        let (output, requests) = run(
+            scratch.path(),
+            &arguments,
+            "acme",
+            vec![(200, json!({"value": {}}))],
+        )?;
+        assert!(output.status.success(), "{output:?}");
+        let [request] = requests.as_slice() else {
+            anyhow::bail!("expected one request for {verb}");
+        };
+        assert_eq!(request.method, method);
+        assert_eq!(
+            request.path.parse::<hyper::Uri>()?.path(),
+            format!("/wamn_control/{path}")
+        );
+        let mut expected = json!({"project": "apps", "env": "dev"});
+        if !args.is_empty() {
+            expected["role"] = json!("reader");
+        }
+        if args == assignment {
+            expected["user_id"] = json!(user);
+        }
+        if args == permission {
+            expected["operation"] = json!("log.read");
+        }
+        assert_eq!(request.value, expected, "{verb}");
+    }
+    Ok(())
+}
+
 const UNREACHABLE_CONTROL_URL: &str = "http://127.0.0.1:0";
 
 fn assert_refuses(command: &mut Command, expected: &str) -> anyhow::Result<()> {

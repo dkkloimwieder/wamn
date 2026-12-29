@@ -43,7 +43,8 @@ impl Workload<'_> {
     }
 }
 
-fn project_workloads<'a>(
+/// Select workloads for one project environment by the host status annotation.
+pub fn project_workloads<'a>(
     org: &OrgId,
     project: &ProjectId,
     env: &EnvName,

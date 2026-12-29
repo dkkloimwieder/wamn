@@ -361,6 +361,15 @@ pub struct Env {
 }
 
 impl Env {
+    pub async fn role_command(&self, args: &[&str]) -> anyhow::Result<String> {
+        let mut command = self.org.command().await?;
+        command
+            .args(args)
+            .args(["--project", self.triple.project.as_str(), "--env"])
+            .arg(&self.file);
+        run(command).await
+    }
+
     /// Apply the prepared environment file.
     pub async fn apply(&self) -> anyhow::Result<()> {
         let mut command = self.org.command().await?;
@@ -456,14 +465,7 @@ impl App {
 
     async fn deploy(env: Env, source: &Path, app: &str) -> anyhow::Result<Self> {
         env.deploy(source, app).await?;
-        let (caller, bearer) = prepare_caller(
-            &env.org,
-            &env.triple,
-            &env.file,
-            source,
-            &env.app_api_url(app)?,
-        )
-        .await?;
+        let (caller, bearer) = prepare_caller(&env.org, &env.triple, &env.file, source).await?;
         let routes = Routes::for_app(&env, app, bearer)?;
         Ok(Self {
             routes,
@@ -503,16 +505,16 @@ pub(super) async fn prepare_caller(
     triple: &Triple,
     env_file: &Path,
     source: &Path,
-    app_url: &str,
 ) -> anyhow::Result<(PrincipalId, String)> {
-    prepare_caller_role(org, source, app_url).await?;
+    prepare_caller_role(org, triple, env_file, source).await?;
     request::caller(org, triple, env_file, triple.env.as_str(), "Route fixture").await
 }
 
 pub(super) async fn prepare_caller_role(
     org: &Org,
+    triple: &Triple,
+    env_file: &Path,
     source: &Path,
-    app_url: &str,
 ) -> anyhow::Result<()> {
     let manifest = compiled_manifest(source)?;
     let owners = wamn_package::manifest::OperationOwners::from_slice(&manifest)?;
@@ -540,13 +542,20 @@ pub(super) async fn prepare_caller_role(
     }
     let mut command = org.command().await?;
     command
-        .args(["create-role", "--app-url", app_url])
+        .args(["create-role", "--project", triple.project.as_str(), "--env"])
+        .arg(env_file)
         .args(["--role", CALLER_ROLE]);
     run(command).await?;
     for operation in &operations {
         let mut command = org.command().await?;
         command
-            .args(["grant-permission", "--app-url", app_url])
+            .args([
+                "grant-permission",
+                "--project",
+                triple.project.as_str(),
+                "--env",
+            ])
+            .arg(env_file)
             .args(["--role", CALLER_ROLE, "--operation", operation]);
         run(command).await?;
     }

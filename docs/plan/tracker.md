@@ -369,12 +369,12 @@ Each entry is granted by its reference (§5). Assigning an issue to a user grant
 
 ### 6.1 `user.lookup`
 
-The app route `user.list` is `Admin` only (`crates/routes/src/host_route.rs`, route `user.list`). Tracker users need names for the assignee picker and for display.
+Control serves `user.list` for org members and `user_role.list` for project environment assignments. Tracker users need names for the assignee picker and for display.
 
 | Part | Requirement |
 |---|---|
 | Route | App host route `user.lookup`, authority `Granted`, `Get`, no input. Declared in `crates/routes/src/host_route.rs`, served in `services/host/src/host/app_route.rs::serve`. |
-| Result | `{users: [{id, type, email, display_name?, active}]}`: every `platform."user"` row of the project, including inactive rows and every type, ordered by `email, id`. No paging, as `user.list`. |
+| Result | `{users: [{id, type, email, display_name?, active}]}`: every `platform."user"` row of the project, including inactive rows and every type, ordered by `email, id`. No paging. |
 | SQL | Beside `USER_LIST_SQL` in `crates/authentication/src/administration/sql.rs`; no role join. |
 | Client | `cargo xtask platform-ui-openapi` regenerates `app.openapi.json`; the tracker web package generates its host route types from it. |
 | Cost | `services/host` links `wamn-routes`: the host image rebuilds. Batch it with other platform work; it ships with the next platform build. |

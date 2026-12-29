@@ -145,13 +145,12 @@ common::journey! {
         let preview_host = name::env_host(&org.name, &preview.triple.env, &outputs.base_domain.parse()?);
         let prod_mount = name::app_mount(&env.triple.project, &FIXTURE.parse()?);
         let preview_mount = name::app_mount(&preview.triple.project, &preview_app.parse()?);
-        let (_, prod_token) = common::prepare_caller(org, &env.triple, &env.file, &source, &env.app_api_url(FIXTURE)?).await?;
+        let (_, prod_token) = common::prepare_caller(org, &env.triple, &env.file, &source).await?;
         let (_, preview_token) = common::prepare_caller(
             org,
             &preview.triple,
             &preview.file,
             &source,
-            &format!("http://{preview_host}{preview_mount}api"),
         ).await?;
         let widget_list = format!("{request_path}?selector=%7B%7D");
         let prod_path = format!("{prod_mount}api{widget_list}");

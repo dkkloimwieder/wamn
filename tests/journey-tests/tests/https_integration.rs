@@ -185,9 +185,7 @@ async fn exercise(
         .join("../../packages/integrations")
         .join(APP);
     env.deploy(&source, APP).await?;
-    let (_, bearer) =
-        common::prepare_caller(org, &env.triple, &env.file, &source, &env.app_api_url(APP)?)
-            .await?;
+    let (_, bearer) = common::prepare_caller(org, &env.triple, &env.file, &source).await?;
     let routes = Routes::for_app(&env, APP, bearer)?;
     let (member, other) = host::member(org, &format!("member-{}@example.com", org.name)).await?;
     host::control(

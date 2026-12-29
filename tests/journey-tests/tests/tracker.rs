@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use common::host::{control, member, reapply};
-use common::request::{self, read, wamn};
+use common::request::{self, read};
 use common::{Cluster, Env, Org, PLATFORM, Routes, fixture_operation_tokens, response_body, run};
 use hyper::{Method, StatusCode, header};
 use k8s_openapi::api::core::v1::ConfigMap;
@@ -746,7 +746,6 @@ async fn check_assignment_update(
 
 async fn grant_implementer(env: &Env, source: &Path, principal: &str) -> anyhow::Result<()> {
     let role = "implementer";
-    let app_url = env.app_api_url(APP)?;
     control(
         &env.org,
         "member.grant",
@@ -755,25 +754,10 @@ async fn grant_implementer(env: &Env, source: &Path, principal: &str) -> anyhow:
         }),
     )
     .await?;
-    wamn(
-        &env.org,
-        &["create-role", "--app-url", &app_url, "--role", role],
-    )
-    .await?;
+    env.role_command(&["create-role", "--role", role]).await?;
     let grant = async |operation: &str| {
-        wamn(
-            &env.org,
-            &[
-                "grant-permission",
-                "--app-url",
-                &app_url,
-                "--role",
-                role,
-                "--operation",
-                operation,
-            ],
-        )
-        .await
+        env.role_command(&["grant-permission", "--role", role, "--operation", operation])
+            .await
     };
     let tokens = fixture_operation_tokens(source)?;
     for operation in [
@@ -788,19 +772,8 @@ async fn grant_implementer(env: &Env, source: &Path, principal: &str) -> anyhow:
     for operation in [HostOperation::FileGet, HostOperation::FileLookup] {
         grant(&file_route(operation)?.reference).await?;
     }
-    wamn(
-        &env.org,
-        &[
-            "grant-role",
-            "--app-url",
-            &app_url,
-            "--role",
-            role,
-            "--user-id",
-            principal,
-        ],
-    )
-    .await?;
+    env.role_command(&["grant-role", "--role", role, "--user-id", principal])
+        .await?;
     Ok(())
 }
 

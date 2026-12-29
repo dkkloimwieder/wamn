@@ -198,7 +198,7 @@ Until the first successful sample or after expiry, the host assumes full use.
 The host accepts or refuses an entire write or delete batch before the first write-log claim and transaction.
 It counts each write toward the target share and carries the difference forward to the next batch.
 This keeps one retry response per batch without partial commits.
-It also limits file uploads, deletion and exposure, role and grant changes, and changes to number counters and sequences.
+It also limits file uploads, deletion and exposure, and changes to number counters and sequences.
 A refusal returns HTTP 503 with `retry`, `error.data.retry_after_ms` and a rounded-up `Retry-After` in seconds.
 Reads continue. Triggers and composed operations follow the transaction that calls them.
 
