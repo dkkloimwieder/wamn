@@ -1,5 +1,6 @@
 import { createEffect, createSignal, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
+import { AlertDialog } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
 import { FormView, type FormDescription } from "@wfe/generator";
 import { StateBadge, createLoad, createServerPage, createWrite, Records } from "./records";
@@ -20,8 +21,10 @@ import {
 import { RecordPage, MissingPage, Page, RecordLink } from "./page";
 import { AccessTable, GrantMembership } from "./membership";
 import { errorMessage, value } from "./outcome";
+import { outcomeMessage } from "./host-client";
 import { ControlHome } from "./control-home";
 import { Roles, Role } from "./roles";
+import { createToggleJobs, type EnvironmentJob } from "./job-status";
 import { Environment } from "./env";
 import { envSegment } from "./address";
 import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
@@ -227,14 +230,66 @@ async function listProjectMembers(props: ScreenProps, current: () => boolean) {
   };
 }
 
+function jobNotStarted(envelope: unknown) {
+  const result: { env: string[]; completed: EnvironmentJob[] } = { env: [], completed: [] };
+  if (!envelope || typeof envelope !== "object" || !("detail" in envelope)) return result;
+  const { detail } = envelope;
+  if (!detail || typeof detail !== "object") return result;
+  if ("env" in detail && Array.isArray(detail.env)) {
+    result.env = detail.env.filter((name: unknown): name is string => typeof name === "string");
+  }
+  if (!("completed" in detail) || !Array.isArray(detail.completed)) return result;
+  result.completed = detail.completed.filter(
+    (item: unknown): item is EnvironmentJob =>
+      !!item &&
+      typeof item === "object" &&
+      "env" in item &&
+      typeof item.env === "string" &&
+      "job" in item &&
+      typeof item.job === "string",
+  );
+  return result;
+}
+
 function ProjectPage(props: ScreenProps): JSX.Element {
   const name = () => props.params.project!;
-  const load = createProjectLoad(props, async (current) => (await listProjectMembers(props, current)) !== undefined);
+  const [confirming, setConfirming] = createSignal(false);
+  const [writeError, setWriteError] = createSignal<string>();
+  const jobs = createToggleJobs(() => load.run(load.refresh));
+  const load = createProjectLoad(
+    props,
+    async (current) => (await listProjectMembers(props, current)) !== undefined,
+    () => {
+      jobs.start([]);
+      setConfirming(false);
+      setWriteError(undefined);
+    },
+  );
   const { state, missing, trouble } = load;
-  const { write, pending } = createWrite(load, load.refresh);
+  const { write, pending } = createWrite({ ...load, setTrouble: setWriteError }, load.refresh);
+  const toggle = (command: typeof project.activate | typeof project.deactivate) => {
+    const target = name();
+    const transport = props.transport;
+    void write(async () => {
+      const result = await command(transport, [{ project: target }]);
+      if (load.active() && name() === target) {
+        if (result.status === "completed") jobs.start(result.value.jobs);
+        else if (result.status === "refused" && result.code === "job_not_started") {
+          const { env, completed } = jobNotStarted(result.detail);
+          jobs.start(completed);
+          load.run(load.refresh);
+          if (env.length) {
+            return { ...result, text: `${outcomeMessage(result)} Environments without a Job: ${env.join(", ")}.` };
+          }
+        }
+      }
+      return result;
+    });
+  };
   return (
     <Show when={!missing()} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
+      <Show when={writeError()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <RecordPage
         title="Project details"
         fields={[
@@ -249,20 +304,38 @@ function ProjectPage(props: ScreenProps): JSX.Element {
             }
           >
             <Button
-              disabled={pending()}
-              onClick={() =>
-                void write(() =>
-                  (state() === "active" ? project.deactivate : project.activate)(props.transport, [
-                    { project: name() },
-                  ]),
-                )
-              }
+              disabled={pending() || jobs.running()}
+              onClick={() => (state() === "active" ? setConfirming(true) : toggle(project.activate))}
             >
               {state() === "active" ? "Deactivate project" : "Activate project"}
             </Button>
           </Show>
         }
-      />
+      >
+        <jobs.Jobs transport={props.transport} project={name()} />
+      </RecordPage>
+      <AlertDialog open={confirming()} onOpenChange={setConfirming}>
+        <AlertDialog.Portal>
+          <AlertDialog.Overlay />
+          <AlertDialog.Content>
+            <AlertDialog.Title>Deactivate project {name()}?</AlertDialog.Title>
+            <AlertDialog.Description>
+              In every environment, the apps and the change reader for this project stop. The hosts lose access to the
+              database. The database, event streams, installed releases and unfinished workflow runs stay. Select
+              Activate project to start the apps and the change reader again and restore database access.
+            </AlertDialog.Description>
+            <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+            <AlertDialog.Action
+              onClick={() => {
+                setConfirming(false);
+                toggle(project.deactivate);
+              }}
+            >
+              Deactivate project
+            </AlertDialog.Action>
+          </AlertDialog.Content>
+        </AlertDialog.Portal>
+      </AlertDialog>
     </Show>
   );
 }

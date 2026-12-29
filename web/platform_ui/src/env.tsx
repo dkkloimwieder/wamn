@@ -13,7 +13,7 @@ import {
   type EnvStatusResult,
 } from "./control-client";
 import { EnvironmentProjects } from "./env-projects";
-import { JobStatus } from "./job-status";
+import { createToggleJobs, JobStatus } from "./job-status";
 import { RecordPage, MissingPage } from "./page";
 import { DashboardPanel } from "@wfe/components/layout";
 import { EnvironmentTiles } from "./status-tiles";
@@ -274,11 +274,15 @@ export function Environment(
   const [documentMissing, setDocumentMissing] = createSignal(false);
   const [pending, setPending] = createSignal(false);
   const manageProjects = () => !props.table && props.holds(envRoutes.document.route.operation);
+  let generation = 0;
+  const jobs = createToggleJobs(() => run(refresh));
   const refresh = async () => {
+    const request = ++generation;
     const [listed, observed] = await Promise.all([
       envRoutes.list(props.transport, [{ project: config.project }]),
       envRoutes.status(props.transport, [config]),
     ]);
+    if (request !== generation) return;
     if (observed.status === "refused" && observed.code === "env_not_found") {
       if (active()) {
         setMissing(true);
@@ -298,11 +302,15 @@ export function Environment(
   };
   run(refresh);
   const toggle = async () => {
-    if (pending() || !state()) return;
+    if (pending() || jobs.running() || !state()) return;
     setPending(true);
     setTrouble(undefined);
     try {
-      value(await (state() === "active" ? envRoutes.deactivate : envRoutes.activate)(props.transport, [config]));
+      const result = value(
+        await (state() === "active" ? envRoutes.deactivate : envRoutes.activate)(props.transport, [config]),
+      );
+      if (!active()) return;
+      jobs.start([result]);
       await refresh();
     } catch (error) {
       if (active()) setTrouble(errorMessage(error));
@@ -330,12 +338,13 @@ export function Environment(
                 )
               }
             >
-              <Button disabled={pending()} onClick={() => void toggle()}>
+              <Button disabled={pending() || jobs.running()} onClick={() => void toggle()}>
                 {state() === "active" ? "Deactivate environment" : "Activate environment"}
               </Button>
             </Show>
           }
         >
+          <jobs.Jobs transport={props.transport} project={config.project} />
           <Show when={!missing()}>
             <EnvironmentTiles status={status()} />
           </Show>

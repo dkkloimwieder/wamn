@@ -1,5 +1,6 @@
-import { createSignal, onCleanup, untrack } from "solid-js";
-import { controlFields, operation, type OperationStatusResult } from "./control-client";
+import { createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { FieldError } from "@wfe/components/fields";
+import { controlFields, envRoutes, operation, type OperationStatusResult } from "./control-client";
 import { errorMessage, value } from "./outcome";
 import type { ScreenProps } from "./shell";
 
@@ -10,6 +11,7 @@ export function JobStatus(props: {
   transport: ScreenProps["transport"];
   target: { project: string; env: string };
   job: string;
+  showEnvironment?: boolean;
   status?: typeof operation.status;
   onDone: (error?: string, state?: OperationStatusResult["state"]) => void;
 }) {
@@ -33,7 +35,9 @@ export function JobStatus(props: {
   const poll = async () => {
     try {
       const next = value(
-        await (props.status ?? operation.status)(props.transport, [{ ...props.target, job }], { signal: controller.signal }),
+        await (props.status ?? operation.status)(props.transport, [{ ...props.target, job }], {
+          signal: controller.signal,
+        }),
       );
       if (controller.signal.aborted) return;
       setObserved(next);
@@ -48,7 +52,13 @@ export function JobStatus(props: {
   };
   void untrack(poll);
   return (
-    <div role="region" aria-label="Operation status">
+    <div
+      role="region"
+      aria-label={props.showEnvironment ? `Operation status for ${props.target.env}` : "Operation status"}
+    >
+      <Show when={props.showEnvironment}>
+        <p>Environment: {props.target.env}</p>
+      </Show>
       <p>Job: {observed().job}</p>
       <p role="status">
         {controlFields.operation.state.title}: {observed().state}
@@ -56,4 +66,53 @@ export function JobStatus(props: {
       <pre aria-label={controlFields.operation.log.title}>{observed().log}</pre>
     </div>
   );
+}
+
+export type EnvironmentJob = { env: string; job: string };
+
+export function createToggleJobs(onDone: () => void) {
+  const [jobs, setJobs] = createSignal<readonly EnvironmentJob[]>([]);
+  const [running, setRunning] = createSignal(false);
+  let remaining = 0;
+  const start = (submitted: readonly EnvironmentJob[]) => {
+    remaining = submitted.length;
+    setRunning(remaining > 0);
+    setJobs(submitted);
+  };
+  function Jobs(props: { transport: ScreenProps["transport"]; project: string }) {
+    return (
+      <For each={jobs()}>
+        {({ env, job }) => {
+          const [failure, setFailure] = createSignal<string>();
+          return (
+            <>
+              <JobStatus
+                transport={props.transport}
+                target={{ project: props.project, env }}
+                job={job}
+                showEnvironment
+                status={envRoutes.operationStatus}
+                onDone={(error, state) => {
+                  if (error) setFailure(error);
+                  else if (state === "failed") setFailure("The Job failed.");
+                  if (--remaining === 0) {
+                    setRunning(false);
+                    onDone();
+                  }
+                }}
+              />
+              <Show when={failure()}>
+                {(message) => (
+                  <FieldError role="alert">
+                    {env}: {message()}
+                  </FieldError>
+                )}
+              </Show>
+            </>
+          );
+        }}
+      </For>
+    );
+  }
+  return { start, running, Jobs };
 }
