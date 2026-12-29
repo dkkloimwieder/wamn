@@ -252,7 +252,10 @@ Org and project records have their own active flags.
 Org deactivation stops compute in every environment with applied projects before the org refuses new commands and logins.
 In that short time, requests can get 503, and a deploy can start hosts again. The command then reports the environment that still has compute.
 The org control pod stays up. Activation restores compute only in environments that remain active.
-An inactive project refuses admission while other projects in the same env can still serve.
+An inactive project refuses admission. Hosts lose its database logins and the worker pauses its CDC reader.
+Each application selects both the host group and its project label. No host advertises the inactive project's label, so its applications have no instances.
+Other active projects can still serve requests. If no active project remains in the environment, the worker removes the host group.
+The project keeps its database, streams, publication, replication slot, application releases and unfinished runs.
 Membership and grant records stay available for activation.
 
 ## Organization membership and administration

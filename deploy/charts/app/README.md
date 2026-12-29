@@ -8,7 +8,8 @@ The workload uses the HTTP Service DNS name as its Host binding.
 
 Each application release records its top package OCI digest in the WorkloadDaemonSet annotation `wamn.package-digest`.
 The annotation `wamn.release-revision` records the revision that rendered the live content.
-The WorkloadDaemonSet runs one instance of the application on each host pod.
+The WorkloadDaemonSet runs one instance on each host that matches `hostGroup` and the project label.
+Rust supplies the label key in `projectHostLabel` and its value in `projectHostLabelValue`.
 The operator compares only the template spec, so the route component configuration includes the content revision. Each release then replaces every instance.
 When Helm rolls back to a revision, it restores the saved manifest and its annotations.
 Status reports the content revision from the restored annotation.

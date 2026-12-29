@@ -133,7 +133,13 @@ fn run(
 ) -> anyhow::Result<(Output, Vec<Request>)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}", listener.local_addr()?);
-    let mut command = command(root, &url, arguments)?;
+    let mut command = if matches!(arguments.first().copied(), Some("project" | "env")) {
+        let mut command = control_command(root, &url);
+        command.args(arguments);
+        command
+    } else {
+        command(root, &url, arguments)?
+    };
     let token = fixture_session(session_org);
     let authorization = format!("Bearer {token}");
     command.env("WAMN_TOKEN", token);
@@ -347,5 +353,92 @@ fn schema_reset_confirmation_without_terminal() -> anyhow::Result<()> {
         )?;
         assert_refuses(command.args(confirmation), expected)?;
     }
+    Ok(())
+}
+
+#[test]
+fn activation_commands_wait_for_each_environment_and_report_failures() -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    for scope in ["env", "project"] {
+        for (verb, status) in [("activate", "active"), ("deactivate", "inactive")] {
+            let mut jobs = vec![json!({"env":"dev","job":"op-first"})];
+            let mut input = json!({"project":"apps"});
+            let mut answer = json!({"project":"apps","status":status});
+            let coordinate = if scope == "project" {
+                jobs.push(json!({"env":"prod","job":"op-second"}));
+                answer["jobs"] = json!(jobs);
+                "apps"
+            } else {
+                input["env"] = json!("dev");
+                answer["env"] = json!("dev");
+                answer["job"] = json!("op-first");
+                "acme/dev/apps"
+            };
+            let mut responses = vec![(200, json!({"value":answer}))];
+            let mut expected = Vec::new();
+            for (index, job) in jobs.iter().enumerate() {
+                let state = if verb == "deactivate" && index == 0 {
+                    "failed"
+                } else {
+                    "succeeded"
+                };
+                expected.push(json!({"env":job["env"],"job":job["job"],"state":state}));
+                responses.push((
+                    200,
+                    json!({"value":{"job":job["job"],"state":state,"log":""}}),
+                ));
+            }
+            let (output, requests) = run(
+                scratch.path(),
+                &[scope, verb, coordinate],
+                "acme",
+                responses,
+            )?;
+            assert_eq!(output.status.success(), verb == "activate");
+            if !output.status.success() {
+                assert!(std::str::from_utf8(&output.stderr)?.contains("dev"));
+            }
+            let (start, polls) = requests.split_first().context("activation request")?;
+            assert_eq!(start.path, format!("/wamn_control/{scope}/{verb}"));
+            assert_eq!(start.value, input);
+            let states = serde_json::Deserializer::from_slice(&output.stdout)
+                .into_iter::<Value>()
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(states, expected);
+            assert_eq!(polls.len(), jobs.len());
+            for (poll, job) in polls.iter().zip(jobs) {
+                assert_eq!(poll.method, "GET");
+                assert_eq!(
+                    poll.path.parse::<hyper::Uri>()?.path(),
+                    "/wamn_control/env/operation_status"
+                );
+                assert_eq!(
+                    poll.value,
+                    json!({"project":"apps","env":job["env"],"job":job["job"]})
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn job_not_started_refuses_without_polling_completed_jobs() -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let refusal = json!({"error":{"code":"job_not_started","detail":{
+        "env":["prod"],"completed":[{"env":"dev","job":"op-first"}]
+    }}});
+    let (output, requests) = run(
+        scratch.path(),
+        &["project", "deactivate", "apps"],
+        "acme",
+        vec![
+            (200, refusal),
+            (200, json!({"value":{"state":"succeeded","log":""}})),
+        ],
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 1);
+    assert!(std::str::from_utf8(&output.stderr)?.contains("job_not_started"));
     Ok(())
 }

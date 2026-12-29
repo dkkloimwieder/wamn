@@ -3,7 +3,7 @@ use crate::control_route::{ControlRoutes, EnvTarget, roles::execute};
 use crate::execution::Execution;
 use std::sync::atomic::Ordering;
 use wamn_app::app_config::{APP_CONFIG, AppConfig};
-use wamn_app::native_routes::{DeliveryError, Refusal};
+use wamn_app::native_routes::DeliveryError;
 use wamn_authentication::authorization::{Authorization, held_grants, principal_grants};
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_routes::{HostAttachment, HostOperation, HostRouteSet};
@@ -49,7 +49,7 @@ async fn app_delivery_returns_route_not_found_for_control_paths() {
 }
 
 impl Environments {
-    fn routes(&self) -> ControlRoutes<'_> {
+    pub(super) fn routes(&self) -> ControlRoutes<'_> {
         let handlers = &self.delivery.handlers;
         ControlRoutes {
             control: &handlers.control,

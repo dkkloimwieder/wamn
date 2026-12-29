@@ -243,6 +243,12 @@ pub(crate) fn answer(
     let [mut answer]: [Value; 1] =
         serde_json::from_slice(&body).context("control route answers one request element")?;
     if let Some(error) = answer.get("error") {
+        if error["code"] == "job_not_started" {
+            anyhow::bail!(
+                "{operation} refused: {error}. {}",
+                wamn_routes::host_wire::JOB_NOT_STARTED_TEXT
+            );
+        }
         if operation == "edge_device.create"
             && error["code"] == "not_found"
             && error["detail"]["field"] == "name"

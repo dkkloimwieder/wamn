@@ -15,9 +15,10 @@ use super::{AppliedProjectSettings, ReaderChart, render_project_values};
 use crate::env::{
     database::DatabaseConnection,
     document::{EnvDocument, EnvFile, EventRetention},
-    ensure::host_values,
+    ensure::{empty_host_values, host_values, read_host_projects},
     lifecycle,
-    refresh::{self, HostSizing, read_host_projects},
+    refresh::{self, HostSizing},
+    worker,
 };
 use crate::platform_env::{ConnectionBudgetError, HostCapacity};
 use crate::registry::{configuration, lifecycle_lock::LifecycleLock};
@@ -110,7 +111,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
         false,
     )
     .await?;
-    for project in selected {
+    for project in selected.apply {
         let refresh::Source::Selected(document, _) = project.source else {
             anyhow::bail!("unexpected unselected project");
         };
@@ -143,7 +144,10 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     }
 
     let mut refreshed = BTreeMap::new();
-    for project in refresh::active_projects(&lock, org, env, &settings, sizing).await? {
+    for project in refresh::active_projects(&lock, org, env, &settings, sizing)
+        .await?
+        .apply
+    {
         let refresh::Source::Saved(apps) = project.source else {
             anyhow::bail!("unexpected selection during refresh");
         };
@@ -165,7 +169,9 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     let ordinary =
         lifecycle::reserve_projects(&lock, selected, &settings, deployed, None, false, false)
             .await?;
-    assert!(matches!(ordinary.as_slice(), [project] if project.triple == selected[0].triple()));
+    assert!(
+        matches!(ordinary.apply.as_slice(), [project] if project.triple == selected[0].triple())
+    );
 
     let requested = HostCapacity {
         guest_pool_size: deployed.guest_pool_size + 1,
@@ -176,6 +182,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
             .await?;
     assert_eq!(
         resized
+            .apply
             .iter()
             .map(|p| &p.triple.project)
             .collect::<Vec<_>>(),
@@ -185,7 +192,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
             .map(|d| &d.settings.project)
             .collect::<Vec<_>>()
     );
-    for project in resized {
+    for project in resized.apply {
         assert_eq!(project.apply.sizing.deployed, deployed);
         assert_eq!(project.apply.sizing.requested, requested);
     }
@@ -203,7 +210,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     assert_eq!(
         saved
             .into_iter()
-            .map(|(project, _, _)| project)
+            .map(|saved| saved.project)
             .collect::<BTreeSet<_>>(),
         configured.into_keys().collect::<BTreeSet<_>>()
     );
@@ -276,6 +283,291 @@ fn unchanged_host_accepts_sufficient_database_memory() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn refresh_applies_only_projects_whose_reader_login_identity_allows() -> anyhow::Result<()> {
+    use wamn_identity::workload_identity;
+    use wamn_identity_protocol::nats::{SignUser, UserPurpose};
+    use wamn_test_infrastructure::database;
+
+    let system = database::system().await?;
+    let (capacity, documents) = unchanged_host_projects()?;
+    let inactive = &documents[0].settings;
+    let sibling = &documents[1].settings.project;
+    let (org, env) = (&inactive.org, &inactive.env);
+    crate::tests::create_projects(
+        &system,
+        org,
+        documents.iter().map(|doc| &doc.settings.project),
+    )
+    .await?;
+    let mut admin = system.admin().await?;
+    let worker = wamn_platform_install::provision_org::create_env_worker_login(
+        &mut admin, org, env, false, None,
+    )
+    .await?;
+    let url = system.login_url(worker.login.as_str(), &worker.password)?;
+    let lock = LifecycleLock::open(DatabaseConnection::Direct(url.as_str()), org, env).await?;
+    let settings = PostgresSettings {
+        image: "registry.example/postgres:current".into(),
+        backup: None,
+    };
+    let reserved =
+        lifecycle::reserve_projects(&lock, &documents, &settings, capacity, None, false, false)
+            .await?;
+    for project in reserved.apply {
+        let applied = project.apply.with_reader_key(String::new());
+        crate::env_sql_effects::save_project_applied(&lock, &project.triple, &applied).await?;
+    }
+    let mut transaction = provisioning_transaction(&mut admin).await?;
+    sqlx::query("UPDATE registry.project SET active=false WHERE org=$1 AND id=$2 RETURNING id")
+        .bind(org.as_str())
+        .bind(inactive.project.as_str())
+        .fetch_one(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+
+    let projects =
+        refresh::active_projects(&lock, org, env, &settings, HostSizing::deployed(capacity))
+            .await?;
+    lock.release().await;
+    assert!(projects.apply.iter().any(|p| &p.triple.project == sibling));
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let mapping = workload_identity::mapped_env(&mut observer, &name::env_key(org, env))
+        .await?
+        .expect("provisioned environment");
+    for project in projects.apply {
+        let Triple { org, env, project } = project.triple;
+        let active = workload_identity::project_active(&mut observer, &mapping, &project).await?;
+        let request = SignUser {
+            org,
+            env,
+            purpose: UserPurpose::Cdc { project },
+            public_key: String::new(),
+        };
+        assert!(workload_identity::user_allowed(
+            &mapping,
+            name::ENV_WORKER_ACCOUNT,
+            &request,
+            active,
+        ));
+    }
+    Ok(())
+}
+
+async fn set_project_active(
+    admin: &mut sqlx::PgConnection,
+    triple: &Triple,
+    active: bool,
+) -> anyhow::Result<()> {
+    let mut transaction = provisioning_transaction(admin).await?;
+    sqlx::query("UPDATE registry.project SET active=$3 WHERE org=$1 AND id=$2 RETURNING id")
+        .bind(triple.org.as_str())
+        .bind(triple.project.as_str())
+        .bind(active)
+        .fetch_one(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn project_worker(
+    system: &wamn_test_infrastructure::database::System,
+    documents: &[EnvDocument],
+) -> anyhow::Result<(LifecycleLock, PostgresSettings, sqlx::PgConnection)> {
+    let first = &documents[0].settings;
+    let (org, env) = (&first.org, &first.env);
+    crate::tests::create_projects(
+        system,
+        org,
+        documents.iter().map(|doc| &doc.settings.project),
+    )
+    .await?;
+    let mut admin = system.admin().await?;
+    let login = wamn_platform_install::provision_org::create_env_worker_login(
+        &mut admin, org, env, false, None,
+    )
+    .await?;
+    let url = system.login_url(login.login.as_str(), &login.password)?;
+    let lock = LifecycleLock::open(DatabaseConnection::Direct(url.as_str()), org, env).await?;
+    let settings = PostgresSettings {
+        image: "registry.example/postgres:current".into(),
+        backup: None,
+    };
+    Ok((lock, settings, admin))
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn worker_refuses_inactive_projects_before_reservation_and_operations() -> anyhow::Result<()>
+{
+    let system = wamn_test_infrastructure::database::system().await?;
+    let (_, documents) = unchanged_host_projects()?;
+    let first = documents[0].triple();
+    let second = documents[1].triple();
+    let (org, env) = (&first.org, &first.env);
+    let (lock, settings, mut admin) = project_worker(&system, &documents).await?;
+    let deployed = crate::env_sql_effects::host_capacity(&lock, org, env).await?;
+    set_project_active(&mut admin, &second, false).await?;
+    let refusal = crate::env_registry::check_project_activity(&second.project, false)
+        .unwrap_err()
+        .to_string();
+    worker::require_active_operation(&lock, &first).await?;
+    assert_eq!(
+        worker::require_active_operation(&lock, &second)
+            .await
+            .unwrap_err()
+            .to_string(),
+        refusal
+    );
+    let error =
+        lifecycle::reserve_projects(&lock, &documents, &settings, deployed, None, false, false)
+            .await
+            .err()
+            .expect("accepted inactive project");
+    assert_eq!(error.to_string(), refusal);
+    for triple in [&first, &second] {
+        assert!(
+            crate::registry::deployment::instance_suffix(&mut *lock.client().await, triple)
+                .await?
+                .is_none()
+        );
+    }
+
+    lock.release().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn inactive_projects_keep_pending_limits_and_leave_the_host_until_reactivation()
+-> anyhow::Result<()> {
+    let system = wamn_test_infrastructure::database::system().await?;
+    let (requested, documents) = unchanged_host_projects()?;
+    let first = documents[0].triple();
+    let second = documents[1].triple();
+    let (org, env) = (&first.org, &first.env);
+    let (lock, settings, mut admin) = project_worker(&system, &documents).await?;
+    let deployed = crate::env_sql_effects::host_capacity(&lock, org, env).await?;
+    let reserved =
+        lifecycle::reserve_projects(&lock, &documents, &settings, deployed, None, false, false)
+            .await?;
+    let mut client = lock.client().await;
+    let mut transaction = provisioning_transaction(&mut client).await?;
+    for document in &documents {
+        assert!(configuration::write(&mut transaction, &document.configuration()).await?);
+    }
+    transaction.commit().await?;
+    drop(client);
+    set_project_active(&mut admin, &second, false).await?;
+    // The host also filters configured projects that have no saved chart settings.
+    let (hosted, _) = read_host_projects(&lock, org, env, &[], None).await?;
+    assert!(hosted.keys().eq([first.project.as_str()]));
+    for project in reserved.apply {
+        let mut applied = project.apply.with_reader_key(String::new());
+        applied.pending_capacity = None;
+        crate::env_sql_effects::save_project_applied(&lock, &project.triple, &applied).await?;
+    }
+
+    let mut resized = lifecycle::reserve_projects(
+        &lock,
+        &documents[..1],
+        &settings,
+        requested,
+        None,
+        false,
+        false,
+    )
+    .await?;
+    assert!(matches!(resized.apply.as_slice(), [p] if p.triple == first));
+    let project = resized.apply.pop().unwrap();
+    let applied = project.apply.with_reader_key(String::new());
+    crate::env_sql_effects::save_project_applied(&lock, &project.triple, &applied).await?;
+    let [saved] = resized.stop.as_mut_slice() else {
+        anyhow::bail!("expected one paused project")
+    };
+    assert_eq!(saved.project, second.project);
+    refresh::save_pending_capacity(&lock, &second, &mut saved.applied, resized.sizing).await?;
+    // A flag change during the Job must leave the original stop decision in effect.
+    set_project_active(&mut admin, &second, true).await?;
+    let (hosted, _) = read_host_projects(&lock, org, env, &[saved.project.as_str()], None).await?;
+    assert!(hosted.keys().eq([first.project.as_str()]));
+    let mut client = lock.client().await;
+    let mut transaction = provisioning_transaction(&mut client).await?;
+    configuration::finish_project_applies(
+        &mut transaction,
+        org,
+        env,
+        requested,
+        std::slice::from_ref(&saved.project),
+    )
+    .await?;
+    transaction.commit().await?;
+    drop(client);
+    assert!(
+        crate::env_sql_effects::require_project_applied(&lock, &first)
+            .await?
+            .pending_capacity
+            .is_none()
+    );
+    assert_eq!(
+        crate::env_sql_effects::require_project_applied(&lock, &second)
+            .await?
+            .pending_capacity,
+        Some(requested)
+    );
+
+    set_project_active(&mut admin, &second, false).await?;
+    let sizing = HostSizing::deployed(requested);
+    for active in [true, false, true] {
+        let mut transaction = provisioning_transaction(&mut admin).await?;
+        sqlx::query("UPDATE registry.env SET active=$3 WHERE org=$1 AND env=$2 RETURNING env")
+            .bind(org.as_str())
+            .bind(env.as_str())
+            .bind(active)
+            .fetch_one(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        assert_eq!(
+            crate::env_sql_effects::env_active(&lock, org, env).await?,
+            active
+        );
+        if active {
+            let projects = refresh::active_projects(&lock, org, env, &settings, sizing).await?;
+            assert!(matches!(projects.apply.as_slice(), [p] if p.triple == first));
+            assert!(matches!(projects.stop.as_slice(), [p] if p.project == second.project));
+            let (hosted, _) = read_host_projects(&lock, org, env, &[], None).await?;
+            assert!(hosted.keys().eq([first.project.as_str()]));
+        } else {
+            let saved = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+            assert!(saved.iter().any(|p| p.project == first.project));
+            assert!(saved.iter().any(|p| p.project == second.project));
+        }
+    }
+    set_project_active(&mut admin, &first, false).await?;
+    let projects = refresh::active_projects(&lock, org, env, &settings, sizing).await?;
+    assert!(projects.apply.is_empty());
+    let (hosted, _) = read_host_projects(&lock, org, env, &[], None).await?;
+    let values = empty_host_values(org, env, &hosted).expect("all projects are inactive");
+    let objects = template_chart(
+        "env",
+        &name::env_host_name(org, env),
+        &name::env_key(org, env),
+        &values,
+    )?;
+    assert!(!objects.iter().any(|object| object["kind"] == "Deployment"));
+
+    set_project_active(&mut admin, &second, true).await?;
+    let projects = refresh::active_projects(&lock, org, env, &settings, sizing).await?;
+    assert!(
+        matches!(projects.apply.as_slice(), [p] if p.triple == second && p.apply.pending_capacity == Some(requested))
+    );
+    let (hosted, _) = read_host_projects(&lock, org, env, &[], None).await?;
+    assert!(hosted.keys().eq([second.project.as_str()]));
+    lock.release().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn retry_refuses_pending_project_after_interrupted_host_reduction() -> anyhow::Result<()> {
     let system = wamn_test_infrastructure::database::system().await?;
     let (requested, mut documents) = unchanged_host_projects()?;
@@ -340,7 +632,12 @@ async fn retry_refuses_pending_project_after_interrupted_host_reduction() -> any
         false,
     )
     .await?;
-    let applied = projects.pop().unwrap().apply.with_reader_key(String::new());
+    let applied = projects
+        .apply
+        .pop()
+        .unwrap()
+        .apply
+        .with_reader_key(String::new());
     crate::env_sql_effects::save_project_applied(&lock, &triple, &applied).await?;
 
     let result = lifecycle::reserve_projects(
@@ -481,8 +778,9 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
     assert!(message.contains("database memory 256Mi"), "{message}");
 
     let (configured_projects, configured_drain) =
-        read_host_projects(&lock, org, env, Some(drain_bound_seconds)).await?;
-    let (refreshed_projects, refreshed_drain) = read_host_projects(&lock, org, env, None).await?;
+        read_host_projects(&lock, org, env, &[], Some(drain_bound_seconds)).await?;
+    let (refreshed_projects, refreshed_drain) =
+        read_host_projects(&lock, org, env, &[], None).await?;
     lock.release().await;
     let render_host = |drain_bound_seconds, capacity, projects: &Map<String, Value>| {
         host_values(

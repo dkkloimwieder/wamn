@@ -19,8 +19,35 @@ pub enum Command {
         env: PathBuf,
     },
     Apply(Apply),
+    Activate(EnvTarget),
+    Deactivate(EnvTarget),
     DeactivateProject(DeactivateProject),
 }
+
+#[derive(Debug, Args)]
+pub struct EnvTarget {
+    #[arg(value_name = "ORG/ENV/PROJECT", value_parser = parse_coordinate)]
+    coordinate: Triple,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommand {
+    Activate { project: ProjectId },
+    Deactivate { project: ProjectId },
+}
+
+impl ProjectCommand {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let (operation, project) = match self {
+            Self::Activate { project } => ("project.activate", project),
+            Self::Deactivate { project } => ("project.deactivate", project),
+        };
+        ControlHost::from_env(None)?
+            .change_status(operation, &project, None)
+            .await
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct Apply {
     /// The target environment file.
@@ -93,6 +120,17 @@ pub async fn run(command: Command, registry_auth_file: Option<&Path>) -> anyhow:
                 triple,
                 json!({"document":document,"app":args.app}),
             )
+        }
+        Command::Activate(ref target) | Command::Deactivate(ref target) => {
+            let operation = if matches!(command, Command::Activate(_)) {
+                "env.activate"
+            } else {
+                "env.deactivate"
+            };
+            let triple = &target.coordinate;
+            return ControlHost::for_org_from_env(&triple.org)?
+                .change_status(operation, &triple.project, Some(&triple.env))
+                .await;
         }
         Command::DeactivateProject(args) => {
             if args.data {

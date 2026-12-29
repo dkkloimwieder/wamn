@@ -184,10 +184,10 @@ All ten role routes require `ProjectAdmin` authority. Each request includes `pro
 | `wamn-control:member/revoke@0.10.0` | Takes `project`, `env` and `principal_id`, and removes the membership of that environment. It refuses while org or project administration covers the membership. |
 | `wamn-control:project-admin/grant@0.10.0` | Takes `project`, `env` and `principal_id`. Grants `project-admin` to an active member in that environment. Returns `principal_id`, `project`, `env` and `project_admin` (`true`). |
 | `wamn-control:project-admin/revoke@0.10.0` | Takes `project`, `env` and `principal_id`. Removes only that grant. Memberships stay. Control refuses the request if the user holds `org-admin`. Returns `principal_id`, `project`, `env` and `project_admin` (`false`). |
-| `wamn-control:env/activate@0.10.0` | Takes `project` and `env`, and makes the environment active. Answers `project`, `env` and `status`. |
-| `wamn-control:env/deactivate@0.10.0` | Takes `project` and `env`, and makes the environment inactive. Answers `project`, `env` and `status`. |
-| `wamn-control:project/activate@0.10.0` | Takes `project` and sets its active flag. Answers `project` and `status`. |
-| `wamn-control:project/deactivate@0.10.0` | Takes `project` and clears its active flag. Answers `project` and `status`. |
+| `wamn-control:env/activate@0.10.0` | Takes `project` and `env`, and makes the environment active. Answers `project`, `env`, `status` and `job`. |
+| `wamn-control:env/deactivate@0.10.0` | Takes `project` and `env`, and makes the environment inactive. Answers `project`, `env`, `status` and `job`. |
+| `wamn-control:project/activate@0.10.0` | Takes `project` and sets its active flag. Answers `project`, `status` and `jobs`. |
+| `wamn-control:project/deactivate@0.10.0` | Takes `project` and clears its active flag. Answers `project`, `status` and `jobs`. |
 
 The [connection summary](../../crates/routes/src/host_wire.rs) from `connection.copy` identifies the destination with `id`, `name`, `org`, `project` and `env`.
 It includes `integration_type`, `auth_type`, `external_system_id`, `target_id`, `authority`, `active_generation`, `service_principal_id`, `status` and `parameters`.
@@ -295,6 +295,9 @@ Control rejects a missing or invalid `env`. For `connection.copy`, control check
 Membership and project admin changes require administration in the environment of the grant.
 
 For `env.list`, `integration_type.list` and `member.list` without `env`, a project admin must administer at least one environment of the named project.
+For an inactive project, `env.list` returns 200 to an org admin.
+The org admin's list is empty today.
+For the same project, `env.list` returns 403 with `permission-denied` to a project admin.
 With `env`, `member.list` requires administration in that environment.
 For `user.list` and `user.access`, one environment of any project in the org suffices.
 
@@ -322,11 +325,17 @@ Control commits and releases its writer before it contacts identity or a project
 One query reads both flags and the org version together. A project environment is active only if both flags are true.
 Control writes the result to `platform.env` only if the row is absent or the version is newer.
 If a copy fails, the route returns `app_write_incomplete`. The system change stays committed.
+Each entry in `jobs` names the environment in `env` and its compute Job in `job`. The list can be empty.
+If a project status route returns `job_not_started`, `detail.env` lists the environments where submission failed.
+`detail.completed` lists the Jobs that started. They can still be running.
+`env.operation_status` takes `project`, `env` and `job`.
+An org admin can use `env.operation_status` and `project_env.deactivate` even when the project is inactive.
+A project admin can use both routes only for an active project in an environment they administer.
 The maintenance pass repairs missing or stale copies one database at a time. Identity retries unpublished revocations.
 There is no fixed delay for status changes. The host caches an active answer for `revocation_seconds`.
 A read that started before the write can cache the old answer after the write.
 If control admits a connection administration request before a grant revoke or project deactivation commits, the request can finish.
-Data, membership and role rows do not change with the status, and CDC stays attached.
+Status changes preserve data, memberships and roles. Deactivation pauses the CDC reader.
 Control calls identity over HTTPS with a projected service account token for the `wamn-identity` audience.
 `user.create` and `user.invite` call `POST /users` before writing the membership.
 `user.invite` also writes the requested grants. Control calls `POST /invitations` only when the user has no password.
@@ -1679,6 +1688,14 @@ An edge that dials just before the Service withdraws a draining host can still s
 Endpoint withdrawal must reach every edge node early enough that withdrawal time plus renewal time fits within the host drain delay.
 The defaults allow two seconds for withdrawal.
 If a kept connection closes, the edge retries a request only if Hyper still holds the whole unsent request.
+
+When the edge needs a new application connection, it always dials first. It sends the request only once, after the dial succeeds.
+If the edge finds no address for the application Service in the EndpointSlices, each dial timeout counts toward the three tries.
+After three such timeouts, about five seconds, the caller gets HTTP 502. An application of a stopped project gives this answer.
+If an address remains, or before the first EndpointSlice list arrives, the edge retries dial timeouts for up to 60 seconds.
+At that limit, the caller gets HTTP 504.
+The wasmCloud operator can keep a lost host's address in an EndpointSlice until it detects the loss.
+The longer retry period lets the replacement host answer.
 
 Queue shutdown bounds its current turn and auxiliary cleanup.
 A turn beyond the budget retains the existing durable lease for recovery.

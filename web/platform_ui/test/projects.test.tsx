@@ -514,6 +514,98 @@ describe("Project member", () => {
 });
 
 describe("project state action", () => {
+  function setup(partial = false) {
+    const jobs = [
+      { env: "dev", job: "stop-dev" },
+      { env: "prod", job: "stop-prod" },
+    ];
+    const states = new Map(jobs.map(({ env }) => [env, "running"]));
+    const writes: string[] = [];
+    const reads: unknown[] = [];
+    let active = true;
+    let lists = 0;
+    renderControl("projects/widgets", controlSections, async (url, init) => {
+      const address = new URL(String(url), "http://fixture");
+      const path = address.pathname;
+      if (path.endsWith("/project/deactivate")) {
+        writes.push(path);
+        active = false;
+        if (partial) {
+          const error = { code: "job_not_started", detail: { env: ["prod"], completed: [jobs[0]] } };
+          return new Response(JSON.stringify({ error }), { status: 400 });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              request_id: JSON.parse(String(init?.body))[0].request_id,
+              value: { project: "widgets", status: "inactive", jobs },
+            },
+          ]),
+        );
+      }
+      if (path.endsWith("/env/operation_status")) {
+        const params = Object.fromEntries([...address.searchParams].map(([key, value]) => [key, JSON.parse(value)]));
+        reads.push(params);
+        return new Response(JSON.stringify([{ value: { job: params.job, state: states.get(params.env), log: "" } }]));
+      }
+      if (path.endsWith("/project/list")) {
+        lists++;
+        return new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", active }] } }]));
+      }
+      return new Response(JSON.stringify([{ value: path.endsWith("/env/list") ? { envs: [] } : { members: [] } }]));
+    });
+    return { jobs, states, writes, reads, lists: () => lists };
+  }
+
+  async function confirmDeactivate() {
+    fireEvent.click(await screen.findByRole("button", { name: "Deactivate project" }));
+    return within(await screen.findByRole("alertdialog"));
+  }
+
+  it("explains what stops and stays and sends nothing on cancel", async () => {
+    const data = setup();
+    const dialog = await confirmDeactivate();
+    expect(dialog.getByText(/In every environment/).textContent).toMatch(
+      /apps and the change reader .*stop.*hosts lose access to the database.*database, event streams, installed releases and unfinished workflow runs stay.*Activate project/,
+    );
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(data.writes).toEqual([]);
+  });
+
+  it("tracks both project Jobs and names the environment of a failed Job", async () => {
+    const data = setup();
+    const dialog = await confirmDeactivate();
+    fireEvent.click(dialog.getByRole("button", { name: "Deactivate project" }));
+    await screen.findByRole("button", { name: "Activate project" });
+    const status = (env: string) =>
+      within(screen.getByRole("region", { name: `Operation status for ${env}` })).getByRole("status").textContent;
+    for (const job of data.jobs) {
+      await waitFor(() => expect(status(job.env)).toContain("running"));
+      expect(data.reads).toContainEqual({ project: "widgets", ...job });
+    }
+    const reads = data.lists();
+    data.states.set("dev", "failed");
+    await waitFor(() => expect(status("dev")).toContain("failed"), { timeout: 3000 });
+    expect(screen.getByRole("alert").textContent).toContain("dev");
+    expect(status("prod")).toContain("running");
+    data.states.set("prod", "succeeded");
+    await waitFor(() => expect(status("prod")).toContain("succeeded"), { timeout: 3000 });
+    await waitFor(() => expect(data.lists()).toBeGreaterThan(reads));
+    expect(status("dev")).toContain("failed");
+  });
+
+  it("shows the refusal and tracks the Jobs that started", async () => {
+    const data = setup(true);
+    data.states.set("dev", "succeeded");
+    const dialog = await confirmDeactivate();
+    fireEvent.click(dialog.getByRole("button", { name: "Deactivate project" }));
+    const job = within(await screen.findByRole("region", { name: "Operation status for dev" }));
+    await waitFor(() => expect(job.getByRole("status").textContent).toContain("succeeded"));
+    expect(screen.getByRole("alert").textContent).toContain("prod");
+    expect(screen.queryByRole("region", { name: "Operation status for prod" })).toBeNull();
+  });
+
   it.each(["active", "inactive"] as const)(
     "shows only the action for %s and refreshes after writing",
     async (initial) => {
@@ -530,7 +622,9 @@ describe("project state action", () => {
           }
           state = state === "active" ? "inactive" : "active";
           return new Response(
-            JSON.stringify([{ request_id: body[0].request_id, value: { project: "widgets", status: state } }]),
+            JSON.stringify([
+              { request_id: body[0].request_id, value: { project: "widgets", status: state, jobs: [] } },
+            ]),
           );
         }
         const value = path.includes("/project/list")
@@ -546,6 +640,10 @@ describe("project state action", () => {
       await screen.findByRole("button", { name: action });
       expect(screen.queryByRole("button", { name: next })).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: action }));
+      if (initial === "active") {
+        const dialog = within(await screen.findByRole("alertdialog"));
+        fireEvent.click(dialog.getByRole("button", { name: action }));
+      }
       await screen.findByRole("button", { name: next });
       expect(screen.queryByRole("button", { name: action })).toBeNull();
       {

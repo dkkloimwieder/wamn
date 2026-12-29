@@ -15,8 +15,8 @@ use crate::env::document::Database;
 
 mod document;
 
-pub(crate) use document::active_applied;
 pub use document::{ActiveTargetError, read_document};
+pub(crate) use document::{StoredProject, active_applied};
 
 /// Settings shared by applied configuration and deploy input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,20 +440,23 @@ pub(crate) async fn write_env(
     .map(|_: i32| ())
 }
 
-/// Commit project success with the environment settings or refresh digest.
+/// Keep pending limits for projects that the Job paused.
 pub(crate) async fn finish_project_applies(
     connection: &mut sqlx::PgConnection,
     org: &OrgId,
     env: &EnvName,
     capacity: crate::platform_env::HostCapacity,
+    stopped: &[ProjectId],
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE registry.project_env SET applied = applied - 'pending_capacity'
-         WHERE org=$1 AND env=$2 AND active AND applied->'pending_capacity'=$3",
+         WHERE org=$1 AND env=$2 AND active AND applied->'pending_capacity'=$3
+         AND project <> ALL($4::text[])",
     )
     .bind(org.as_str())
     .bind(env.as_str())
     .bind(sqlx::types::Json(capacity))
+    .bind(stopped.iter().map(ProjectId::as_str).collect::<Vec<_>>())
     .execute(connection)
     .await?;
     Ok(())

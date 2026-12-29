@@ -7,6 +7,51 @@ use wamn_platform_install::release_chart::{self, ImageSet, bundle};
 
 use super::{Binding, EnvDocument, release_values, workload_images};
 
+#[test]
+#[ignore = "requires: bin:helm"]
+fn workload_selects_host_group_and_project() -> anyhow::Result<()> {
+    use wamn_registry::name;
+
+    let chart = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/app");
+    let document = EnvDocument::from_json(
+        br#"{"org":"acme","project":"orders","env":"dev","target":"cloud",
+             "revocation_seconds":30,"apps":{"shop":{}}}"#,
+    )?;
+    let app = document.apps.first_key_value().unwrap().0;
+    let mut values = release_values(
+        &document,
+        "acme--dev",
+        app,
+        &BTreeMap::new(),
+        &bytes_sha256(b"package"),
+        &[],
+        &wamn_registry::integration_artifact_base("platform.example/shared"),
+        &wamn_registry::org_artifact_bases("org.example/artifacts").1,
+    )?;
+    values["platform"]["roles"]["ingress"]["image"] = json!("registry.example/ingress");
+    values["platform"]["workflow"]["image"] = json!("registry.example/workflow");
+    values["workloadNetwork"]["hostHttpPort"] = json!(wamn_registry::configuration::HOST_HTTP_PORT);
+    let settings = &document.settings;
+    let objects = wamn_test_infrastructure::helm::template(
+        &json!({
+            "chart": chart, "version": release_chart::chart_version(&chart)?,
+            "name": wamn_registry::resource_names::app_release_name(
+                &settings.org, &settings.project, &settings.env, app
+            ),
+            "namespace": values["namespace"], "values": values,
+        }),
+        &["templates/workloads.yaml"],
+    )?;
+    assert_eq!(
+        objects[0]["spec"]["template"]["spec"]["hostSelector"],
+        json!({
+            "hostgroup": name::env_host_name(&settings.org, &settings.env),
+            (name::project_host_label(&settings.project)): name::PROJECT_HOST_LABEL_VALUE,
+        })
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
     let org_origin = "org.example/artifacts";

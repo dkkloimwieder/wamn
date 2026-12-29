@@ -25,6 +25,11 @@ pub enum DeclaredRefusal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed: Option<Value>,
     },
+    JobNotStarted {
+        #[schemars(with = "Vec<String>")]
+        env: Vec<wamn_registry::EnvName>,
+        completed: Vec<super::EnvJob>,
+    },
     ApplyInProgress {},
     BindingRefused {
         field: Value,

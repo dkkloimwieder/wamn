@@ -1,7 +1,7 @@
-//! Apply the pinned platform bundle to an environment's existing projects and host.
+//! Apply active projects and the host, then pause readers of inactive projects.
 
 use anyhow::Context as _;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{cell::Cell, collections::BTreeSet};
 use wamn_kubernetes::deployment_components::PostgresSettings;
 use wamn_platform_install::{
@@ -26,7 +26,7 @@ use crate::{
     env_sql_effects,
     platform_env::HostCapacity,
     registry::{
-        configuration::{self, AppliedProjectSettings},
+        configuration::{self, AppliedProjectSettings, StoredProject},
         lifecycle_lock::LifecycleLock,
     },
 };
@@ -140,14 +140,21 @@ pub(super) async fn run(
                 let projects =
                     active_projects(lock, org, env, &settings, HostSizing::deployed(capacity))
                         .await?;
-                apply(platform, lock, org, env, None, capacity, projects).await?;
-                Some((capacity, digests))
+                let stopped = apply(platform, lock, org, env, None, projects).await?;
+                Some((capacity, digests, stopped))
             };
 
             let mut connection = wamn_postgres::connect(&platform.system_transaction_url).await?;
             let mut transaction = provisioning_transaction(&mut connection).await?;
-            if let Some((capacity, digests)) = applied {
-                configuration::finish_project_applies(&mut transaction, org, env, capacity).await?;
+            if let Some((capacity, digests, stopped)) = applied {
+                configuration::finish_project_applies(
+                    &mut transaction,
+                    org,
+                    env,
+                    capacity,
+                    &stopped,
+                )
+                .await?;
                 if digests.is_some() {
                     record_applied_bundle(&mut transaction, org, env, digests).await?;
                 }
@@ -215,47 +222,66 @@ async fn stop_compute(
     org: &OrgId,
     env: &EnvName,
 ) -> anyhow::Result<()> {
-    let active = configuration::active_applied(&mut *lock.client().await, org, env).await?;
-    if active.is_empty() {
+    let saved = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+    if saved.is_empty() {
         return Ok(());
     }
     super::runtime::resolve_platform(platform).await?;
     let capacity = env_sql_effects::host_capacity(lock, org, env).await?;
-    let (projects, drain) = read_host_projects(lock, org, env, None).await?;
+    let (projects, drain) = resources::read_host_projects(lock, org, env, &[], None).await?;
     let values =
         resources::render_host_values(platform, org, env, &projects, drain, capacity, true).await?;
     super::release::upgrade_host(platform, org, env, &values).await?;
     resources::wait_for_hosts(platform, &name::env_host_name(org, env), |_| true).await?;
 
-    for (project, instance, mut applied) in active {
-        let triple = Triple::new(org.clone(), env.clone(), project);
-        let connection = connection_for(&triple, &instance, &platform.cluster.namespace);
-        super::operation::publication_selection(
+    for project in saved {
+        let triple = Triple::new(org.clone(), env.clone(), project.project);
+        pause_reader(
             platform,
-            &connection,
-            &name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance),
-            &mut applied.schemas,
-            &mut applied.tables,
-            false,
+            lock,
+            &triple,
+            &project.instance_suffix,
+            project.applied,
+            capacity,
         )
         .await?;
-        let apps = env_sql_effects::app_names(lock, &triple).await?;
-        let mut values = chart_values::project_values(
-            platform,
-            &triple,
-            &instance,
-            &connection,
-            &applied,
-            capacity,
-            apps.iter(),
-        )?;
-        values["cdcReader"]["pause"] = true.into();
-        let release = ProjectRelease::new(platform, &triple, &connection, capacity)?;
-        super::release::reconcile_publication(platform, &triple, &instance, &connection, &applied)
-            .await?;
-        release.pause_reader(&values).await?;
     }
     Ok(())
+}
+
+async fn pause_reader(
+    platform: &Platform,
+    lock: &LifecycleLock,
+    triple: &Triple,
+    instance: &InstanceSuffix,
+    mut applied: AppliedProjectSettings,
+    capacity: HostCapacity,
+) -> anyhow::Result<()> {
+    let connection = connection_for(triple, instance, &platform.cluster.namespace);
+    super::operation::publication_selection(
+        platform,
+        &connection,
+        &name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance),
+        &mut applied.schemas,
+        &mut applied.tables,
+        false,
+    )
+    .await?;
+    let apps = env_sql_effects::app_names(lock, triple).await?;
+    let mut values = chart_values::project_values(
+        platform,
+        triple,
+        instance,
+        &connection,
+        &applied,
+        capacity,
+        apps.iter(),
+    )?;
+    values["cdcReader"]["pause"] = true.into();
+    let release = ProjectRelease::new(platform, triple, &connection, capacity)?;
+    super::release::reconcile_publication(platform, triple, instance, &connection, &applied)
+        .await?;
+    release.pause_reader(&values).await
 }
 
 pub(super) async fn configure_broker(
@@ -268,7 +294,11 @@ pub(super) async fn configure_broker(
     broker::configure(platform, org, env, count).await
 }
 
-pub(super) type SavedProject = (ProjectId, InstanceSuffix, AppliedProjectSettings);
+pub(super) struct Projects<'a> {
+    pub apply: Vec<Project<'a>>,
+    pub stop: Vec<StoredProject>,
+    pub sizing: HostSizing,
+}
 
 pub(super) struct Project<'a> {
     pub triple: Triple,
@@ -288,10 +318,10 @@ pub(super) async fn active_projects<'a>(
     env: &EnvName,
     settings: &'a PostgresSettings,
     sizing: HostSizing,
-) -> anyhow::Result<Vec<Project<'a>>> {
-    let active = configuration::active_applied(&mut *lock.client().await, org, env).await?;
-    lifecycle::check_project_memory(&[], &active, sizing.requested)?;
-    read_projects(lock, org, env, settings, sizing, std::iter::empty(), active).await
+) -> anyhow::Result<Projects<'a>> {
+    let saved = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+    lifecycle::check_project_memory(&[], saved.iter().filter(|p| p.active), sizing.requested)?;
+    read_projects(lock, org, env, settings, sizing, std::iter::empty(), saved).await
 }
 
 pub(super) async fn read_projects<'a>(
@@ -301,8 +331,8 @@ pub(super) async fn read_projects<'a>(
     settings: &'a PostgresSettings,
     sizing: HostSizing,
     selected: impl ExactSizeIterator<Item = (&'a EnvDocument, InstanceSuffix, Option<&'a AppName>)>,
-    unselected: Vec<SavedProject>,
-) -> anyhow::Result<Vec<Project<'a>>> {
+    unselected: Vec<StoredProject>,
+) -> anyhow::Result<Projects<'a>> {
     let mut projects = Vec::with_capacity(selected.len() + unselected.len());
     for (document, instance, app) in selected {
         let triple = document.triple();
@@ -315,7 +345,18 @@ pub(super) async fn read_projects<'a>(
             source: Source::Selected(document, app),
         });
     }
-    for (project, instance, applied) in unselected {
+    let mut stop = Vec::new();
+    for saved in unselected {
+        if !saved.active {
+            stop.push(saved);
+            continue;
+        }
+        let StoredProject {
+            project,
+            instance_suffix: instance,
+            applied,
+            ..
+        } = saved;
         let triple = Triple::new(org.clone(), env.clone(), project);
         let apps = env_sql_effects::app_names(lock, &triple).await?;
         projects.push(Project {
@@ -333,7 +374,11 @@ pub(super) async fn read_projects<'a>(
             source: Source::Saved(apps),
         });
     }
-    Ok(projects)
+    Ok(Projects {
+        apply: projects,
+        stop,
+        sizing,
+    })
 }
 
 pub(super) async fn apply(
@@ -342,15 +387,15 @@ pub(super) async fn apply(
     org: &OrgId,
     env: &EnvName,
     drain_bound_seconds: Option<i32>,
-    capacity: HostCapacity,
-    projects: Vec<Project<'_>>,
-) -> anyhow::Result<()> {
+    projects: Projects<'_>,
+) -> anyhow::Result<Vec<ProjectId>> {
+    let capacity = projects.sizing.requested;
     for Project {
         triple,
         instance,
         apply,
         source,
-    } in projects
+    } in projects.apply
     {
         let connection = connection_for(&triple, &instance, &platform.cluster.namespace);
         let release = ProjectRelease::new(platform, &triple, &connection, capacity)?;
@@ -379,28 +424,52 @@ pub(super) async fn apply(
             }
         }
     }
-    let (projects, drain_bound_seconds) =
-        read_host_projects(lock, org, env, drain_bound_seconds).await?;
+    // A later activation cannot restore host access while this Job pauses the reader.
+    let excluded: Vec<_> = projects.stop.iter().map(|p| p.project.as_str()).collect();
+    let (hosted, drain_bound_seconds) =
+        resources::read_host_projects(lock, org, env, &excluded, drain_bound_seconds).await?;
     let values = resources::render_host_values(
         platform,
         org,
         env,
-        &projects,
+        &hosted,
         drain_bound_seconds,
         capacity,
         false,
     )
     .await?;
-    super::release::upgrade_host(platform, org, env, &values).await
+    super::release::upgrade_host(platform, org, env, &values).await?;
+    let mut stopped = Vec::with_capacity(projects.stop.len());
+    for mut saved in projects.stop {
+        let triple = Triple::new(org.clone(), env.clone(), saved.project);
+        resources::wait_for_unmount(platform, lock, &triple).await?;
+        save_pending_capacity(lock, &triple, &mut saved.applied, projects.sizing).await?;
+        pause_reader(
+            platform,
+            lock,
+            &triple,
+            &saved.instance_suffix,
+            saved.applied,
+            capacity,
+        )
+        .await?;
+        stopped.push(triple.project);
+    }
+    Ok(stopped)
 }
 
-pub(super) async fn read_host_projects(
+// A later activation must wait for the limits even if this upgrade is interrupted.
+pub(super) async fn save_pending_capacity(
     lock: &LifecycleLock,
-    org: &OrgId,
-    env: &EnvName,
-    drain_bound_seconds: Option<i32>,
-) -> anyhow::Result<(Map<String, Value>, i32)> {
-    resources::read_host_projects(lock, org, env, None, drain_bound_seconds).await
+    triple: &Triple,
+    applied: &mut AppliedProjectSettings,
+    sizing: HostSizing,
+) -> anyhow::Result<()> {
+    if sizing.changed() {
+        applied.pending_capacity = Some(sizing.requested);
+        env_sql_effects::save_project_applied(lock, triple, applied).await?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

@@ -37,18 +37,23 @@ const projectDocument: EnvironmentDocument = {
 
 function fixture(initial: "active" | "inactive" = "active", digest: string | null = "sha256:release", refuse = false) {
   let state = initial;
+  const job = "toggle-dev";
+  const operation = { job, state: "running", log: "" };
   const calls: string[] = [];
   const writes: unknown[] = [];
   const fetch: typeof globalThis.fetch = async (url, init) => {
     const path = String(url);
     calls.push(path);
+    if (path.includes("/env/operation_status")) return new Response(JSON.stringify([{ value: operation }]));
     if (path.endsWith("/env/activate") || path.endsWith("/env/deactivate")) {
       const body = JSON.parse(String(init?.body));
       writes.push(body[0].value);
       if (refuse) return new Response("write failed", { status: 503 });
       state = path.endsWith("/env/activate") ? "active" : "inactive";
       return new Response(
-        JSON.stringify([{ request_id: body[0].request_id, value: { project: "widgets", env: "dev", status: state } }]),
+        JSON.stringify([
+          { request_id: body[0].request_id, value: { project: "widgets", env: "dev", status: state, job } },
+        ]),
       );
     }
     const value = path.includes("/member/list")
@@ -85,7 +90,7 @@ function fixture(initial: "active" | "inactive" = "active", digest: string | nul
             : undefined;
     return new Response(JSON.stringify([{ value }]));
   };
-  return { fetch, calls, writes };
+  return { fetch, calls, writes, operation };
 }
 
 function mount(data: ReturnType<typeof fixture>, orgAdmin = true) {
@@ -209,6 +214,26 @@ describe("Environment", () => {
         expect(observed).toHaveProperty(["0", "env"], "dev");
       }
       expect(data.calls.filter((path) => path.includes("/env/list"))).toHaveLength(reads + 1);
+    },
+  );
+
+  it.each(["failed", "succeeded"])(
+    "keeps the environment toggle disabled until its Job ends as %s",
+    async (terminal) => {
+      const data = fixture();
+      mount(data);
+      fireEvent.click(await screen.findByRole("button", { name: "Deactivate environment" }));
+      const toggle = await screen.findByRole("button", { name: "Activate environment" });
+      const job = within(await screen.findByRole("region", { name: "Operation status for dev" }));
+      await waitFor(() => expect(job.getByRole("status").textContent).toContain("running"));
+      expect(toggle.hasAttribute("disabled")).toBe(true);
+      const reads = () => data.calls.filter((path) => path.includes("/env/list")).length;
+      const before = reads();
+      data.operation.state = terminal;
+      await waitFor(() => expect(job.getByRole("status").textContent).toContain(terminal), { timeout: 3000 });
+      await waitFor(() => expect(reads()).toBeGreaterThan(before));
+      expect(screen.getByRole("button", { name: "Activate environment" }).hasAttribute("disabled")).toBe(false);
+      if (terminal === "failed") expect(screen.getByRole("alert").textContent).toContain("dev");
     },
   );
 

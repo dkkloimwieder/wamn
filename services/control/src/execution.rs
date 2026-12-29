@@ -79,9 +79,13 @@ impl Execution<'_> {
             HostRouteAuthority::OrgAdmin => None,
             _ => unreachable!("execution requires org or project administration"),
         };
-        let admission = match &target {
-            Some(target) => Admission::Envs(&target.project, &target.env, None),
-            None => Admission::Org,
+        let admission = match (operation, &target) {
+            (
+                HostOperation::EnvOperationStatus | HostOperation::ProjectEnvDeactivate,
+                Some(target),
+            ) => Admission::OrgOrEnv(&target.project, &target.env),
+            (_, Some(target)) => Admission::Envs(&target.project, &target.env, None),
+            (_, None) => Admission::Org,
         };
         let authorization = match authorize(admission).await {
             Err(error) if command.is_none() => return Err(error),

@@ -664,6 +664,14 @@ pub fn values(input: &ValuesInput<'_>) -> anyhow::Result<Value> {
         "hostGroup".into(),
         wamn_registry::name::env_host_name(&input.org, &input.env).into(),
     );
+    values.insert(
+        "projectHostLabel".into(),
+        wamn_registry::name::project_host_label(&input.project).into(),
+    );
+    values.insert(
+        "projectHostLabelValue".into(),
+        wamn_registry::name::PROJECT_HOST_LABEL_VALUE.into(),
+    );
     Ok(Value::Object(values))
 }
 

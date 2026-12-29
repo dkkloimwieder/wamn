@@ -12,6 +12,7 @@ use crate::{HostAttachment, HostOperation};
 mod refusals;
 mod types;
 
+pub use crate::host_route::JOB_NOT_STARTED_TEXT;
 pub use refusals::DeclaredRefusal;
 pub use types::*;
 
@@ -195,12 +196,21 @@ pub struct ProjectCreated {
     pub project: ProjectId,
 }
 
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnvJob {
+    #[schemars(with = "String")]
+    pub env: EnvName,
+    pub job: String,
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectStatus {
     #[schemars(with = "String")]
     pub project: ProjectId,
     pub status: &'static str,
+    pub jobs: Vec<EnvJob>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -211,6 +221,7 @@ pub struct EnvStatus {
     #[schemars(with = "String")]
     pub env: EnvName,
     pub status: &'static str,
+    pub job: String,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

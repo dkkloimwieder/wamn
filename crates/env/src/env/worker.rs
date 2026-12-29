@@ -1,4 +1,4 @@
-//! Execute a project operation against applied registry configuration.
+//! Check environment and project activity under the lock before project operations.
 
 use super::{
     Platform, capture_gap,
@@ -27,6 +27,14 @@ async fn require_active_env(
         INACTIVE_ENV
     );
     Ok(())
+}
+
+pub(super) async fn require_active_operation(
+    lock: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<()> {
+    require_active_env(lock, &triple.org, &triple.env).await?;
+    crate::env_registry::require_active_project(&mut *lock.client().await, triple).await
 }
 
 // Leave time to record the outcome and return it before Kubernetes stops the Job.
@@ -111,7 +119,7 @@ async fn execute(
         async |system| {
             let mut release = None;
             let result = async {
-                require_active_env(system, org, &triple.env).await?;
+                require_active_operation(system, &triple).await?;
                 if matches!(
                     operation,
                     Operation::Deploy | Operation::Apply | Operation::Reset | Operation::Recover | Operation::Close

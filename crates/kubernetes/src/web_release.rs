@@ -8,11 +8,14 @@ use std::{
 
 use anyhow::Context as _;
 use futures_util::TryStreamExt as _;
-use k8s_openapi::api::core::v1::{Namespace, Service};
+use k8s_openapi::api::{
+    core::v1::{Namespace, Service},
+    discovery::v1::EndpointSlice,
+};
 use kube::{
     Api,
     api::{ListParams, ObjectMeta, WatchEvent, WatchParams},
-    core::{ObjectList, PartialObjectMeta},
+    core::PartialObjectMeta,
 };
 use serde::Deserialize;
 use tokio::sync::RwLock;
@@ -193,7 +196,7 @@ impl Discovery {
         change.update(
             &mut self.services,
             |meta| Some((meta.name.take()?, meta.namespace.take()?)),
-            service_release,
+            |key, meta| service_release(key, meta),
         )
     }
 
@@ -279,18 +282,20 @@ impl Discovery {
     }
 }
 
-enum MetadataChange {
-    List(Vec<ObjectMeta>),
-    Apply(ObjectMeta),
-    Delete(ObjectMeta),
+type MetadataChange = Change<ObjectMeta>;
+
+enum Change<T> {
+    List(Vec<T>),
+    Apply(T),
+    Delete(T),
 }
 
-impl MetadataChange {
+impl<T> Change<T> {
     fn update<K: Ord, V: PartialEq>(
         self,
         index: &mut Option<BTreeMap<K, V>>,
-        key: impl Fn(&mut ObjectMeta) -> Option<K>,
-        value: impl Fn(&K, &ObjectMeta) -> Option<V>,
+        key: impl Fn(&mut T) -> Option<K>,
+        value: impl Fn(&K, &mut T) -> Option<V>,
     ) -> bool {
         match self {
             Self::List(objects) => {
@@ -298,7 +303,7 @@ impl MetadataChange {
                     .into_iter()
                     .filter_map(|mut meta| {
                         let key = key(&mut meta)?;
-                        let value = value(&key, &meta)?;
+                        let value = value(&key, &mut meta)?;
                         Some((key, value))
                     })
                     .collect();
@@ -315,7 +320,7 @@ impl MetadataChange {
                 let Some(index) = index.as_mut() else {
                     return false;
                 };
-                match value(&key, &meta) {
+                match value(&key, &mut meta) {
                     Some(value) if index.get(&key) != Some(&value) => {
                         index.insert(key, value);
                         true
@@ -331,33 +336,33 @@ impl MetadataChange {
     }
 }
 
-async fn list_metadata<K: Clone + std::fmt::Debug + serde::de::DeserializeOwned>(
+async fn list<T, K: Clone + std::fmt::Debug + serde::de::DeserializeOwned>(
     api: &Api<K>,
     selector: &str,
-) -> anyhow::Result<(String, MetadataChange)> {
-    // The client caps each response body. Page metadata that can include large annotations.
+    project: fn(K) -> T,
+) -> anyhow::Result<(String, Change<T>)> {
+    // The client caps each response body. Page the results.
     let mut params = ListParams::default().labels(selector).limit(10);
     let mut objects = Vec::new();
     loop {
-        let list: ObjectList<PartialObjectMeta<K>> =
-            tokio::time::timeout(REQUEST_TIMEOUT, api.list_metadata(&params)).await??;
-        objects.extend(list.items.into_iter().map(|item| item.metadata));
+        let list = tokio::time::timeout(REQUEST_TIMEOUT, api.list(&params)).await??;
+        objects.extend(list.items.into_iter().map(project));
         if let Some(token) = list.metadata.continue_.filter(|token| !token.is_empty()) {
             params = params.continue_token(&token);
         } else {
             let revision = list
                 .metadata
                 .resource_version
-                .context("metadata list has no resource version")?;
-            return Ok((revision, MetadataChange::List(objects)));
+                .context("resource list has no resource version")?;
+            return Ok((revision, Change::List(objects)));
         }
     }
 }
 
-async fn watch_metadata<K, F, Fut>(api: Api<K>, selector: &str, mut update: F)
+async fn watch<K, T, F, Fut>(api: Api<K>, selector: &str, project: fn(K) -> T, mut update: F)
 where
     K: Clone + std::fmt::Debug + serde::de::DeserializeOwned,
-    F: FnMut(MetadataChange) -> Fut,
+    F: FnMut(Change<T>) -> Fut,
     Fut: Future<Output = ()> + Send,
 {
     const WATCH_SECONDS: u32 = 290;
@@ -365,55 +370,98 @@ where
     let idle_timeout = Duration::from_secs(u64::from(WATCH_SECONDS)) + REQUEST_TIMEOUT;
     loop {
         let result = async {
-            let (revision, initial) = list_metadata(&api, selector).await?;
+            let (revision, initial) = list(&api, selector, project).await?;
             update(initial).await;
             let params = WatchParams::default()
                 .labels(selector)
                 .timeout(WATCH_SECONDS);
             let events =
-                tokio::time::timeout(REQUEST_TIMEOUT, api.watch_metadata(&params, &revision))
-                    .await??;
+                tokio::time::timeout(REQUEST_TIMEOUT, api.watch(&params, &revision)).await??;
             tokio::pin!(events);
             while let Some(event) = tokio::time::timeout(idle_timeout, events.try_next())
                 .await
-                .context("web route metadata watch is idle")??
+                .context("web discovery watch is idle")??
             {
                 match event {
                     WatchEvent::Added(item) | WatchEvent::Modified(item) => {
-                        update(MetadataChange::Apply(item.metadata)).await;
+                        update(Change::Apply(project(item))).await;
                     }
                     WatchEvent::Deleted(item) => {
-                        update(MetadataChange::Delete(item.metadata)).await;
+                        update(Change::Delete(project(item))).await;
                     }
                     WatchEvent::Bookmark(_) => {}
-                    WatchEvent::Error(error) => anyhow::bail!("metadata watch: {error:?}"),
+                    WatchEvent::Error(error) => anyhow::bail!("web discovery watch: {error:?}"),
                 }
             }
             Ok::<_, anyhow::Error>(())
         }
         .await;
         if let Err(error) = result {
-            tracing::warn!(%error, resource = std::any::type_name::<K>(), "refresh web route metadata");
+            tracing::warn!(%error, resource = std::any::type_name::<K>(), "refresh web discovery");
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
-/// Keep a route table from the two metadata watches.
+/// Whether Kubernetes lists an address for the Service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceAddress {
+    Unknown,
+    Listed,
+    Absent,
+}
+
+type SliceHosts = BTreeMap<(String, String), String>;
+
+struct Slice {
+    key: Option<(String, String)>,
+    host: Option<String>,
+}
+
+fn slice_host(slice: &EndpointSlice) -> Option<String> {
+    let namespace = slice.metadata.namespace.as_deref()?;
+    let service = slice
+        .metadata
+        .labels
+        .as_ref()?
+        .get("kubernetes.io/service-name")?;
+    slice
+        .endpoints
+        .iter()
+        .any(|endpoint| !endpoint.addresses.is_empty())
+        .then(|| name::service_host(service, namespace))
+}
+
+/// Keep the route table and Service addresses independently.
 #[derive(Debug)]
 pub struct Releases {
     api: KubernetesApi,
     platform_domain: PlatformDomain,
     discovery: RwLock<Discovery>,
+    slices: Arc<std::sync::RwLock<Option<SliceHosts>>>,
 }
 
 impl Releases {
-    /// Make an empty route table that starts serving after both lists arrive.
+    /// Start serving after the Namespace and Service lists arrive.
     pub fn new(api: KubernetesApi, platform_domain: PlatformDomain) -> Self {
         Self {
             api,
             platform_domain,
             discovery: RwLock::default(),
+            slices: Arc::default(),
+        }
+    }
+
+    /// Look up Service hosts in memory. The first complete list ends the unknown state.
+    pub fn address_lookup(&self) -> impl Fn(&str) -> ServiceAddress + use<> {
+        let slices = Arc::clone(&self.slices);
+        move |host| {
+            let slices = slices.read().expect("read Service addresses");
+            match slices.as_ref() {
+                None => ServiceAddress::Unknown,
+                Some(hosts) if hosts.values().any(|value| value == host) => ServiceAddress::Listed,
+                Some(_) => ServiceAddress::Absent,
+            }
         }
     }
 
@@ -422,7 +470,7 @@ impl Releases {
         &self.platform_domain
     }
 
-    /// Return whether both initial lists have arrived, even if they are empty.
+    /// Return whether the Namespace and Service lists have arrived, even if empty.
     pub async fn ready(&self) -> bool {
         self.discovery.read().await.ready()
     }
@@ -445,11 +493,16 @@ impl Releases {
 
     /// Maintain the route table until the caller stops polling the watches.
     pub async fn watch(&self) {
+        self.watch_resources(self.api.client()).await;
+    }
+
+    async fn watch_resources(&self, client: kube::Client) {
         let service_selector = format!("{WEB_RELEASE_LABEL}=true");
         tokio::join!(
-            watch_metadata(
-                Api::<Namespace>::all(self.api.client()),
+            watch(
+                Api::<PartialObjectMeta<Namespace>>::all(client.clone()),
                 ROUTE_ORG_LABEL,
+                |item| item.metadata,
                 |change| async move {
                     let mut discovery = self.discovery.write().await;
                     if discovery.namespaces(change) {
@@ -457,14 +510,31 @@ impl Releases {
                     }
                 }
             ),
-            watch_metadata(
-                Api::<Service>::all(self.api.client()),
+            watch(
+                Api::<PartialObjectMeta<Service>>::all(client.clone()),
                 &service_selector,
+                |item| item.metadata,
                 |change| async move {
                     let mut discovery = self.discovery.write().await;
                     if discovery.services(change) {
                         discovery.rebuild(&self.platform_domain);
                     }
+                }
+            ),
+            watch(
+                Api::<EndpointSlice>::all(client),
+                "wasmcloud.dev/route-manager=true",
+                |slice| Slice {
+                    host: slice_host(&slice),
+                    key: slice.metadata.namespace.zip(slice.metadata.name),
+                },
+                |change| {
+                    change.update(
+                        &mut self.slices.write().expect("write Service addresses"),
+                        |slice| slice.key.take(),
+                        |_, slice| slice.host.take(),
+                    );
+                    std::future::ready(())
                 }
             ),
         );
@@ -628,6 +698,118 @@ mod tests {
         assert!(discovery.routes.contains_key(apex));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn slice_watch_tracks_service_addresses_independently_of_routes() {
+        use tokio::sync::oneshot;
+
+        let ns = "acme--dev";
+        let (requests, mut slices) = mpsc::unbounded_channel();
+        let (started, mut watches) = mpsc::unbounded_channel();
+        let transport = tower::service_fn(move |request: Request<kube::client::Body>| {
+            let (reply, response) = oneshot::channel::<String>();
+            let query = request.uri().query().unwrap_or_default();
+            let watching = query.contains("watch=true");
+            let items = match request.uri().path() {
+                "/apis/discovery.k8s.io/v1/endpointslices" => {
+                    assert!(query.contains("labelSelector=wasmcloud.dev%2Froute-manager%3Dtrue"));
+                    assert!(!request.headers().get(ACCEPT).is_some_and(|value| {
+                        value.to_str().unwrap().contains("PartialObjectMetadata")
+                    }));
+                    requests.send((watching, reply)).unwrap();
+                    None
+                }
+                "/api/v1/namespaces" => {
+                    Some(json!([{"metadata":{"name":ns,"labels":env_labels("acme")}}]))
+                }
+                "/api/v1/services" => Some(json!([service("app-http", ns, "app", "first")])),
+                path => panic!("unexpected Kubernetes request {path}"),
+            };
+            if items.is_some() && watching {
+                started.send(()).unwrap();
+            }
+            async move {
+                let body = match items {
+                    None => response.await.unwrap(),
+                    Some(_) if watching => return std::future::pending().await,
+                    Some(items) => {
+                        json!({"metadata":{"resourceVersion":"1"},"items":items}).to_string()
+                    }
+                };
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+            }
+        });
+        let api =
+            KubernetesApi::from_config(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+                .unwrap();
+        let releases = Releases::new(api, "example.test".parse().unwrap());
+        let address = releases.address_lookup();
+        let slice = |name: &str, namespace: &str, endpoints: &Value| {
+            json!({
+                "metadata":{"name":name,"namespace":namespace,"labels":{"kubernetes.io/service-name":"app-http"}},
+                "addressType":"IPv4","endpoints":endpoints
+            })
+        };
+        let endpoints = json!([{"addresses":["192.0.2.1"],"conditions":{"ready":false}}]);
+        let check = async {
+            let (watching, list) = slices.recv().await.unwrap();
+            assert!(!watching);
+            watches.recv().await.unwrap();
+            watches.recv().await.unwrap();
+            assert!(releases.ready().await);
+            let RouteLookup::Found(_, route) =
+                releases.route("dev.acme.example.test", "/shop/app/").await
+            else {
+                panic!("missing app route");
+            };
+            let host = &route.upstream_host;
+            assert_eq!(address(host), ServiceAddress::Unknown);
+            let third = slice("third", "acme--test", &endpoints);
+            list.send(
+                json!({"metadata":{"resourceVersion":"2"},"items":[
+                    slice("first", ns, &endpoints), slice("second", ns, &json!([])),
+                    slice("first", "acme--other", &endpoints), third
+                ]})
+                .to_string(),
+            )
+            .unwrap();
+            let (watching, events) = slices.recv().await.unwrap();
+            assert!(watching);
+            assert_eq!(address(host), ServiceAddress::Listed);
+            assert_eq!(address("missing"), ServiceAddress::Absent);
+            let deleted_host = name::service_host("app-http", "acme--test");
+            assert_eq!(address(&deleted_host), ServiceAddress::Listed);
+            events
+                .send(format!(
+                    "{}\n{}\n{}\n",
+                    json!({"type":"MODIFIED","object":slice("first", ns, &json!([]))}),
+                    json!({"type":"DELETED","object":third}),
+                    json!({"type":"ERROR","object":{"code":410,"reason":"Expired"}})
+                ))
+                .unwrap();
+            let (watching, relist) = slices.recv().await.unwrap();
+            assert!(!watching);
+            assert_eq!(address(host), ServiceAddress::Absent);
+            assert_eq!(address(&deleted_host), ServiceAddress::Absent);
+            assert_eq!(
+                address(&name::service_host("app-http", "acme--other")),
+                ServiceAddress::Listed
+            );
+            relist
+                .send(json!({"metadata":{"resourceVersion":"4"},"items":[]}).to_string())
+                .unwrap();
+            let (watching, _events) = slices.recv().await.unwrap();
+            assert!(watching);
+            assert_eq!(
+                address(&name::service_host("app-http", "acme--other")),
+                ServiceAddress::Absent
+            );
+        };
+        tokio::select! {
+            () = releases.watch_resources(kube::Client::new(transport, ns)) => panic!("watch stopped"),
+            result = tokio::time::timeout(Duration::from_secs(5), check) => result.unwrap(),
+        }
+    }
+
     #[tokio::test]
     async fn service_watch_retains_routes_until_relist_and_applies_event_changes() {
         let host = "dev.acme.example.test";
@@ -673,10 +855,15 @@ mod tests {
         let client = kube::Client::new(transport, ns);
         let (changes, mut updates) = mpsc::unbounded_channel();
         let watcher = tokio::spawn(async move {
-            watch_metadata(Api::<Service>::all(client), "", |change| {
-                changes.send(change).unwrap();
-                std::future::ready(())
-            })
+            watch(
+                Api::<PartialObjectMeta<Service>>::all(client),
+                "",
+                |item| item.metadata,
+                |change| {
+                    changes.send(change).unwrap();
+                    std::future::ready(())
+                },
+            )
             .await;
         });
 

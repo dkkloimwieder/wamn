@@ -1,10 +1,13 @@
-//! Authenticated environment configuration through installer-owned resources.
+//! Configure selected active projects and pause inactive projects after the host upgrade.
 use super::{
     Platform,
     document::{EnvDocument, EnvFile},
-    refresh::{self, HostSizing, ProjectApply, SavedProject},
+    refresh::{self, HostSizing, ProjectApply},
 };
-use crate::registry::{configuration, lifecycle_lock::LifecycleLock};
+use crate::registry::{
+    configuration::{self, StoredProject},
+    lifecycle_lock::LifecycleLock,
+};
 use crate::{env_sql_effects, platform_env::HostCapacity};
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
@@ -48,13 +51,12 @@ pub(super) async fn configure(
     }) {
         crate::platform_env::backup_fields(&settings)?;
     }
-    refresh::apply(
+    let stopped = refresh::apply(
         platform,
         lock,
         org,
         env,
         Some(drain_bound_seconds),
-        requested,
         affected,
     )
     .await?;
@@ -72,7 +74,7 @@ pub(super) async fn configure(
             .await
             .context("remove connection pins after project configuration")?;
     }
-    configuration::finish_project_applies(&mut transaction, org, env, requested).await?;
+    configuration::finish_project_applies(&mut transaction, org, env, requested, &stopped).await?;
     configuration::write_env(
         &mut transaction,
         org,
@@ -98,7 +100,7 @@ pub(super) async fn reserve_projects<'a>(
     app: Option<&'a AppName>,
     prod: bool,
     disposable: bool,
-) -> anyhow::Result<Vec<refresh::Project<'a>>> {
+) -> anyhow::Result<refresh::Projects<'a>> {
     let first = projects
         .first()
         .context("environment has no selected projects")?;
@@ -122,30 +124,39 @@ pub(super) async fn validate_project_sizing(
     env: &EnvName,
     selected: &[EnvDocument],
     sizing: HostSizing,
-) -> anyhow::Result<Vec<SavedProject>> {
+) -> anyhow::Result<Vec<StoredProject>> {
     let selected_project =
         |project: &ProjectId| selected.iter().any(|doc| &doc.settings.project == project);
     let mut applied = configuration::active_applied(&mut *lock.client().await, org, env).await?;
-    applied.retain(|(project, _, settings)| {
-        !selected_project(project) && (sizing.changed() || settings.pending_capacity.is_some())
-    });
-    check_project_memory(selected, &applied, sizing.requested)?;
+    for saved in applied.iter().filter(|p| selected_project(&p.project)) {
+        crate::env_registry::check_project_activity(&saved.project, saved.active)?;
+    }
+    applied.retain(|saved| !selected_project(&saved.project));
+    let needs_sizing = |saved: &StoredProject| {
+        sizing.changed() || saved.applied.pending_capacity.is_some()
+    };
+    check_project_memory(
+        selected,
+        applied.iter().filter(|saved| needs_sizing(saved)),
+        sizing.requested,
+    )?;
+    applied.retain(|saved| !saved.active || needs_sizing(saved));
     if !sizing.changed() {
         return Ok(applied);
     }
-    let (hosted, _) = env_sql_effects::host_projects(lock, org, env, None, None).await?;
+    let (hosted, _) = env_sql_effects::host_projects(lock, org, env, &[], None).await?;
     for project in hosted.iter().filter(|project| !selected_project(project)) {
         ensure!(
-            applied.iter().any(|(sized, _, _)| sized == project),
+            applied.iter().any(|saved| &saved.project == project),
             "project {org}/{env}/{project} has no saved database sizing. Include the project and its database sizing in env apply."
         );
     }
     Ok(applied)
 }
 
-pub(super) fn check_project_memory(
+pub(super) fn check_project_memory<'a>(
     selected: &[EnvDocument],
-    saved: &[SavedProject],
+    saved: impl IntoIterator<Item = &'a StoredProject>,
     capacity: HostCapacity,
 ) -> anyhow::Result<()> {
     for document in selected {
@@ -159,8 +170,12 @@ pub(super) fn check_project_memory(
             capacity,
         )?;
     }
-    for (project, _, applied) in saved {
-        crate::platform_env::require_guest_capacity(project, &applied.database.memory, capacity)?;
+    for saved in saved {
+        crate::platform_env::require_guest_capacity(
+            &saved.project,
+            &saved.applied.database.memory,
+            capacity,
+        )?;
     }
     Ok(())
 }

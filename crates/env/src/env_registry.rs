@@ -2,10 +2,10 @@
 
 use crate::registry::deployment;
 use anyhow::Context as _;
-use wamn_registry::{Triple, instance_suffix::InstanceSuffix};
+use wamn_registry::{ProjectId, Triple, instance_suffix::InstanceSuffix};
 
 pub(crate) async fn require_active_project(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    connection: &mut sqlx::PgConnection,
     triple: &Triple,
 ) -> anyhow::Result<()> {
     let active: bool = sqlx::query_scalar(
@@ -14,7 +14,7 @@ pub(crate) async fn require_active_project(
     )
     .bind(triple.org.as_str())
     .bind(triple.project.as_str())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(connection)
     .await
     .context("read project activity")?
     .with_context(|| {
@@ -23,12 +23,11 @@ pub(crate) async fn require_active_project(
             triple.org, triple.project
         )
     })?;
-    anyhow::ensure!(
-        active,
-        "project {}/{} is inactive",
-        triple.org,
-        triple.project
-    );
+    check_project_activity(&triple.project, active)
+}
+
+pub(crate) fn check_project_activity(project: &ProjectId, active: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(active, "Project {project} is inactive. Activate it first.");
     Ok(())
 }
 

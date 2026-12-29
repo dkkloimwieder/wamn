@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tower_service::Service as _;
 use tracing::Instrument as _;
 
-use crate::{ProxyBody, TlsConnector};
+use crate::{ProxyBody, ServiceAddress, TlsConnector};
 
 #[cfg(test)]
 #[path = "rollout_tests.rs"]
@@ -47,6 +47,7 @@ type IdleConnections = Mutex<Vec<IdleConnection>>;
 pub(super) struct Proxy {
     pub(super) streams: Arc<tokio::sync::Semaphore>,
     connector: TlsConnector,
+    address: Box<dyn Fn(&str) -> ServiceAddress + Send + Sync>,
     renewal: Duration,
     idle: Arc<IdleConnections>,
 }
@@ -71,6 +72,7 @@ impl Proxy {
         connector: TlsConnector,
         renewal: Duration,
         max_streams: std::num::NonZeroUsize,
+        address: impl Fn(&str) -> ServiceAddress + Send + Sync + 'static,
     ) -> Self {
         let idle = Arc::new(IdleConnections::default());
         let cache = Arc::downgrade(&idle);
@@ -89,6 +91,7 @@ impl Proxy {
         Self {
             streams: Arc::new(tokio::sync::Semaphore::new(max_streams.get())),
             connector,
+            address: Box::new(address),
             renewal,
             idle,
         }
@@ -200,13 +203,13 @@ impl Proxy {
                     ?error_type,
                     "upstream connection failed"
                 );
-                // After forced deletion, wasmCloud's runtime operator can keep
-                // the host IP in the EndpointSlice until it detects host loss.
-                // Retry only unsent host dials within the 60s proxy deadline.
-                if !matches!(
+                // A lost host can stay listed until the operator detects the loss.
+                // Allow extra time for host timeouts until we know there is no address.
+                let wait_for_host = matches!(
                     (destination, error_type),
                     (Destination::Host, std::io::ErrorKind::TimedOut)
-                ) {
+                ) && (self.address)(authority.host()) != ServiceAddress::Absent;
+                if !wait_for_host {
                     if retries == 0 {
                         break Err(anyhow::Error::from_boxed(error));
                     }

@@ -258,6 +258,8 @@ const USER_WRITE_INCOMPLETE_TEXT: &str =
     "The membership changed. Retry the same request to finish updating the login and applications.";
 const APP_WRITE_INCOMPLETE_TEXT: &str =
     "The application rows stopped at this environment. The completed environments are done.";
+pub const JOB_NOT_STARTED_TEXT: &str =
+    "The project flag changed. The listed environments have no Job. Run the command again.";
 const ROLE_WRITE_INCOMPLETE_TEXT: &str =
     "Control could not read the project database login. Nothing changed.";
 const ADMIN_FIXED_TEXT: &str =
@@ -343,6 +345,7 @@ const ENV_ACTIVATION_REFUSALS: &[RefusalSource] = &[
 ];
 
 const PROJECT_ACTIVATION_REFUSALS: &[RefusalSource] = &[
+    TransactionInvariant("job_not_started", Some(JOB_NOT_STARTED_TEXT)),
     TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
     MalformedInput("invalid_input", None),
     PermissionDenied,

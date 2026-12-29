@@ -55,6 +55,25 @@ async fn reply(listener: &TcpListener, accepted: &mut usize) -> BufReader<TcpStr
 
 #[tokio::test(start_paused = true)]
 async fn host_connect_timeouts_recover_before_sending_the_post() {
+    host_post_recovery(ServiceAddress::Unknown, super::CONNECT_RETRIES + 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn listed_host_recovers_after_extra_timeouts() {
+    host_post_recovery(ServiceAddress::Listed, super::CONNECT_RETRIES + 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_without_a_listed_address_can_answer() {
+    host_post_recovery(ServiceAddress::Absent, 0).await;
+}
+
+async fn tls_post() -> (
+    TcpListener,
+    Proxy,
+    hyper::Request<ProxyBody>,
+    rustls::ServerConfig,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let certificate = rcgen::generate_simple_self_signed(vec![address.ip().to_string()]).unwrap();
@@ -72,9 +91,16 @@ async fn host_connect_timeouts_recover_before_sending_the_post() {
     .unwrap();
     let mut request = upstream_request(address, Method::POST);
     *request.uri_mut() = format!("https://{address}/").parse().unwrap();
+    (listener, proxy, request, server)
+}
+
+async fn host_post_recovery(state: ServiceAddress, stalls: usize) {
+    let (listener, mut proxy, request, server) = tls_post().await;
+    if state != ServiceAddress::Unknown {
+        proxy.address = Box::new(move |_| state);
+    }
     let replacement = async {
-        // Let every dial in the ordinary retry budget time out during TLS.
-        for _ in 0..=super::CONNECT_RETRIES {
+        for _ in 0..stalls {
             let (mut socket, _) = listener.accept().await.unwrap();
             tokio::io::copy(&mut socket, &mut tokio::io::sink())
                 .await
@@ -100,6 +126,50 @@ async fn host_connect_timeouts_recover_before_sending_the_post() {
     .await
     .unwrap();
     assert_eq!(response.unwrap().status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_without_an_address_stops_after_three_dials() {
+    stalled_host(0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_timeouts_count_from_address_removal() {
+    stalled_host(2).await;
+}
+
+async fn stalled_host(listed_dials: usize) {
+    let (listener, mut proxy, request, _) = tls_post().await;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let dials = Arc::clone(&accepted);
+    proxy.address = Box::new(move |host| {
+        assert_eq!(host, "127.0.0.1");
+        if listed_dials > 0 && dials.load(Ordering::Relaxed) <= listed_dials {
+            ServiceAddress::Listed
+        } else {
+            ServiceAddress::Absent
+        }
+    });
+    let start = tokio::time::Instant::now();
+    let send = tokio::time::timeout(PROXY_TIMEOUT, proxy.send(request, Destination::Host));
+    tokio::pin!(send);
+    let mut sockets = Vec::new();
+    loop {
+        tokio::select! {
+            result = &mut send => {
+                assert!(result.unwrap().is_err());
+                break;
+            }
+            socket = listener.accept() => {
+                sockets.push(socket.unwrap().0);
+                accepted.store(sockets.len(), Ordering::Relaxed);
+            }
+        }
+    }
+    assert_eq!(sockets.len(), listed_dials + 3);
+    if listed_dials == 0 {
+        assert_eq!(start.elapsed().as_secs(), 5);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -580,7 +650,15 @@ async fn watch_fixture(annotation: &str, tasks: &mut tokio::task::JoinSet<()>) -
                 let body: &str = match (request.uri().path(), watching) {
                     ("/api/v1/namespaces", false) => &namespaces,
                     ("/api/v1/services", false) => &services,
-                    ("/api/v1/namespaces" | "/api/v1/services", true) => "",
+                    ("/apis/discovery.k8s.io/v1/endpointslices", false) => {
+                        r#"{"metadata":{"resourceVersion":"3"},"items":[]}"#
+                    }
+                    (
+                        "/api/v1/namespaces"
+                        | "/api/v1/services"
+                        | "/apis/discovery.k8s.io/v1/endpointslices",
+                        true,
+                    ) => "",
                     (path, _) => panic!("unexpected Kubernetes request {path}"),
                 };
                 std::future::ready(Ok::<_, Infallible>(

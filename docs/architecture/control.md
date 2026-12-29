@@ -42,7 +42,7 @@ The registry provides the environment namespace for Job submission.
 
 An org administrator creates each project through `project.create` before running `wamn env apply`.
 Send `POST /wamn_control/project/create` with the project name in the request item value, for example `[{"request_id":"create-fixture","value":{"project":"fixture"}}]`.
-The route creates one project for the org. The `env.configure` Job refuses any selected project that the org has yet to create.
+The route creates one project for the org. The `env.configure` Job refuses a document that selects an unknown or inactive project.
 
 Control commits grant changes before it copies authority to project databases.
 Each grant change advances the authority version for the principal and org.
@@ -82,8 +82,8 @@ Control writes command starts and dispatch refusals or failures to `provisioning
 
 The project chart creates the `<coordinate>-operation` account for application, schema, and capture-gap operations.
 The account stages files from named database Secrets. It manages declared application resources and can upgrade the project and host releases.
-Environment apply and project deactivation use `wamn-env`.
-Control submits one Job for each project operation.
+Environment apply, compute changes and project deployment removal use `wamn-env`.
+Control submits one Job for each application, schema or capture-gap operation.
 The Job holds the environment lifecycle lock on its system database session. It runs the SQL, Helm, and reader steps under that lock.
 The Job name identifies the operation. The Job records its outcome before it releases the lock.
 
@@ -150,14 +150,22 @@ Cloud node pool administration belongs to the platform infrastructure tooling.
 
 `wamn env create` provisions the environment boundary. The `env.configure` Job applies the project configuration.
 Control refuses application, schema, capture-gap, and environment configuration Jobs in an inactive environment.
-The worker repeats this test under the environment lock. Status reads and project deletion remain available.
+The worker repeats this check under the environment lock. It also refuses application, schema and capture-gap operations for an inactive project.
+An inactive environment still permits status reads and project deployment removal.
 After the last project deletion, an org administrator can reactivate the environment with a recorded project coordinate.
-After committing the environment flag, Control submits an `env.compute` Job for both `env.activate` and `env.deactivate`.
-Control submits the Job even if the NATS refresh or a status copy fails. It returns without waiting for the Job.
-The worker waits for the environment lock until its task deadline and reads the current flag under that lock.
-For an active environment, `env.compute` and `env.refresh` upgrade the project and host releases from the pinned bundle and registry settings.
+
+After Control commits the flag, it starts `env.compute` Jobs without waiting for them to finish.
+`env.activate` and `env.deactivate` return one Job in `job`.
+`project.activate` and `project.deactivate` return one Job in `jobs` for each active environment where the project has a deployment.
+They skip inactive environments. If a Job fails to start, the project route returns `job_not_started`.
+Control attempts to start the Jobs even if the NATS refresh or a status copy fails.
+It is safe to repeat any of the four requests. The worker waits for the environment lock until its task deadline and reads the current flags under that lock.
+
+`env.compute` and `env.refresh` record `env_refresh` events.
 For an inactive environment, both tasks stop hosts and their workloads before they pause the CDC readers.
-Both tasks record `env_refresh` events.
+For an active environment, both tasks apply all active project releases from the pinned bundle and registry settings.
+These tasks and `env.configure` upgrade the shared host release without inactive projects.
+For each inactive project, the worker waits until no host pod mounts its database login. Then it pauses the CDC reader.
 The CLI uses the operator's kubeconfig to start and wait for the Job during `wamn env create` and `wamn platform rollout`.
 The env worker records the start and result in the platform journal as `wamn:provisioning`.
 It records the start after it takes the environment lock.
@@ -183,6 +191,8 @@ If the environment does not exist, the route returns `env_not_found` for `env`.
 
 To deactivate a project in an environment, Control sends `project_env.deactivate` to the env worker.
 Their Jobs call installer-owned role and database interfaces and then the environment lifecycle owner.
+An org administrator can remove the deployment of an inactive project.
+A project administrator cannot.
 On every environment apply, the worker runs the record history SQL, applies pending project migrations, and reapplies project grants.
 Follow the platform SQL migration rules for schema and privilege changes. [Platform SQL migrations](data-access.md#platform-sql-migrations)
 CloudNativePG disables the initial database login when it creates the database.

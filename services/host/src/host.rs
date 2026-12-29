@@ -42,6 +42,7 @@ use wamn_identity_client::nats::host_user_credentials;
 use wamn_plugin::{HELD_BYTES, OperationHost, TopicSender};
 use wamn_postgres::WamnPostgres;
 use wamn_registry::configuration::HOST_HTTP_PORT;
+use wamn_registry::name::{PROJECT_HOST_LABEL_VALUE, project_host_label};
 
 #[derive(Debug, Args)]
 pub struct HostArgs {
@@ -194,6 +195,14 @@ struct Settings {
     oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
     database_credential_root: PathBuf,
     projects: BTreeMap<wamn_registry::ProjectId, wamn_postgres::HostProject>,
+}
+
+fn project_labels(
+    projects: &BTreeMap<wamn_registry::ProjectId, wamn_postgres::HostProject>,
+) -> impl Iterator<Item = (String, &'static str)> {
+    projects
+        .keys()
+        .map(|project| (project_host_label(project), PROJECT_HOST_LABEL_VALUE))
 }
 
 /// Native plugin declarations and mounted Secret catalogs from the host chart.
@@ -482,7 +491,12 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         .as_deref()
         .context("scheduler NATS signing requires an identity issuer")?;
     let pod_name = std::env::var("POD_NAME").context("read POD_NAME for the host ID")?;
-    let mut host_builder = wash_runtime::host::HostBuilder::default().with_id(pod_name)?;
+    let mut host_builder = wash_runtime::host::HostBuilder::default()
+        .with_id(pod_name)?
+        .with_label("hostgroup", &args.host_group);
+    for (key, value) in project_labels(&settings.projects) {
+        host_builder = host_builder.with_label(key, value);
+    }
 
     // Trust roots are a property of the host, not of any one pull, so they are
     // installed once here rather than carried to every construction site. This
@@ -547,7 +561,6 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         .with_engine(engine)
         .with_config(host_config)
         .with_meters(Meters::new(MeterKind::Duration))
-        .with_label("hostgroup", args.host_group.clone())
         .with_environment(&settings.namespace);
     if let Some(host_name) = &args.host_name {
         builder = builder.with_hostname(host_name);
@@ -1040,6 +1053,25 @@ mod tests {
     use http_body_util::{BodyExt as _, Empty};
 
     use super::*;
+
+    #[test]
+    fn host_labels_only_configured_projects() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "org": "acme", "env": "dev", "namespace": "acme--dev",
+            "drain_bound_seconds": 30, "identity_ca": "/ca",
+            "insecure_registry": false, "database_credential_root": "/db",
+            "projects": {
+                "orders": {"host": "db", "port": 5432, "database": "orders", "logins": {}},
+                "sales": {"host": "db", "port": 5432, "database": "sales", "logins": {}}
+            }
+        }))
+        .unwrap();
+        let labels = project_labels(&settings.projects).collect::<Vec<_>>();
+        assert_eq!(labels.len(), settings.projects.len());
+        for project in settings.projects.keys() {
+            assert!(labels.contains(&(project_host_label(project), PROJECT_HOST_LABEL_VALUE)));
+        }
+    }
 
     pub(super) fn test_pools() -> WamnPostgres {
         WamnPostgres::with_provider(Arc::new(wamn_postgres::StaticCredentialProvider::default()))
