@@ -38,8 +38,8 @@ use crate::host_wire::{
     schemas,
 };
 use crate::host_wire::{
-    AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, FileLookupRequest,
-    FileLookupResult, LogReadRequest, LogReadResult,
+    AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, EdgeDeviceListResult,
+    FileLookupRequest, FileLookupResult, LogReadRequest, LogReadResult,
 };
 use crate::{route_attachment_id, route_path};
 use RefusalSource::{MalformedInput, PermissionDenied, TransactionInvariant};
@@ -414,6 +414,9 @@ host_routes! {
         JOB_REFUSALS;
     EdgeDeviceCreate(EDGE_DEVICE_CREATE, EdgeDeviceCreateRequest, EdgeDeviceCreateResult):
         Control, "edge_device.create", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    EdgeDeviceList(EDGE_DEVICE_LIST, CaptureGapCloseRequest, EdgeDeviceListResult):
+        Control, "edge_device.list", Get, "GET", ProjectAdmin,
         JOB_REFUSALS;
     EdgeDeviceRevoke(EDGE_DEVICE_REVOKE, EdgeDeviceRevokeRequest, UserRoleRevokeResult):
         Control, "edge_device.revoke", Command, "POST", ProjectAdmin,

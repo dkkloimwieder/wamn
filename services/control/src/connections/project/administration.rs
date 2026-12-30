@@ -10,6 +10,7 @@ use wamn_connection::administration::{ConnectionError, refuse};
 use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, platform_domain::PlatformDomain};
+use wamn_routes::host_wire::{EdgeDeviceListResultDevice, EdgeDeviceState};
 
 use crate::connections::administration::{EncryptedCredential, LoggingSettings};
 
@@ -177,6 +178,14 @@ pub(crate) async fn connection_types(
     Ok(types)
 }
 
+fn device_state(connection_active: bool, user_active: bool) -> EdgeDeviceState {
+    match (connection_active, user_active) {
+        (_, false) => EdgeDeviceState::Revoked,
+        (false, true) => EdgeDeviceState::Inactive,
+        (true, true) => EdgeDeviceState::Active,
+    }
+}
+
 /// The project transaction for one authorized administration request.
 #[derive(Debug)]
 pub(crate) struct Administration<'a, 'session> {
@@ -304,6 +313,39 @@ impl<'a, 'session> Administration<'a, 'session> {
             return Err(refuse("edge_device", "principal_id"));
         }
         Ok(())
+    }
+
+    pub(crate) async fn list_devices(
+        &mut self,
+    ) -> Result<Vec<EdgeDeviceListResultDevice>, ConnectionError> {
+        sqlx::query(
+            r#"SELECT c.name, u.display_name, c.active, u.active AS user_active,
+                      coalesce(a.apps, '{}'::text[]) AS allowed_apps,
+                      to_char(p.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at
+               FROM platform.connection c
+               JOIN platform."user" u ON u.id=c.service_principal_id
+               LEFT JOIN (
+                   SELECT connection, array_agg(app ORDER BY app) AS apps
+                   FROM platform.connection_app GROUP BY connection
+               ) a ON a.connection=c.id
+               LEFT JOIN (
+                   SELECT user_id, max(expires_at) AS expires_at
+                   FROM platform.pat WHERE revoked_at IS NULL GROUP BY user_id
+               ) p ON p.user_id=u.id
+               WHERE c.integration_type='edge' ORDER BY c.name"#,
+        )
+        .try_map(|row: PgRow| {
+            Ok(EdgeDeviceListResultDevice {
+                name: row.try_get("name")?,
+                display_name: row.try_get("display_name")?,
+                state: device_state(row.try_get("active")?, row.try_get("user_active")?),
+                allowed_apps: row.try_get("allowed_apps")?,
+                expires_at: row.try_get("expires_at")?,
+            })
+        })
+        .fetch_all(&mut **self.project)
+        .await
+        .map_err(database_error)
     }
 
     pub(crate) async fn create_device(

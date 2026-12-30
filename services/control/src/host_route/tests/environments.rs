@@ -149,6 +149,26 @@ async fn snapshot(reader: &mut sqlx::PgConnection) -> anyhow::Result<BTreeMap<St
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn dev_admin_cannot_list_prod_edge_devices() -> anyhow::Result<()> {
+    use wamn_routes::{HostOperation, HostRouteSet};
+
+    let f = Environments::start().await?;
+    let (_, attachment) = HostRouteSet::Control
+        .attachments()
+        .find(|(_, a)| a.route.operation == HostOperation::EdgeDeviceList)
+        .context("device list route")?;
+    let input = json!({"project":"alpha","env":"prod"});
+    assert!(matches!(
+        f.routes().handle(attachment, &f.admin, input).await,
+        Err(Refusal::Delivery(
+            wamn_app::native_routes::DeliveryError::PermissionDenied(_)
+        ))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn dev_admin_cannot_change_prod_or_copy_between_environments() -> anyhow::Result<()> {
     let f = Environments::start().await?;
     let mut reader = database::observer(&f.system.postgres, &f.system.database).await?;

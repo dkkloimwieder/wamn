@@ -467,6 +467,36 @@ impl std::fmt::Debug for EdgeDeviceCreateResult {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct EdgeDeviceListResult {
+    pub devices: Vec<EdgeDeviceListResultDevice>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeDeviceListResultDevice {
+    #[schemars(title = "Device")]
+    pub name: String,
+    #[schemars(title = "Display name")]
+    pub display_name: String,
+    #[schemars(title = "State")]
+    pub state: EdgeDeviceState,
+    #[schemars(title = "Allowed apps")]
+    pub allowed_apps: Vec<String>,
+    #[schemars(schema_with = "nullable::<String>")]
+    #[schemars(title = "Login expiry")]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum EdgeDeviceState {
+    Active,
+    Inactive,
+    Revoked,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EdgeDeviceRevokeRequest {
     pub project: String,
     pub env: String,

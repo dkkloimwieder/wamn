@@ -116,7 +116,7 @@ If a concurrent revoke disables the user, control revokes the key and refuses th
 `edge_device.list` takes `project` and `env` and returns one row for each `edge` connection, ordered by name.
 A row has `name`, `display_name`, `state`, `allowed_apps` and `expires_at`. It has no token and no token prefix.
 `state` is `revoked` if the service user is inactive, `inactive` if only the connection is inactive, and `active` for the rest.
-`expires_at` is the expiry of the token that is not revoked. It is null for a revoked device.
+`expires_at` is the latest expiry of a token that is not revoked, or null. Revoking a device disables its user and keeps this value.
 Control reads all rows in one statement.
 
 To use `connection_app.grant` or `connection_app.revoke` for one device and app name, the caller must administer the device’s project environment.
