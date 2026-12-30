@@ -139,6 +139,8 @@ wamn edge-device create --project "$PROJECT" --env "$ENV_FILE" --name device \
 This creates an `edge` connection named `device`. Repeat `--allow-app` for each calling app.
 Omit it to start with no allowed apps. Repeating `create` adds apps and keeps existing grants.
 For a device without a connection, repeat `create` and install both replacement files.
+The org console shows the devices of a project environment under Edge devices, with their state, allowed apps and login expiry.
+The page shows the `create` command for the project. The console cannot create a device, because the private key stays on the computer that runs the CLI.
 
 The CLI generates the key locally. It prints only the principal ID and the two file paths.
 The CLI never replaces a file. If either file exists, `create` stops before it contacts control.
@@ -166,7 +168,9 @@ wamn edge-device allow-app --project "$PROJECT" --env "$ENV_FILE" --name device 
 wamn edge-device remove-app --project "$PROJECT" --env "$ENV_FILE" --name device --app orders
 ```
 
-To disable the device permanently and deactivate its connection, run this command.
+In the org console, open the device and use Allow app or Remove.
+
+To disable the device permanently and deactivate its connection, run this command. In the org console, use Revoke device.
 
 ```bash
 wamn edge-device revoke --project "$PROJECT" --env "$ENV_FILE" --name device
