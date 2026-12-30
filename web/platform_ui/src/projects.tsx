@@ -8,6 +8,7 @@ import { createForm } from "@wfe/form";
 import {
   control,
   controlFields,
+  edgeDevice,
   envRoutes,
   member,
   permission,
@@ -23,6 +24,7 @@ import { AccessTable, GrantMembership } from "./membership";
 import { errorMessage, value } from "./outcome";
 import { outcomeMessage } from "./host-client";
 import { ControlHome, EnvironmentStatus } from "./control-home";
+import { EdgeDevices, EdgeDevice } from "./edge-devices";
 import { Roles, Role } from "./roles";
 import { createToggleJobs, type EnvironmentJob } from "./job-status";
 import { Environment } from "./env";
@@ -632,6 +634,17 @@ export const projectPages = {
     operation: permission.list.route.operation,
     component: Role,
   },
+  edgeDevices: {
+    path: "projects/:project/:env/edge-devices",
+    label: "Edge devices",
+    operation: edgeDevice.list.route.operation,
+    component: EdgeDevices,
+  },
+  edgeDevice: {
+    path: "projects/:project/:env/edge-devices/details/:device",
+    operation: edgeDevice.list.route.operation,
+    component: EdgeDevice,
+  },
   environmentMembers: {
     path: "projects/:project/:env/members",
     label: "Members",
@@ -681,6 +694,8 @@ export const controlSections: readonly ShellSection[] = [
       projectPages.environmentMembers,
       projectPages.roles,
       projectPages.role,
+      projectPages.edgeDevices,
+      projectPages.edgeDevice,
       {
         path: "projects/:project/:env/members/grant",
         label: "Grant membership",

@@ -239,6 +239,7 @@ export function ControlNavigation(props: {
             projectPages.liveReleases,
             projectPages.environmentMembers,
             projectPages.roles,
+            projectPages.edgeDevices,
           ].filter((route) => props.holds(route.operation, project(), env()))}
         >
           {(route) => (

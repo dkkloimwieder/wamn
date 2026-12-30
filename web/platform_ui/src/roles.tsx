@@ -1,8 +1,6 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createMemo, For, Show } from "solid-js";
 import { Button, FieldError } from "@wfe/components/fields";
-import { createForm } from "@wfe/form";
-import { FormView } from "@wfe/generator";
-import type { Outcome } from "@wamn/web-runtime";
+import { createRows, scope, SingleFieldForm, withRefusalMessage } from "./environment-records";
 import { envSegment } from "./address";
 import {
   controlFields,
@@ -13,91 +11,10 @@ import {
   type RoleRow,
   type UserRoleRow,
 } from "./control-client";
-import { errorMessage, value } from "./outcome";
+import { value } from "./outcome";
 import { MissingPage, RecordLink, RecordPage } from "./page";
-import { createLoad, createWrite, Records, StateBadge } from "./records";
+import { Records, StateBadge } from "./records";
 import type { ScreenProps } from "./shell";
-
-function scope(screen: ScreenProps) {
-  return { project: screen.params.project!, env: screen.params.env! };
-}
-
-function createRows<T>(read: () => Promise<readonly T[]>) {
-  const load = createLoad();
-  const [rows, setRows] = createSignal<readonly T[]>();
-  let generation = 0;
-  async function refresh() {
-    const current = ++generation;
-    load.setTrouble(undefined);
-    try {
-      const result = await read();
-      if (load.active() && current === generation) setRows(result);
-    } catch (error) {
-      if (load.active() && current === generation) {
-        setRows(undefined);
-        load.setTrouble(errorMessage(error));
-      }
-    }
-  }
-  createEffect(
-    () => read,
-    () => load.run(refresh),
-  );
-  return { rows, refresh, trouble: load.trouble, ...createWrite(load, refresh) };
-}
-
-function RoleForm(props: {
-  label: string;
-  submit: string;
-  choices?: () => { value: string; label: string }[];
-  invoke: (input: string) => Promise<Outcome<unknown>>;
-  refresh: () => Promise<void>;
-}) {
-  const defaults = { input: "" };
-  const [values, setValues] = createSignal(defaults);
-  const form = createForm({
-    values,
-    defaults: () => defaults,
-    onValuesChange: setValues,
-    validate: ({ input }) => (input.trim() ? {} : { form: `${props.label} is required.` }),
-    onSubmit: async ({ input }, context) => {
-      try {
-        value(await props.invoke(input));
-        if (!context.signal.aborted) {
-          setValues(defaults);
-          await props.refresh();
-        }
-        return { ok: true };
-      } catch (error) {
-        return { ok: false, errors: { form: errorMessage(error) } };
-      }
-    },
-  });
-  const submit = { id: "submit", label: props.submit };
-  return props.choices ? (
-    <FormView
-      description={
-        {
-          id: "grant-role",
-          fields: [{ field: "input", label: props.label, control: "select" }],
-          submit,
-        } as const
-      }
-      bindings={{ form, choices: { input: props.choices } }}
-    />
-  ) : (
-    <FormView
-      description={
-        {
-          id: "create-role",
-          fields: [{ field: "input", label: props.label, control: "text" }],
-          submit,
-        } as const
-      }
-      bindings={{ form }}
-    />
-  );
-}
 
 function createRoles(screen: ScreenProps) {
   const list = createRows(async () => value(await role.list(screen.transport, [scope(screen)])).roles);
@@ -127,7 +44,8 @@ export function Roles(props: ScreenProps) {
   const base = () => `projects/${encodeURIComponent(props.params.project!)}/${envSegment(props.params.env!)}/roles`;
   return (
     <>
-      <RoleForm
+      <SingleFieldForm
+        id="create-role"
         label={controlFields.createRole.role.title}
         submit="Create role"
         invoke={(roleName) => role.create(props.transport, [{ ...scope(props), role: roleName }])}
@@ -208,10 +126,7 @@ function Permissions(props: Detail) {
   const list = createRows(async () => {
     const result = await permission.list(props.screen.transport, [request()]);
     if (result.status === "refused" && result.code === "app_operations_unavailable") {
-      const envelope = result.detail;
-      const detail = envelope && typeof envelope === "object" && "detail" in envelope && envelope.detail;
-      if (detail && typeof detail === "object" && "message" in detail && typeof detail.message === "string")
-        throw new Error(detail.message);
+      withRefusalMessage(result);
     }
     return value(result).operations;
   });
@@ -295,7 +210,8 @@ function Holders(props: Detail) {
     <>
       <Show when={list.trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <Show when={!props.row.admin && props.row.active && choices().length}>
-        <RoleForm
+        <SingleFieldForm
+          id="grant-role"
           label="User or service"
           submit="Grant role"
           choices={choices}
