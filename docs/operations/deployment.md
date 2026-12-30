@@ -206,14 +206,22 @@ It first creates the `wamn-logs` namespace with the ownership metadata of the pl
 Each run replaces the writer account, so only the newest key is valid.
 It uses the pinned node image when it creates a cluster. [Kind configuration](../../deploy/kind/kind-config.yaml)
 Copy the kind values file to `platform-kind.yaml`.
-Add the printed `registryEndpoint` and `objectStore` blocks.
+Add the printed `registryEndpoint`, `objectStore`, and `postgres` blocks.
+The S3 backup endpoint uses the RustFS container address and TCP port 9000.
+The project NetworkPolicy permits this address and port through `objectStore.egress`.
+Both `kind-cluster-create` and `journey-cluster` prepare the `wamn-backups-platform` bucket and the `platform` namespace.
+Before `env create`, the journey calls `cargo xtask journey-inputs <org>/<env>`.
+Its `prepare_inputs` function prepares the `wamn-backups-<org>--<env>` bucket after it creates the environment namespace.
+Each bucket has a separate user with access to that bucket only.
+The command writes `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY` to the `wamn-backups` Secret in the corresponding namespace.
+Each run removes previous users for that bucket after it updates the Secret.
 The kind values file sets the publishing address to `localhost:5001`.
 If you set `registryEndpoint`, pods use the chart's registry Service by default.
 Set `podRegistry` to override the address that pods use. [Kind values](../../deploy/charts/platform/values-kind.yaml)
 Prepare the artifacts as [building](building.md#platform-artifacts) describes.
 
 Select the `kind-wamn-local` Kubernetes context.
-Install the infrastructure release to create and label the `platform` namespace.
+Install the infrastructure release to label the `platform` namespace.
 
 ```bash
 kubectl config use-context kind-wamn-local
@@ -544,7 +552,7 @@ A project with no active environment keeps no grant. The migration preserves exi
 Only org admins administer environments that you create later.
 
 If migration history is missing from an existing database, restore its matching backup.
-Before you reopen control or resume application traffic, restore [authority versions in the project databases](backup-and-recovery.md#recover-authority-after-a-system-database-restore).
+Follow the [system database recovery checks](backup-and-recovery.md#restore-the-system-database) before you resume traffic.
 Rebuild old bootstrap databases on kind and in development. [Cleanup](#cleanup)
 
 ### Org OAuth state key
@@ -970,7 +978,26 @@ Give each project its own `projects[].database` entry in the environment file.
 Set `instances`, `storage`, `cpu`, and `memory` in each `database` entry.
 Set `storage_class` in the same entry to select a Kubernetes StorageClass for the database disk.
 If you omit `storage_class`, Kubernetes uses the default storage class for the disk.
-To enable backups for a project, set `backup.cadence` and `backup.retention` in its `database` entry.
+Configure [the backup destination and network access](backup-and-recovery.md#configure-backups) before deployment.
+Set `postgres.backup` to null, or supply `bucketPrefix` and `provider` in the platform values.
+For `s3`, also supply `endpoint` and the Secret name in `secret`. For `gcs`, use pod identity.
+Set `systemDatabase.backup.cadence` and `systemDatabase.backup.retention` to override the system defaults below.
+Set `projects[].database.backup` to control backups for each project.
+If you omit `backup`, WAMN enables backups only when `prod` is true and the platform has a backup destination.
+Set `backup: {enabled: false}` to turn backups off.
+Set `backup: {}` to turn backups on with the defaults. This requires a backup destination.
+To change the schedule or retention, set these fields in the `database` entry.
+
+```yaml
+backup:
+  enabled: true
+  cadence: "0 0 2 * * *"
+  retention: 14d
+```
+
+The example shows the defaults. Use six fields for the schedule, with seconds first.
+For retention, use a positive integer followed by `d` for days, `w` for weeks, or `m` for months.
+WAMN saves the effective settings when you apply the environment. A refresh uses the saved settings.
 
 ### Event retention
 

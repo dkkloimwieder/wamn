@@ -189,6 +189,13 @@ If the environment has no active project deployments with applied configuration,
 If `target_id` is `NULL`, the route uses the only active target. If zero or multiple targets are active, it returns `not_found` for `target`.
 If the environment does not exist, the route returns `env_not_found` for `env`.
 
+An org admin runs `wamn env restore ORG/ENV --project PROJECT [--to TIME] [--confirm PROJECT]`.
+Use an RFC 3339 time with an offset. Omit `--to` to restore to the end of the archive.
+To replace a live database, repeat the project name with `--confirm`.
+Control checks org authority again when it records the start of `project_env.restore`.
+The CLI waits for the environment Job and prints its result.
+The project can be inactive. The Cluster can be absent.
+
 To deactivate a project in an environment, Control sends `project_env.deactivate` to the env worker.
 Their Jobs call installer-owned role and database interfaces and then the environment lifecycle owner.
 An org administrator can remove the deployment of an inactive project.
