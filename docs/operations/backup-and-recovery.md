@@ -111,7 +111,7 @@ Compare the restored state with independent records.
 
 Use this procedure for a lost or live database. For individual rows, use a [separate Cluster](#restore-to-a-separate-cluster).
 **A restore to a specific time discards every row change after `--to` across the whole project.**
-Plan downtime for the full restore Job. On kind with a small database, the Job took 3 to 9 minutes.
+Plan downtime for the full restore Job. On kind with a small database, the Job took 3 to 4 minutes.
 A larger database takes longer. The Job also waits for old message IDs to expire in the NATS stream.
 
 1. Pause traffic and writers for the project. Keep control available to operators.
