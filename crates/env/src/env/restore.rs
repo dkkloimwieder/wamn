@@ -172,12 +172,29 @@ fn recovery_windows(mut status: Value) -> anyhow::Result<BTreeMap<String, Window
     }
 }
 
-fn check_source(source: &Recovery, status: Value) -> anyhow::Result<()> {
+fn past_live(state: &Restoring) -> bool {
+    state.phase != RestorePhase::Live
+}
+
+fn require_status(previous: Option<&Restoring>, status: Option<&Value>) -> anyhow::Result<()> {
+    ensure!(
+        status.is_some() || previous.is_some_and(past_live),
+        "The existing Cluster has no backup status."
+    );
+    Ok(())
+}
+
+fn check_source(state: &Restoring, status: Option<Value>) -> anyhow::Result<()> {
+    require_status(Some(state), status.as_ref())?;
+    let Some(status) = status else {
+        return Ok(());
+    };
     let windows = recovery_windows(status)?;
+    let source = &state.source;
     ensure!(
         windows
             .get(&source.archive)
-            .is_some_and(|window| window.covers(source.target_time)),
+            .map_or(past_live(state), |window| window.covers(source.target_time)),
         "The saved archive has no usable base backup."
     );
     Ok(())
@@ -206,15 +223,25 @@ fn plan(
         to.is_none_or(|time| time <= now),
         "The recovery target is in the future. Current time is {now}."
     );
+    let retry = previous.filter(|state| past_live(state));
+    let current = retry.map_or(current, |state| state.source.archive.as_str());
     let current_start = archive_start(cluster, current).context("invalid project archive name")?;
     let windows = status.map(recovery_windows).transpose()?;
     let (source, start) = if let Some(target) = to {
+        let unfinished = retry
+            .map(|state| {
+                archive_start(cluster, &state.first_unfinished_archive)
+                    .context("invalid first unfinished archive name")
+            })
+            .transpose()?;
         windows
             .iter()
             .flat_map(BTreeMap::keys)
             .filter_map(|name| Some((name.as_str(), archive_start(cluster, name)?)))
             .chain([(current, current_start)])
-            .filter(|(_, start)| *start <= target.naive_utc())
+            .filter(|(_, start)| {
+                *start <= target.naive_utc() && unfinished.is_none_or(|first| *start < first)
+            })
             .max_by_key(|(_, start)| *start)
             .context("No known archive started at or before the recovery target.")?
     } else {
@@ -222,7 +249,7 @@ fn plan(
     };
     if let Some(windows) = &windows {
         let window = windows.get(source);
-        if !window.is_some_and(|window| window.covers(to)) {
+        if !window.map_or(retry.is_some(), |window| window.covers(to)) {
             if to.is_none() {
                 anyhow::bail!("The current archive has no successful base backup.");
             }
@@ -237,13 +264,17 @@ fn plan(
             anyhow::bail!("{description} No base backup exists yet.");
         }
     }
+    let archive = format!("{cluster}-r{}", now.format(ARCHIVE_TIME));
     Ok(Restoring {
         source: Recovery {
             archive: source.to_owned(),
             target_time: to,
         },
-        archive: format!("{cluster}-r{}", now.format(ARCHIVE_TIME)),
-        phase: if previous.is_some_and(|r| r.phase != RestorePhase::Live) {
+        first_unfinished_archive: retry
+            .map_or(&archive, |state| &state.first_unfinished_archive)
+            .clone(),
+        archive,
+        phase: if retry.is_some() {
             RestorePhase::Recovering
         } else {
             RestorePhase::Live
@@ -348,7 +379,7 @@ async fn cancel_restore(
         applied
             .restoring
             .as_ref()
-            .is_some_and(|state| state.phase == RestorePhase::Live),
+            .is_some_and(|state| !past_live(state)),
         "Cannot cancel recovery after database replacement."
     );
     applied.restoring = None;
@@ -402,7 +433,7 @@ pub(super) async fn run(
         action != Action::Start || existing.is_none() || request.confirmed,
         "To replace the existing database Cluster, add --confirm {project}."
     );
-    let archive_live = existing.is_some() && previous.is_none_or(|r| r.phase == RestorePhase::Live);
+    let archive_live = existing.is_some() && !previous.is_some_and(past_live);
     if archive_live {
         let plugins = existing
             .as_ref()
@@ -421,10 +452,9 @@ pub(super) async fn run(
     }
     if action == Action::Start {
         let status = platform.cluster.recovery_status(&cluster).await?;
-        ensure!(
-            status.is_some() || existing.is_none(),
-            "The existing Cluster has no backup status."
-        );
+        if existing.is_some() {
+            require_status(previous, status.as_ref())?;
+        }
         let state = plan(
             &cluster,
             &applied.archive,
@@ -441,15 +471,10 @@ pub(super) async fn run(
             .as_mut()
             .context("restore state is absent")?;
         if existing.is_some() {
-            let status = platform
-                .cluster
-                .recovery_status(&cluster)
-                .await?
-                .context("The existing Cluster has no backup status.")?;
-            check_source(&state.source, status)?;
+            check_source(state, platform.cluster.recovery_status(&cluster).await?)?;
         }
         // Do not allow a deploy while rebuilding a lost recovery.
-        if state.phase != RestorePhase::Live {
+        if past_live(state) {
             state.phase = RestorePhase::Recovering;
         }
     }
@@ -839,20 +864,110 @@ mod tests {
     #[test]
     fn replacement_requires_the_saved_base_backup() -> anyhow::Result<()> {
         let now = Utc::now();
-        let mut source = Recovery {
-            archive: "db".into(),
-            target_time: Some(now),
-        };
+        let mut state = plan("db", "db", None, Some(now), None, now)?;
         let status = |first| {
-            json!({"serverRecoveryWindow": {
+            Some(json!({"serverRecoveryWindow": {
                 "db": {"firstRecoverabilityPoint": first},
                 "db-r19700101t000020000000": {"firstRecoverabilityPoint": now, "lastSuccessfulBackupTime": now}
-            }})
+            }}))
         };
-        check_source(&source, status(now))?;
-        assert!(check_source(&source, status(now + Duration::from_secs(1))).is_err());
-        source.target_time = None;
-        assert!(check_source(&source, status(now)).is_err());
+        check_source(&state, status(now))?;
+        assert!(check_source(&state, status(now + Duration::from_secs(1))).is_err());
+        state.source.target_time = None;
+        assert!(check_source(&state, status(now)).is_err());
+        Ok(())
+    }
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(seconds, 0).unwrap()
+    }
+
+    #[test]
+    fn retries_exclude_every_unfinished_archive() -> anyhow::Result<()> {
+        let source = "db-r19700101t000010000000";
+        let mut first = plan("db", source, None, Some(at(40)), None, at(50))?;
+        first.phase = RestorePhase::Recovering;
+        let backup = |time| {
+            json!({
+                "firstRecoverabilityPoint": at(time),
+                "lastSuccessfulBackupTime": at(time)
+            })
+        };
+        for present in [false, true] {
+            let status = || {
+                present.then(|| {
+                    json!({"serverRecoveryWindow": {
+                        "db": backup(5),
+                        (first.archive.as_str()): backup(51)
+                    }})
+                })
+            };
+            for target in [Some(at(20)), None] {
+                let previous = Some(&first);
+                let windows = status();
+                require_status(previous, windows.as_ref())?;
+                let second = plan("db", &first.archive, previous, target, windows, at(60))?;
+                assert_eq!(second.source.archive, source);
+                assert_eq!(
+                    action(Some(&second), target, Some(&first.archive)),
+                    Action::Replace
+                );
+                check_source(&second, status())?;
+                for applied in [&first.archive, &second.archive] {
+                    let mut windows = status();
+                    if let Some(value) = &mut windows {
+                        value["serverRecoveryWindow"][second.archive.as_str()] = backup(61);
+                    }
+                    let third = plan("db", applied, Some(&second), Some(at(70)), windows, at(80))?;
+                    assert_eq!(third.source.archive, source);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_cluster_requires_status_before_replacement() -> anyhow::Result<()> {
+        let live = plan("db", "db", None, None, None, at(10))?;
+        let status = json!({"serverRecoveryWindow": {"db": {"lastSuccessfulBackupTime": at(5)}}});
+        for previous in [None, Some(&live)] {
+            assert!(require_status(previous, None).is_err());
+            require_status(previous, Some(&status))?;
+        }
+        assert!(check_source(&live, None).is_err());
+        check_source(&live, Some(status))?;
+        let next = plan("db", "db", Some(&live), Some(at(15)), None, at(20))?;
+        assert_eq!(next.first_unfinished_archive, next.archive);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_can_use_a_newer_finished_archive() -> anyhow::Result<()> {
+        let newer = "db-r19700101t000020000000";
+        let status = || {
+            Some(json!({"serverRecoveryWindow": {
+                "db": {"firstRecoverabilityPoint": at(5)},
+                (newer): {"firstRecoverabilityPoint": at(30)}
+            }}))
+        };
+        let mut first = plan("db", newer, None, Some(at(10)), status(), at(50))?;
+        assert_eq!(first.source.archive, "db");
+        first.phase = RestorePhase::Recovering;
+        let retry = |target| {
+            plan(
+                "db",
+                &first.archive,
+                Some(&first),
+                Some(at(target)),
+                status(),
+                at(70),
+            )
+        };
+        assert_eq!(retry(60)?.source.archive, newer);
+        assert!(retry(25).is_err());
+        assert!(retry(4).is_err());
+        first.source.target_time = Some(at(4));
+        assert!(check_source(&first, status()).is_err());
         Ok(())
     }
 

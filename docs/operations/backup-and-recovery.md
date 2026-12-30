@@ -122,14 +122,16 @@ Allow up to two extra minutes of downtime. The Job waits for old message IDs to 
    The message gives the archive start time and the first possible recovery time.
    For the first archive, it identifies the archive by name instead of a start time.
    If no base backup exists, it reports that fact instead of a recovery time.
-   Only a missing Cluster can use the saved archive without ObjectStore status.
-   The command then knows only that archive, and it refuses a target time before the start of that archive.
+   Without ObjectStore status, the command replaces only a missing Cluster or a Cluster from an unfinished restore.
+   The command then knows only the saved archive, and it refuses a target time before the start of that archive.
    In that case, make sure that the archive contains a suitable base backup before you start.
 
    After database loss, recovery can fail after the command removes the old Cluster.
    This can occur if the target time is later than the last archived write. WAMN keeps the archives.
    If this occurs, repeat the command with an earlier `--to` time.
    If a replacement Cluster exists, include `--confirm PROJECT`.
+   Until a restore finishes, the command never reads from the new archive of an unfinished restore.
+   Without `--to`, it uses the saved source archive again.
 3. Sign in as an administrator of the target organization.
    For a missing Cluster, run the first command. For an existing Cluster, repeat the project name with `--confirm PROJECT`.
    The second example replaces a live database at a specific recovery time.

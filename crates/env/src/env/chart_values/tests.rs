@@ -432,9 +432,11 @@ async fn registered_database_and_restore_state_control_project_selection() -> an
     assert!(check_clusters(&lock, org, env, &[], &exists).await.is_err());
     let (hosted, _) = sql::host_projects(&lock, org, env, &[], None).await?;
     assert!(hosted.contains(&triple.project));
+    let archive = format!("{}-r20261229t195000000000", applied.archive);
     applied.restoring = Some(Restoring {
         source: Recovery { archive: applied.archive.clone(), target_time: None },
-        archive: format!("{}-r20261229t195000000000", applied.archive),
+        first_unfinished_archive: archive.clone(),
+        archive,
         phase: RestorePhase::Live,
         writes_at_risk: false,
     });
