@@ -1088,7 +1088,11 @@ The SQL function `wamn_authority.platform_principal` defines its ID.
 Its email is `<component>@<platform-domain>`.
 The `user_platform_principal_check` constraint pins each name and id pair, and it refuses a `wamn:` name on another type.
 `wamn_app` has only `SELECT` on `platform."user"`.
-The database is the org boundary, so `platform."user"` has no `project_id`, no row policy, and no project key index. Its key is `id`, and `email` is unique in the database.
+The database is the org boundary, so `platform."user"` has no `project_id`, no row policy, and no project key index. Its key is `id`.
+Only active rows must have unique email addresses.
+A new invitation never reuses an old user row.
+After a system restore, control first disables the old row for the same email address.
+It then adds the new user. The old row keeps its ID, email address and history.
 
 The [platform principal owner](../../crates/env/src/env_fill.rs) renders the platform rows of a project database.
 It refuses a platform domain that is not a valid domain name.

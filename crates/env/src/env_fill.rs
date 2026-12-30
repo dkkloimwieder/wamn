@@ -47,9 +47,7 @@ pub async fn fill(
         wamn_principal::PlatformComponent::Provisioning,
     )
     .await?;
-    for (id, authority) in authorities {
-        app::write_project_authority(&mut project, &id, issuer, &authority).await?;
-    }
+    app::write_project_authorities(&mut project, issuer, &authorities).await?;
     project.commit().await?;
     Ok(())
 }

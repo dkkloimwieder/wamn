@@ -11,7 +11,7 @@ pub use user::{disable_connection_services, write_user};
 
 use sqlx::types::Uuid;
 use wamn_authentication::administration::{
-    AppUser, VersionedProjectAuthority, project_administration,
+    AppUser, ProjectAuthority, VersionedProjectAuthority, project_administration,
 };
 use wamn_identity_protocol::PrincipalId;
 
@@ -25,6 +25,45 @@ pub async fn write_project_authority(
     issuer: &str,
     snapshot: &VersionedProjectAuthority,
 ) -> Result<(), IdentityError> {
+    if let Some(change) = lock_authority(target, principal, snapshot).await? {
+        apply_authority(target, issuer, &change).await?;
+    }
+    Ok(())
+}
+
+/// Reconcile snapshots supplied in principal ID order.
+pub async fn write_project_authorities(
+    target: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    issuer: &str,
+    snapshots: &[(PrincipalId, VersionedProjectAuthority)],
+) -> Result<(), IdentityError> {
+    // A single write can hold the new user's version while waiting for the
+    // old user's email. Lock all versions in ID order before freeing emails.
+    let mut changes = Vec::with_capacity(snapshots.len());
+    for (principal, snapshot) in snapshots {
+        if let Some(change) = lock_authority(target, principal, snapshot).await? {
+            changes.push(change);
+        }
+    }
+    for active in [false, true] {
+        for change in changes.iter().filter(|c| c.authority.is_some() == active) {
+            apply_authority(target, issuer, change).await?;
+        }
+    }
+    Ok(())
+}
+
+struct AuthorityChange<'a> {
+    principal: &'a PrincipalId,
+    authority: Option<&'a ProjectAuthority>,
+    clear_roles: bool,
+}
+
+async fn lock_authority<'a>(
+    target: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    principal: &'a PrincipalId,
+    snapshot: &'a VersionedProjectAuthority,
+) -> Result<Option<AuthorityChange<'a>>, IdentityError> {
     let id = Uuid::from(*principal);
     let previous: Option<i64> = sqlx::query_scalar(
         "SELECT version FROM platform.user_authority_version WHERE principal_id = $1 FOR UPDATE",
@@ -51,17 +90,28 @@ pub async fn write_project_authority(
     .fetch_one(&mut **target)
     .await
     .map_err(|error| database_error(&error))?;
-    if version != snapshot.version {
-        return Ok(());
-    }
-    let Some(authority) = &snapshot.authority else {
+    Ok((version == snapshot.version).then_some(AuthorityChange {
+        principal,
+        authority: snapshot.authority.as_ref(),
+        clear_roles: matches!(
+            (previous, snapshot.loss_version),
+            (Some(applied), Some(loss)) if loss > applied
+        ),
+    }))
+}
+
+async fn apply_authority(
+    target: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    issuer: &str,
+    change: &AuthorityChange<'_>,
+) -> Result<(), IdentityError> {
+    let principal = change.principal;
+    let Some(authority) = change.authority else {
         return user::disable_project_user(target, principal).await;
     };
-    if let (Some(applied), Some(loss)) = (previous, snapshot.loss_version)
-        && loss > applied
-    {
+    if change.clear_roles {
         sqlx::query("DELETE FROM platform.user_role WHERE user_id = $1")
-            .bind(id)
+            .bind(Uuid::from(*principal))
             .execute(&mut **target)
             .await
             .map_err(|error| database_error(&error))?;
