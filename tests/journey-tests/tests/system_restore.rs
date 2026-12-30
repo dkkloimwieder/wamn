@@ -17,6 +17,7 @@ use common::{
 };
 use hyper::StatusCode;
 use serde_json::json;
+use wamn_registry::name;
 
 common::journey! {
     async fn system_restore() -> anyhow::Result<()> {
@@ -48,6 +49,12 @@ common::journey! {
             command.args(["platform", "deploy"]).arg(file.path()).arg("--chart").arg(&cluster.outputs.bundle);
             command
         };
+        // The recovery procedure stops control first and starts it again after the deploy.
+        let control = name::control_resource(&org.name);
+        let scale_control = async |replicas| {
+            common::scale_deployment(&cluster.client, org.name.as_str(), &control, replicas, COMMAND_DEADLINE).await
+        };
+        scale_control(0).await?;
         wait_archived(cluster.observe_system().await?).await?;
         lose_database(cluster, PLATFORM, SYSTEM_CLUSTER).await?;
         refused_output(deploy()).await?;
@@ -59,6 +66,7 @@ common::journey! {
             common::run(command).await.map(drop)
         };
         recover().await?;
+        scale_control(1).await?;
         ensure!(org.renewal_status().await? == StatusCode::UNAUTHORIZED, "restored session still renews");
         org.sign_in(&email, &password).await?;
         require_access(env).await?;
