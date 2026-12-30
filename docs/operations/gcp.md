@@ -1250,13 +1250,13 @@ A build without `--cluster` pins no UI.
 The build commands need the release checkout root, and `wamn platform deploy`, `wamn platform rollout`, `wamn org create`, and `wamn web upload` need no checkout.
 The Docker configuration under `DOCKER_CONFIG` listed only the gcloud credential helper.
 The platform values file sets `gcp.buckets.web` to `wamn-dev-web`.
-For a first install, use the deploy command as shown. For an upgrade, omit `--system-database new`.
+For a first install, add `--system-database new` to the deploy command.
 Before rollout, [prepare the OAuth state key](deployment.md#org-oauth-state-key) for each existing org.
 
 ```bash
 pnpm install --offline
 cargo xtask build-platform --registry us-central1-docker.pkg.dev/wamn-dev/wamn --out '<bundle folder>' --cluster '<platform values file>'
-wamn platform deploy '<platform values file>' --chart '<bundle folder>' --system-database new
+wamn platform deploy '<platform values file>' --chart '<bundle folder>'
 wamn platform rollout
 ```
 
