@@ -58,6 +58,7 @@ use wamn_package::registered_operation::RegisteredOperation;
 use wamn_registry::{OrgId, Triple, name};
 
 pub(crate) mod activity;
+pub(crate) mod backup;
 pub(crate) mod capture;
 pub(crate) mod cluster;
 pub(crate) use cluster::{Cluster, Observed, exec, run};
@@ -214,7 +215,7 @@ const FIELD_MANAGER: &str = "wamn-journey-observer";
 static RUNNING: Mutex<usize> = Mutex::new(0);
 static FREED: Condvar = Condvar::new();
 
-async fn load_cluster() -> anyhow::Result<Cluster> {
+pub(super) async fn load_cluster() -> anyhow::Result<Cluster> {
     Cluster::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).await
 }
 
