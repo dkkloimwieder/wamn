@@ -167,21 +167,21 @@ function Permissions(props: Detail) {
               { id: "action", header: "Action" },
             ]}
             cells={{
-              action: ({ row }) => (
+              action: (cell) => (
                 <>
-                  <Show when={!row.grantable}>{row.admin_only ? "Admin only" : "Every member"}</Show>
-                  <Show when={!props.row.admin && (row.selected || (props.row.active && row.grantable))}>
+                  <Show when={!cell.row.grantable}>{cell.row.admin_only ? "Admin only" : "Every member"}</Show>
+                  <Show when={!props.row.admin && (cell.row.selected || (props.row.active && cell.row.grantable))}>
                     <Button
                       disabled={list.pending()}
                       onClick={() =>
                         void list.write(() =>
-                          (row.selected ? permission.revoke : permission.grant)(props.screen.transport, [
-                            { ...request(), operation: row.operation },
+                          (cell.row.selected ? permission.revoke : permission.grant)(props.screen.transport, [
+                            { ...request(), operation: cell.row.operation },
                           ]),
                         )
                       }
                     >
-                      {row.selected ? "Revoke" : "Grant"}
+                      {cell.row.selected ? "Revoke" : "Grant"}
                     </Button>
                   </Show>
                 </>
