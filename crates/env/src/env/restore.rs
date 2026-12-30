@@ -318,10 +318,14 @@ fn action(previous: Option<&Restoring>, to: Option<DateTime<Utc>>, live: Option<
     }
 }
 
-fn archive_live(action: &Action, present: bool, previous: Option<&Restoring>) -> bool {
-    present
-        && matches!(action, Action::Start | Action::Replace)
+fn archive_live(action: &Action, deleting: Option<bool>, previous: Option<&Restoring>) -> bool {
+    let Some(deleting) = deleting else {
+        return false;
+    };
+    // The earlier attempt handled the last writes before starting deletion.
+    matches!(action, Action::Start | Action::Replace)
         && !previous.is_some_and(unfinished)
+        && !(deleting && previous.is_some_and(|state| state.phase == RestorePhase::Live))
 }
 
 fn replace(cluster: &str, state: &mut Restoring, now: DateTime<Utc>) -> anyhow::Result<()> {
@@ -463,11 +467,12 @@ pub(super) async fn run(
         action != Action::Start || existing.is_none() || request.confirmed,
         "To replace the existing database Cluster, add --confirm {project}."
     );
-    let archive_live = archive_live(&action, existing.is_some(), previous);
+    let deleting = existing.as_ref().map(|cluster| cluster.deleting);
+    let archive_live = archive_live(&action, deleting, previous);
     if archive_live {
         let plugins = existing
             .as_ref()
-            .and_then(|(_, object)| object["spec"]["plugins"].as_array());
+            .and_then(|cluster| cluster.data["spec"]["plugins"].as_array());
         let archiving = plugins
             .is_some_and(|plugins| plugins.iter().any(|plugin| plugin["isWALArchiver"] == true));
         ensure!(
@@ -561,6 +566,10 @@ pub(super) async fn run(
                     }
                 }
             }
+            // Keep the storage NetworkPolicy until PostgreSQL archives its last WAL segment.
+            target
+                .remove_restore_cluster(&cluster, existing.map(|cluster| cluster.uid))
+                .await?;
             // Uninstall also accepts an absent release or an interrupted first install.
             helm::uninstall(
                 target,
@@ -569,9 +578,6 @@ pub(super) async fn run(
                 Wait::DeleteUntil(deadline),
             )
             .await?;
-            target
-                .remove_restore_cluster(&cluster, existing.map(|(uid, _)| uid))
-                .await?;
             let state = applied
                 .restoring
                 .as_mut()
@@ -1026,11 +1032,14 @@ mod tests {
             let previous = Some(&state);
             let live = Some(state.archive.as_str());
             let same = action(previous, None, live);
-            assert!(!archive_live(&same, true, previous));
+            assert!(!archive_live(&same, Some(false), previous));
             let to = Some(at(20));
             let change = action(previous, to, live);
             assert_eq!(change, Action::Start);
-            assert_eq!(archive_live(&change, true, previous), phase == Finishing);
+            assert_eq!(
+                archive_live(&change, Some(false), previous),
+                phase == Finishing
+            );
             assert_eq!(require_status(previous, None).is_err(), phase == Finishing);
             let status = json!({"serverRecoveryWindow": {
                 (state.archive.as_str()): {"firstRecoverabilityPoint": at(15)}
@@ -1054,6 +1063,17 @@ mod tests {
     }
 
     #[test]
+    fn live_retry_skips_archiving_during_cluster_deletion() -> anyhow::Result<()> {
+        let state = plan("db", "db", None, None, None, at(10))?;
+        let retry = action(Some(&state), None, Some("db"));
+        assert_eq!(retry, Action::Replace);
+        assert!(archive_live(&retry, Some(false), Some(&state)));
+        assert!(!archive_live(&retry, Some(true), Some(&state)));
+        assert!(archive_live(&Action::Start, Some(true), None));
+        Ok(())
+    }
+
+    #[test]
     fn replacement_resumes_with_a_fresh_archive() -> anyhow::Result<()> {
         use RestorePhase::{AwaitingDeploy, Finishing, Live, Recovering};
 
@@ -1063,7 +1083,7 @@ mod tests {
                 state.phase = phase;
                 let lost = action(Some(&state), to, None);
                 assert_eq!(lost, Action::Replace);
-                assert!(!archive_live(&lost, false, Some(&state)));
+                assert!(!archive_live(&lost, None, Some(&state)));
                 assert!(replace("db", &mut state, at(10)).is_err());
                 replace("db", &mut state, at(20))?;
                 assert_eq!(state.phase, if phase == Live { Live } else { Recovering });
@@ -1077,7 +1097,7 @@ mod tests {
                 let resume = action(Some(&state), to, old);
                 assert_eq!(resume, Action::Replace);
                 assert_eq!(
-                    archive_live(&resume, old.is_some(), Some(&state)),
+                    archive_live(&resume, old.map(|_| false), Some(&state)),
                     phase == Live
                 );
                 replace("db", &mut state, at(30))?;

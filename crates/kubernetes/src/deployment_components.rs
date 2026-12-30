@@ -43,6 +43,14 @@ pub const POSTGRES_SETTINGS_CONFIG_MAP: &str = "wamn-platform";
 /// The ConfigMap data key for the installation PostgreSQL settings.
 pub const POSTGRES_SETTINGS_KEY: &str = "postgres.json";
 
+/// The existing project Cluster observed before restore.
+#[derive(Debug)]
+pub struct RestoreCluster {
+    pub uid: String,
+    pub deleting: bool,
+    pub data: Value,
+}
+
 /// Installation settings for project databases in an environment.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PostgresSettings {
@@ -889,7 +897,7 @@ impl Target {
         &self,
         cluster: &str,
         release: &str,
-    ) -> anyhow::Result<Option<(String, Value)>> {
+    ) -> anyhow::Result<Option<RestoreCluster>> {
         let clusters = database_clusters(&self.client, &self.namespace);
         let Some(object) = request(clusters.get_opt(cluster)).await? else {
             return Ok(None);
@@ -899,10 +907,11 @@ impl Target {
             "Cluster {cluster} does not belong to {release}"
         );
         project_database(&object)?;
-        Ok(Some((
-            object.metadata.uid.context("Cluster has no UID")?,
-            object.data,
-        )))
+        Ok(Some(RestoreCluster {
+            uid: object.metadata.uid.context("Cluster has no UID")?,
+            deleting: object.metadata.deletion_timestamp.is_some(),
+            data: object.data,
+        }))
     }
 
     /// Report failed database Jobs while the Cluster waits for recovery.
