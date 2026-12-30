@@ -1715,6 +1715,10 @@ To change the client version of an app:
 2. Set `client` for the app in the environment document.
 3. Run `wamn env apply --env env.yaml`.
 
+If a release changes both the app and its client, deploy the app first. Then apply the new client.
+The old client must work with the new app until the apply is done.
+If the app needs other environment changes before its deploy, apply those first. Keep the old client version in that apply.
+
 `wamn deploy`, `wamn rollback` and an app stop keep the client version.
 After an app rollback, make sure that the client works with the older release.
 To go back to an older client, set `client.web` to the older digest and run `wamn env apply --env env.yaml` again.

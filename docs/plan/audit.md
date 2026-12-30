@@ -49,6 +49,8 @@ This section is the one order of work for WAMN. It was added on 2026-12-12 at th
 
 **Owner priorities.** Correctness and security first. Then removal of accidental complexity. Then a deployed product. Workflows last. Benchmarks have ended.
 
+**Order accepted on 2026-12-30.** First the faults `wamn-vux3x`, `wamn-uuoc0` and `wamn-jzz6h`. Then the [connection screens in the console](#f-product-carried-in). Then the Google Cloud preparation (group E).
+
 **Limits that hold for every group.** No kind or cluster run without the owner's authorization. No change to an upstream crate or operator. The GKE cluster `wamn` was deleted on 2026-12-12 (F, `docs/operations/gcp.md` on branch `inv-bench`), so group E needs a new cluster, which needs authorization inside the 150 USD per month budget.
 
 ### A. Done: PostgreSQL 19 and change capture
@@ -156,7 +158,8 @@ This is the repository plan's Epic 7. It was the open epic when the benchmarks b
 | --- | --- | --- |
 | Application role editor in the platform UI (roles, permissions, role grants) | `wamn-szika`, P1 | Open. No role screen files under `apps/platform_ui/src` (I, by file name). |
 | Inventory containment overlay | `docs/plan/inv-app-containment.md` | Not built. No package under `apps/` (F). It needs an overlay route to replace the same route of its base (owner ruling 2026-11-27); whether that is built is NV. |
-| Inventory client follow-ups | `wamn-reuv3`, `wamn-ypi2j`, `wamn-mliel`, `wamn-ryze9`, `wamn-grcxv` (an owner question), `wamn-vux3x` | Open. |
+| Inventory client follow-ups | `wamn-reuv3`, `wamn-ypi2j`, `wamn-mliel`, `wamn-ryze9`, `wamn-grcxv` (an owner question) | Open. |
+| `env apply` publishes the web client version | `wamn-vux3x`, `wamn-uuoc0` | Merged on 2026-12-30. The project chart publishes the client versions of a project in one Service, and an app deploy or rollback keeps them ([web client files](../operations/deployment.md#web-client-files)). The same branch makes the CLI and the console read a Job status again after a lost read. |
 | The example application uses a connection | Owner direction 2026-10-31 | Not started. `apps/wamn_inventory/wamn.k` declares none (F). |
 | Inventory application leftovers | `wamn-q4i6i.22` to `.27` | Open, P3. |
 | Environment and project activation and deactivation routes return compute Jobs. The CLI and platform UI wait for them. | Owner ruling 2026-12-14, `wamn-5ekrd` | Merged on 2026-12-29 (epic `wamn-cfykv`: `wamn-cfykv.1`, `wamn-sl4zc`, `wamn-mbdzv`, `wamn-028kp`, `wamn-cfykv.2`, `wamn-cfykv.3`). One kind journey passed, `project_deactivation_refuses_access_and_preserves_its_sibling`. Not run on GCP. |
@@ -1269,7 +1272,7 @@ Known limits:
 
 - `inventory.history`, `inventory.trace` and `inventory.transaction` are read every 10 seconds, because the package excludes `inv_trx` and `inv_trx_line` from capture.
 - The default Google load balancer ends a stream after 30 seconds (`wamn-vz7sy`).
-- The consumer of a removed handler can stay for up to 7 days (`wamn-jzz6h`).
+- The consumer of a removed handler stays for up to 7 days. Owner decision 2026-12-30: the wait stays, because it keeps the messages of a handler that a rollback brings back (`wamn-jzz6h`, closed).
 - A view over a materialized view counts only the tables below it (`wamn-k42s9.9`).
 
 ## What the workflow and edge work get from this audit
