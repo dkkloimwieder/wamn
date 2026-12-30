@@ -177,7 +177,7 @@ wamn edge-device revoke --project "$PROJECT" --env "$ENV_FILE" --name device
 ```
 
 You cannot reuse a revoked name in that project and environment.
-If identity fails during `create` or `revoke`, repeat that command.
+If identity fails during `create` or `revoke`, repeat that command. If a revoke failed, you can also use Repeat revoke on the page of the device in the org console.
 The old token can already be invalid.
 
 The application can accept an old token for up to `revocation_seconds` of the environment after rotation or revocation.

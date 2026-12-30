@@ -19,6 +19,13 @@ import { value } from "./outcome";
 
 type Navigation = Parameters<NonNullable<DashboardShellProps["navigation"]>>[0];
 
+function environmentIcon(route: ShellRoute): IconName {
+  if (route === projectPages.workloads) return "grid";
+  if (route === projectPages.liveReleases) return "view";
+  if (route === projectPages.edgeDevices) return "controls";
+  return "people";
+}
+
 export function ControlNavigation(props: {
   org: string;
   aud: string;
@@ -246,7 +253,7 @@ export function ControlNavigation(props: {
             <Link
               href={href(route)}
               label={route.label}
-              icon={route === projectPages.workloads ? "grid" : route === projectPages.liveReleases ? "view" : "people"}
+              icon={environmentIcon(route)}
               active={withinRoute(href(route))}
             />
           )}

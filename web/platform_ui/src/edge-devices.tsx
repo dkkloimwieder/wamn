@@ -18,6 +18,10 @@ function createDevices(screen: ScreenProps) {
   );
 }
 
+function loginExpired(expiry: Date) {
+  return expiry.getTime() <= Date.now();
+}
+
 function LoginExpiry(props: { expiry?: string | null }) {
   const expiry = createMemo(() => (props.expiry ? new Date(props.expiry) : undefined));
   return (
@@ -25,7 +29,7 @@ function LoginExpiry(props: { expiry?: string | null }) {
       {(date) => (
         <>
           <ValueDisplay value={date().toISOString()} format="datetime" />{" "}
-          <Show when={date().getTime() <= Date.now()}>
+          <Show when={loginExpired(date())}>
             <Badge tone="warning">expired</Badge>
           </Show>
         </>
@@ -137,6 +141,21 @@ export function EdgeDevice(props: ScreenProps) {
           const remove = (app: string) =>
             list.write(() => connectionApp.revoke(transport, [{ ...request(), app }]).then(withRefusalMessage));
           const editable = () => row().state !== "revoked";
+          const canRepeat = () => {
+            const expiry = row().expires_at;
+            return expiry && !loginExpired(new Date(expiry));
+          };
+          const revoke = () =>
+            list.write(async () => {
+              try {
+                const result = await edgeDevice.revoke(transport, [request()]).then(withRefusalMessage);
+                value(result);
+                return result;
+              } catch (error) {
+                await list.refresh();
+                throw error;
+              }
+            });
           return (
             <>
               <RecordPage
@@ -148,7 +167,19 @@ export function EdgeDevice(props: ScreenProps) {
                   [fields.expires_at.title, <LoginExpiry expiry={row().expires_at} />],
                 ]}
                 actions={
-                  <Show when={editable()}>
+                  <Show
+                    when={editable()}
+                    fallback={
+                      <Show when={canRepeat()}>
+                        <Button disabled={list.pending()} onClick={() => void revoke()}>
+                          Repeat revoke
+                        </Button>
+                        <span>
+                          If the revoke reported an error, the device can still have a NATS login. Repeat the revoke.
+                        </span>
+                      </Show>
+                    }
+                  >
                     <Button disabled={list.pending()} onClick={() => setConfirming(true)}>
                       Revoke device
                     </Button>
@@ -165,7 +196,7 @@ export function EdgeDevice(props: ScreenProps) {
                           <AlertDialog.Action
                             onClick={() => {
                               setConfirming(false);
-                              void list.write(() => edgeDevice.revoke(transport, [request()]).then(withRefusalMessage));
+                              void revoke();
                             }}
                           >
                             Revoke device

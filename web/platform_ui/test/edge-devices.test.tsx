@@ -10,8 +10,21 @@ const request = { ...scope, name: "scale" };
 const list = "dev/edge-devices";
 const detail = list + "/details/scale";
 const refusal = "This environment is inactive.";
+const past = "2001-01-01T12:00:00Z";
+const future = "2099-01-01T12:00:00Z";
 
-function mount(path: string, options: { empty?: boolean; revoked?: boolean; refuse?: string } = {}) {
+function mount(
+  path: string,
+  options: {
+    empty?: boolean;
+    revoked?: boolean;
+    refuse?: string;
+    expiry?: string | null;
+    failRevoke?: "refusal" | "http";
+  } = {},
+) {
+  const { expiry = past } = options;
+  let failure = options.failRevoke;
   const writes: unknown[] = [];
   const reads: unknown[] = [];
   const device = {
@@ -19,7 +32,7 @@ function mount(path: string, options: { empty?: boolean; revoked?: boolean; refu
     display_name: "Plant scale",
     state: options.revoked ? "revoked" : "active",
     allowed_apps: ["archive", "orders"],
-    expires_at: "2001-01-01T12:00:00Z",
+    expires_at: expiry,
   };
   const fetch: typeof globalThis.fetch = async (url, init) => {
     const address = new URL(String(url), "http://fixture");
@@ -56,6 +69,12 @@ function mount(path: string, options: { empty?: boolean; revoked?: boolean; refu
         break;
       case "edge_device/revoke":
         device.state = "revoked";
+        if (failure) {
+          const response =
+            failure === "http" ? new Response(null, { status: 503 }) : Response.json([{ request_id, error }]);
+          failure = undefined;
+          return response;
+        }
         break;
     }
     return Response.json([{ request_id, value: {} }]);
@@ -138,10 +157,37 @@ it("revokes only after confirmation", async () => {
   expect(writes).toEqual([write("edge_device/revoke", request)]);
 });
 
-it("shows a revoked device and its apps without actions", async () => {
-  mount(detail, { revoked: true });
+it.each(["refusal", "http"] as const)("shows the error of a failed revoke and repeats the same request (%s)", async (failRevoke) => {
+  const { writes } = mount(detail, { expiry: future, failRevoke });
+  fireEvent.click(await screen.findByRole("button", { name: "Revoke device" }));
+  const dialog = within(await screen.findByRole("alertdialog"));
+  fireEvent.click(dialog.getByRole("button", { name: "Revoke device" }));
+  const repeat = await screen.findByRole("button", { name: "Repeat revoke" });
+  const alert = await screen.findByRole("alert");
+  if (failRevoke === "refusal") expect(alert.textContent).toContain(refusal);
+  expect(screen.getByText("revoked")).toBeTruthy();
+  expect(
+    screen.getByText("If the revoke reported an error, the device can still have a NATS login. Repeat the revoke."),
+  ).toBeTruthy();
+  fireEvent.click(repeat);
+  const revoke = write("edge_device/revoke", request);
+  await waitFor(() => {
+    expect(writes).toEqual([revoke, revoke]);
+    expect(screen.getByRole("button", { name: "Repeat revoke" }).hasAttribute("disabled")).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+it.each([past, null])("shows a revoked device and its apps without actions (expiry %s)", async (expiry) => {
+  mount(detail, { revoked: true, expiry });
   await screen.findByText("revoked");
   expect(apps().getByText("orders")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^(Allow app|Remove|Revoke device|Repeat revoke)$/ })).toBeNull();
+});
+
+it("offers only Repeat revoke for a revoked device with an unexpired login", async () => {
+  mount(detail, { revoked: true, expiry: future });
+  await screen.findByRole("button", { name: "Repeat revoke" });
   expect(screen.queryByRole("button", { name: /^(Allow app|Remove|Revoke device)$/ })).toBeNull();
 });
 
