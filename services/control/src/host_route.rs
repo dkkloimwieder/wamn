@@ -168,7 +168,6 @@ impl HostRouteDelivery {
                     .map_err(anyhow::Error::from)?)
             }
             HostOperation::EnvConfigure
-            | HostOperation::EnvBackupDefaults
             | HostOperation::EnvDocument
             | HostOperation::ProjectEnvDeactivate
             | HostOperation::ProjectEnvRestore

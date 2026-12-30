@@ -10,7 +10,6 @@ import { controlSections } from "../src/projects";
 import { CONTROL, identity, input, renderControl } from "./fixtures";
 
 const releaseDigest = `sha256:${"a".repeat(64)}`;
-const backupDefaults = { enabled: false, cadence: "0 0 2 * * *", retention: "14d" };
 const projectDocument: EnvironmentDocument = {
   org: "acme",
   env: "dev",
@@ -57,7 +56,6 @@ function fixture(initial: "active" | "inactive" = "active", digest: string | nul
         ]),
       );
     }
-    if (path.includes("/env/backup_defaults")) return Response.json([{ value: backupDefaults }]);
     if (path.includes("/project/list"))
       return Response.json([{ value: { projects: ["billing", "widgets"].map((name) => ({ name, active: true })) } }]);
     const value = path.includes("/member/list")
@@ -305,12 +303,7 @@ describe("Projects in this environment", () => {
   }
   const panel = async () => within(await screen.findByRole("region", { name: "Projects in this environment" }));
 
-  function setup(
-    initial = projectDocument,
-    path = "projects/widgets/dev",
-    workerError?: string,
-    defaults = backupDefaults,
-  ) {
+  function setup(initial = projectDocument, path = "projects/widgets/dev", workerError?: string) {
     const base = fixture();
     let document = initial;
     const inactive = new Set(["retired"]);
@@ -322,7 +315,6 @@ describe("Projects in this environment", () => {
     renderControl(path, controlSections, async (url, init) => {
       const address = new URL(String(url), "http://fixture");
       const action = address.pathname;
-      if (action.endsWith("/env/backup_defaults")) return found(defaults);
       if (action.endsWith("/env/document")) {
         calls.push({ action, request: { env: JSON.parse(address.searchParams.get("env")!) } });
         if (failNextDocument) {
@@ -471,32 +463,69 @@ describe("Projects in this environment", () => {
     await status.findByText(refusal);
   });
 
-  it.each([true, false])("previews omitted backup settings with enabled=%s and saves an override", async (enabled) => {
-    const entry = projectDocument.projects[0]!;
-    const defaults = { ...backupDefaults, enabled };
-    const data = setup(
-      { ...projectDocument, prod: enabled, projects: [{ ...entry, database: { ...entry.database, backup: undefined } }] },
-      undefined,
-      undefined,
-      defaults,
-    );
-    const scope = await panel();
-    const row = within(await scope.findByRole("row", { name: new RegExp(entry.name) }));
-    expect(row.getByRole("cell", { name: enabled ? "On" : "Off" })).toBeTruthy();
-    await projectAction(row, "Edit");
-    const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
-    expect(form.getByLabelText<HTMLInputElement>("Backup cadence").value).toBe(defaults.cadence);
-    expect(form.getByLabelText<HTMLInputElement>("Backup retention").value).toBe(defaults.retention);
-    fireEvent.keyDown(form.getByRole("button", { name: /^Backups / }), { key: "Enter" });
-    const state = enabled ? "Off" : "On";
-    fireEvent.keyDown(await screen.findByRole("option", { name: state }), { key: "Enter" });
+  async function saveAndApply(
+    scope: ReturnType<typeof within>,
+    form: ReturnType<typeof within>,
+    data: ReturnType<typeof setup>,
+    name: string,
+  ) {
     fireEvent.click(form.getByRole("button", { name: "Save project" }));
-    await scope.findByRole("cell", { name: state });
-    fireEvent.click(scope.getByRole("button", { name: "Apply" }));
-    await waitFor(() => {
+    const apply = scope.getByRole("button", { name: "Apply" }) as HTMLButtonElement;
+    await waitFor(() => expect(apply.disabled).toBe(false));
+    fireEvent.click(apply);
+    return waitFor(() => {
       const sent = data.request("env/configure")?.document as EnvironmentDocument | undefined;
-      expect(sent?.projects[0]?.database.backup).toEqual({ ...defaults, enabled: !enabled });
+      const database = sent?.projects.find((entry) => entry.name === name)?.database;
+      expect(database).toBeDefined();
+      return database!;
     });
+  }
+
+  it("removes saved backup settings when editing a project back to Default", async () => {
+    const data = setup();
+    const scope = await panel();
+    await projectAction(scope, "Edit");
+    const form = within(await scope.findByRole("form", { name: `Edit ${projectDocument.projects[0]!.name}` }));
+    fireEvent.keyDown(form.getByRole("button", { name: /^Backups / }), { key: "Enter" });
+    fireEvent.keyDown(await screen.findByRole("option", { name: "Default" }), { key: "Enter" });
+    await waitFor(() => {
+      expect(form.getByLabelText<HTMLInputElement>("Backup cadence").disabled).toBe(true);
+      expect(form.getByLabelText<HTMLInputElement>("Backup retention").disabled).toBe(true);
+    });
+    const database = await saveAndApply(scope, form, data, projectDocument.projects[0]!.name);
+    expect(database).not.toHaveProperty("backup");
+  });
+
+  it("keeps database parameters and storage class when editing storage", async () => {
+    const entry = projectDocument.projects[0]!;
+    const parameters = { work_mem: "8MB" };
+    const database = { ...entry.database, parameters, storage_class: "fast" };
+    const data = setup({ ...projectDocument, projects: [{ ...entry, database }] });
+    const scope = await panel();
+    await projectAction(scope, "Edit");
+    const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
+    input(form.getByLabelText("Storage"), "25Gi");
+    const saved = await saveAndApply(scope, form, data, entry.name);
+    expect(saved).toMatchObject({ storage: "25Gi", parameters, storage_class: "fast" });
+  });
+
+  it.each(["Default", "On"])("adds a project with backups set to %s and no schedule", async (choice) => {
+    const data = setup();
+    const scope = await panel();
+    fireEvent.click(await scope.findByRole("button", { name: "Add project" }));
+    const form = within(await scope.findByRole("form", { name: "Add project" }));
+    fireEvent.keyDown(form.getByRole("button", { name: "Project" }), { key: "Enter" });
+    fireEvent.keyDown(await screen.findByRole("option", { name: "widgets" }), { key: "Enter" });
+    if (choice === "On") {
+      fireEvent.keyDown(form.getByRole("button", { name: /^Backups / }), { key: "Enter" });
+      fireEvent.keyDown(await screen.findByRole("option", { name: choice }), { key: "Enter" });
+    }
+    for (const [label, setting] of Object.entries({ Instances: "1", Storage: "20Gi", CPU: "1", Memory: "2Gi" })) {
+      input(form.getByLabelText(label), setting);
+    }
+    const database = await saveAndApply(scope, form, data, "widgets");
+    if (choice === "Default") expect(database).not.toHaveProperty("backup");
+    else expect(database.backup).toEqual({ enabled: true });
   });
 
   it("keeps backup omitted when only storage changes", async () => {

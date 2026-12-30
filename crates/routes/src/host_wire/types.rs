@@ -721,14 +721,6 @@ pub struct EnvDocumentRequest {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct EnvBackupDefaultsResult {
-    pub enabled: bool,
-    pub cadence: String,
-    pub retention: String,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct EnvDocumentResult(#[schemars(schema_with = "super::env_file_schema")] pub Value);
 

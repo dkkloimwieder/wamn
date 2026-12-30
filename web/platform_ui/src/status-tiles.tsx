@@ -15,8 +15,16 @@ function backupTile(backup?: EnvStatusResult["backup"]) {
           : undefined;
   if (!backup.enabled) return { value: "Off", state: problem ? "warning" : "ok", detail } as const;
   const wal =
-    backup.archiving == null ? "WAL archiving unknown" : backup.archiving ? "WAL archiving works" : "WAL archiving failed";
-  const last = backup.last_success ? `Last success ${backup.last_success}` : problem ? "No known backup" : "No backup yet";
+    backup.archiving == null
+      ? "WAL archiving unknown"
+      : backup.archiving
+        ? "WAL archiving works"
+        : "WAL archiving failed";
+  const last = backup.last_success
+    ? `Last success ${backup.last_success}`
+    : problem
+      ? "No known backup"
+      : "No backup yet";
   return {
     value: last,
     state: problem ? "warning" : backup.archiving == null || !backup.last_success ? "unknown" : "ok",

@@ -9,7 +9,6 @@ import {
   envRoutes,
   project,
   projectEnv,
-  type BackupDefaults,
   type EnvironmentDocument,
   type ProjectListResultProjects,
 } from "./control-client";
@@ -21,29 +20,28 @@ import type { ScreenProps } from "./shell";
 type EnvProject = EnvironmentDocument["projects"][number];
 type Client = NonNullable<EnvProject["apps"][string]["client"]>;
 
-function effectiveBackup(defaults: BackupDefaults, entry?: EnvProject): BackupDefaults {
-  const backup = entry?.database.backup;
-  return backup ? { ...defaults, enabled: true, ...backup } : defaults;
+function backupChoice(backup: EnvProject["database"]["backup"]) {
+  if (!backup) return "Default";
+  return backup.enabled === false ? "Off" : "On";
 }
 
 function ProjectForm(props: {
-  backupDefaults: BackupDefaults;
   entry?: EnvProject;
   choices: readonly string[];
   onSave: (entry: EnvProject) => void;
   onCancel: () => void;
 }) {
   const entry = untrack(() => props.entry);
-  const backup = untrack(() => effectiveBackup(props.backupDefaults, entry));
+  const backup = entry?.database.backup;
   const defaults = {
     name: entry?.name ?? "",
     instances: entry?.database.instances,
     storage: entry?.database.storage ?? "",
     cpu: entry?.database.cpu ?? "",
     memory: entry?.database.memory ?? "",
-    backup: backup.enabled ? "On" : "Off",
-    cadence: backup.cadence,
-    retention: backup.retention,
+    backup: backupChoice(backup),
+    cadence: backup?.cadence ?? "",
+    retention: backup?.retention ?? "",
     apps: Object.entries(entry?.apps ?? {}).map(([name, { client }]) => ({
       id: name,
       name,
@@ -83,14 +81,24 @@ function ProjectForm(props: {
       return { rows: { apps: rows } };
     },
     onSubmit: async (input) => {
-      const cadence = input.cadence.trim() || props.backupDefaults.cadence;
-      const retention = input.retention.trim() || props.backupDefaults.retention;
-      const enabled = input.backup === "On";
-      const useDefault =
-        !entry?.database.backup &&
-        enabled === backup.enabled &&
-        cadence === backup.cadence &&
-        retention === backup.retention;
+      const database = {
+        ...entry?.database,
+        instances: input.instances!,
+        storage: input.storage.trim(),
+        cpu: input.cpu.trim(),
+        memory: input.memory.trim(),
+      };
+      if (input.backup === "Default") {
+        delete database.backup;
+      } else {
+        const cadence = input.cadence.trim();
+        const retention = input.retention.trim();
+        database.backup = {
+          enabled: input.backup === "On",
+          ...(cadence && { cadence }),
+          ...(retention && { retention }),
+        };
+      }
       const apps = Object.fromEntries(
         input.apps.map((app) => {
           const name = app.name.trim();
@@ -102,29 +110,13 @@ function ProjectForm(props: {
           return [name, selection];
         }),
       );
-      props.onSave({
-        ...entry,
-        name: input.name,
-        database: {
-          instances: input.instances!,
-          storage: input.storage.trim(),
-          ...(entry?.database.storage_class ? { storage_class: entry.database.storage_class } : {}),
-          cpu: input.cpu.trim(),
-          memory: input.memory.trim(),
-          ...(useDefault ? {} : { backup: { enabled, cadence, retention } }),
-        },
-        apps,
-      });
+      props.onSave({ ...entry, name: input.name, database, apps });
       return { ok: true };
     },
   });
   const title = entry ? `Edit ${entry.name}` : "Add project";
   return (
     <FormSection label={title} framed>
-      <p>
-        If you omit backup settings, backups are {props.backupDefaults.enabled ? "on" : "off"}. The default cadence is{" "}
-        <code>{props.backupDefaults.cadence}</code> and the default retention is {props.backupDefaults.retention}.
-      </p>
       <FormView
         aria-label={title}
         description={
@@ -142,7 +134,12 @@ function ProjectForm(props: {
               { field: "storage", label: "Storage", control: "text" },
               { field: "cpu", label: "CPU", control: "text" },
               { field: "memory", label: "Memory", control: "text" },
-              { field: "backup", label: "Backups", control: "select" },
+              {
+                field: "backup",
+                label: "Backups",
+                control: "select",
+                help: "By default, backups are on in production when the platform has a backup destination.",
+              },
               { field: "cadence", label: "Backup cadence", control: "text" },
               { field: "retention", label: "Backup retention", control: "text" },
               {
@@ -165,9 +162,11 @@ function ProjectForm(props: {
           form,
           choices: {
             name: () => props.choices.map((name) => ({ value: name, label: name })),
-            backup: () => ["On", "Off"].map((value) => ({ value, label: value })),
+            backup: () => (["Default", "On", "Off"] as const).map((value) => ({ value, label: value })),
           },
-          disabled: (field) => field === "name" && !!entry,
+          disabled: (field) =>
+            (field === "name" && !!entry) ||
+            ((field === "cadence" || field === "retention") && values().backup === "Default"),
           repeated: {
             apps: {
               rowKey: (row) => row.id,
@@ -192,7 +191,6 @@ export function EnvironmentProjects(props: {
   onCleanup(() => controller.abort());
   const options = { signal: controller.signal };
   const [document, setDocument] = createSignal<EnvironmentDocument>();
-  const [backupDefaults, setBackupDefaults] = createSignal<BackupDefaults>();
   const [activeNames, setActiveNames] = createSignal<ReadonlySet<string>>(new Set());
   const [changes, setChanges] = createSignal<ReadonlyMap<string, EnvProject>>(new Map());
   const [editor, setEditor] = createSignal<{ entry?: EnvProject; choices: readonly string[] }>();
@@ -222,10 +220,9 @@ export function EnvironmentProjects(props: {
   const refresh = async () => {
     const request = ++read;
     const listRequest = ++projectRead;
-    const [result, listed, defaults] = await Promise.all([
+    const [result, listed] = await Promise.all([
       envRoutes.document(props.transport, [{ env: props.env }], options),
       project.list(props.transport, [{}], options),
-      envRoutes.backupDefaults(props.transport, [{ env: props.env }], options),
     ]);
     if (!active() || request !== read) return;
     props.onMissing(result.status === "refused" && result.code === "env_not_found");
@@ -234,7 +231,6 @@ export function EnvironmentProjects(props: {
       updateActiveNames(value(listed).projects);
       setTrouble(undefined);
     }
-    setBackupDefaults(value(defaults));
     setDocument(saved);
     setNeedsReload(false);
   };
@@ -351,19 +347,19 @@ export function EnvironmentProjects(props: {
               id: "backup",
               size: 85,
               header: "Backups",
-              accessorFn: (entry) => (effectiveBackup(backupDefaults()!, entry).enabled ? "On" : "Off"),
+              accessorFn: (entry) => backupChoice(entry.database.backup),
             },
             {
               id: "cadence",
               size: 130,
               header: "Backup cadence",
-              accessorFn: (entry) => effectiveBackup(backupDefaults()!, entry).cadence,
+              accessorFn: (entry) => entry.database.backup?.cadence,
             },
             {
               id: "retention",
               size: 130,
               header: "Backup retention",
-              accessorFn: (entry) => effectiveBackup(backupDefaults()!, entry).retention,
+              accessorFn: (entry) => entry.database.backup?.retention,
             },
             {
               id: "apps",
@@ -432,7 +428,6 @@ export function EnvironmentProjects(props: {
           {(selected) => (
             <ProjectForm
               {...selected}
-              backupDefaults={backupDefaults()!}
               onCancel={() => setEditor(undefined)}
               onSave={(entry) => {
                 setChanges(new Map(changes()).set(entry.name, entry));

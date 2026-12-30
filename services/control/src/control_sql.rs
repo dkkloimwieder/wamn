@@ -10,18 +10,6 @@ use wamn_routes::host_wire::{
 
 use crate::paging::ListPage;
 
-pub(crate) async fn backup_environment(
-    connection: &mut PgConnection,
-    org: &OrgId,
-    env: &EnvName,
-) -> Result<Option<(String, bool)>, sqlx::Error> {
-    sqlx::query_as("SELECT namespace, prod FROM registry.env WHERE org=$1 AND env=$2")
-        .bind(org.as_str())
-        .bind(env.as_str())
-        .fetch_optional(connection)
-        .await
-}
-
 #[derive(sqlx::FromRow)]
 struct UserAccessRow {
     project: String,

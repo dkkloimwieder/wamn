@@ -44,9 +44,6 @@ export type ControlMineResult = OperationResult<typeof control.mine>;
 
 export const envRoutes = {
   activate: bind<Api.WamnControlEnvActivate0100Data, Api.WamnControlEnvActivate0100Response>("env.activate"),
-  backupDefaults: bind<Api.WamnControlEnvBackupDefaults0100Data, Api.WamnControlEnvBackupDefaults0100Response>(
-    "env.backup_defaults",
-  ),
   configure: bind<Api.WamnControlEnvConfigure0100Data, Api.WamnControlEnvConfigure0100Response>("env.configure"),
   deactivate: bind<Api.WamnControlEnvDeactivate0100Data, Api.WamnControlEnvDeactivate0100Response>("env.deactivate"),
   document: bind<Api.WamnControlEnvDocument0100Data, Api.WamnControlEnvDocument0100Response>("env.document"),
@@ -56,7 +53,6 @@ export const envRoutes = {
   ),
   status: bind<Api.WamnControlEnvStatus0100Data, Api.WamnControlEnvStatus0100Response>("env.status"),
 };
-export type BackupDefaults = OperationResult<typeof envRoutes.backupDefaults>;
 export type EnvironmentDocument = OperationResult<typeof envRoutes.document>;
 export type EnvListResultEnvs = OperationResult<typeof envRoutes.list>["envs"][number];
 export type EnvStatusResult = OperationResult<typeof envRoutes.status>;

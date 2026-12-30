@@ -38,8 +38,8 @@ use crate::host_wire::{
     schemas,
 };
 use crate::host_wire::{
-    AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, EnvBackupDefaultsResult,
-    FileLookupRequest, FileLookupResult, LogReadRequest, LogReadResult,
+    AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, FileLookupRequest,
+    FileLookupResult, LogReadRequest, LogReadResult,
 };
 use crate::{route_attachment_id, route_path};
 use RefusalSource::{MalformedInput, PermissionDenied, TransactionInvariant};
@@ -356,13 +356,6 @@ host_routes! {
     EnvConfigure(ENV_CONFIGURE, EnvConfigureRequest, AppDeployResult):
         Control, "env.configure", Command, "POST", OrgAdmin,
         JOB_REFUSALS;
-    EnvBackupDefaults(ENV_BACKUP_DEFAULTS, EnvDocumentRequest, EnvBackupDefaultsResult):
-        Control, "env.backup_defaults", Get, "GET", OrgAdmin,
-        &[
-            TransactionInvariant("env_not_found", Some(ENV_NOT_FOUND_TEXT)),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ];
     EnvDocument(ENV_DOCUMENT, EnvDocumentRequest, EnvDocumentResult):
         Control, "env.document", Get, "GET", OrgAdmin,
         &[

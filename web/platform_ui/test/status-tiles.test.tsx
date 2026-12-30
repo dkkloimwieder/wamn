@@ -103,7 +103,14 @@ describe("Control splash", () => {
         const address = new URL(String(url), "http://localhost");
         if (address.pathname.endsWith("/project/list"))
           return Response.json([
-            { value: { projects: [{ name: "old", active: false }, { name: "current", active: true }] } },
+            {
+              value: {
+                projects: [
+                  { name: "old", active: false },
+                  { name: "current", active: true },
+                ],
+              },
+            },
           ]);
         const project = JSON.parse(address.searchParams.get("project")!);
         if (address.pathname.endsWith("/env/list"))

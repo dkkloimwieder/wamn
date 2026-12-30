@@ -614,41 +614,6 @@ impl ControlRoutes<'_> {
                     })
                     .map_err(anyhow::Error::from)?)
             }
-            HostOperation::EnvBackupDefaults => {
-                let request = parse_route(&routes::ENV_BACKUP_DEFAULTS, &payload)?;
-                let env = EnvName::try_from(request.env).map_err(|_| invalid_input("env"))?;
-                let (namespace, prod) = self
-                    .read(caller, async |connection| {
-                        crate::control_sql::backup_environment(connection, self.org, &env)
-                            .await
-                            .map_err(anyhow::Error::from)?
-                            .ok_or_else(|| {
-                                DeclaredRefusal::EnvNotFound {
-                                    field: json!("env"),
-                                }
-                                .into()
-                            })
-                    })
-                    .await?;
-                let target = wamn_kubernetes::Target {
-                    namespace,
-                    client: self.execution.handlers.kubernetes.clone(),
-                    kubeconfig: std::path::PathBuf::default(),
-                    context: String::new(),
-                };
-                let settings = target.postgres_settings().await?;
-                let backup = wamn_env::env::document::Backup::for_environment(
-                    prod,
-                    settings.backup.is_some(),
-                );
-                Ok(routes::ENV_BACKUP_DEFAULTS
-                    .answer(wamn_routes::host_wire::EnvBackupDefaultsResult {
-                        enabled: backup.enabled,
-                        cadence: backup.cadence,
-                        retention: backup.retention,
-                    })
-                    .map_err(anyhow::Error::from)?)
-            }
             HostOperation::EnvDocument => {
                 let request = parse_route(&routes::ENV_DOCUMENT, &payload)?;
                 let env = EnvName::try_from(request.env).map_err(|_| invalid_input("env"))?;
