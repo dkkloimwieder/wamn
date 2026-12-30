@@ -474,6 +474,21 @@ pub fn backup_access(namespace: &str) -> (String, Value) {
     (bucket, statements)
 }
 
+pub(crate) async fn empty_platform_backup_bucket(root: &Path) -> anyhow::Result<()> {
+    let (bucket, _) = backup_access(PLATFORM);
+    store_admin(
+        root,
+        r#"
+            export RC_HOST_local="http://${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}@127.0.0.1:$1"
+            rc object remove "local/$2/" --recursive --force --versions
+        "#,
+        &[&bucket],
+        "",
+    )
+    .await
+    .context("empty the platform backup bucket")
+}
+
 pub(crate) async fn provision_backup(
     root: &Path,
     client: &kube::Client,

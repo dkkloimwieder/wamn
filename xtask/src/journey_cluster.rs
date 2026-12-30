@@ -25,7 +25,7 @@ use std::os::unix::fs::{
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use wamn_kubernetes::{Target, helm::org_release_namespace};
-use wamn_kubernetes_client::client::status_matches;
+use wamn_kubernetes_client::client::{resource, status_matches};
 use wamn_oci::package_artifact::REGISTRY_AUTH_FILE_ENV;
 use wamn_platform_install::{
     env_install::boundary_release,
@@ -230,6 +230,22 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         ],
     )
     .await?;
+    // The kind object store survives cluster replacement. A new database needs an empty archive.
+    let clusters = resource(
+        client.clone(),
+        PLATFORM,
+        "postgresql.cnpg.io",
+        "v1",
+        "Cluster",
+        "clusters",
+    );
+    match clusters.get_metadata(SYSTEM_CLUSTER).await {
+        Ok(_) => {}
+        Err(kube::Error::Api(status)) if status.code == 404 => {
+            kind::empty_platform_backup_bucket(root).await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     for &chart in deploy_steps(platform_installed) {
         let mut command = tokio::process::Command::new(&wamn);
         command
