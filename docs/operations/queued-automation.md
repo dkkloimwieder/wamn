@@ -148,6 +148,8 @@ A permanent refusal ends immediately. Otherwise 32 failed deliveries end the att
 
 Removing the handler package from one app leaves other apps on the same consumer.
 When the last app stops pulling, the host leaves the consumer in place. JetStream removes it after seven inactive days.
+This wait is intentional. It keeps the messages of a handler that a rollback brings back.
+Until then, the consumer also keeps its waiting messages in the stream.
 Reinstalling after removal of the consumer starts with new messages. Earlier messages are skipped.
 
 ## Find a lost topic message
