@@ -66,7 +66,8 @@ The plugin parameter `serverName` selects the archive within that path.
 The first archive uses the Cluster name.
 Each project restore adds `-r` and the UTC start time to the Cluster name.
 For example, `<cluster>-r20261229t195000123456` starts at 19:50:00.123456 UTC on 29 December 2026.
-An interrupted restore keeps its saved archive name when it resumes.
+Each replacement Cluster gets a new archive name, also when you repeat a command after a failure.
+A Cluster that is still recovering keeps its archive.
 Record each new archive name outside Kubernetes.
 
 ### Schedule and status
@@ -110,7 +111,8 @@ Compare the restored state with independent records.
 
 Use this procedure for a lost or live database. For individual rows, use a [separate Cluster](#restore-to-a-separate-cluster).
 **A restore to a specific time discards every row change after `--to` across the whole project.**
-Allow up to two extra minutes of downtime. The Job waits for old message IDs to expire in the NATS stream.
+Plan downtime for the full restore Job. On kind with a small database, the Job took 4 to 9 minutes.
+A larger database takes longer. The Job also waits for old message IDs to expire in the NATS stream.
 
 1. Pause traffic and writers for the project. Keep control available to operators.
 2. Check the archive and recovery window. Choose the latest available WAL or a specific time.
@@ -132,6 +134,17 @@ Allow up to two extra minutes of downtime. The Job waits for old message IDs to 
    If a replacement Cluster exists, include `--confirm PROJECT`.
    Until a restore finishes, the command never reads from the new archive of an unfinished restore.
    Without `--to`, it uses the saved source archive again.
+
+   A recovery Job can also fail for a temporary reason, for example if the object storage is unavailable.
+   If the target time is correct, delete the failed Cluster and repeat the same command.
+   The error message gives the name of the Cluster. Set `namespace` to `<org>--<env>`.
+   Delete only the Cluster of the failed recovery Job. This command deletes the Cluster and its volumes.
+
+   ```bash
+   kubectl -n "$namespace" delete clusters.postgresql.cnpg.io "$cluster" --cascade=foreground
+   ```
+
+   If you do not delete the failed Cluster, the same command finds the failed Job and stops again.
 3. Sign in as an administrator of the target organization.
    For a missing Cluster, run the first command. For an existing Cluster, repeat the project name with `--confirm PROJECT`.
    The second example replaces a live database at a specific recovery time.
