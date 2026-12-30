@@ -863,7 +863,7 @@ describe("Job status", () => {
     const onDone = watchJob(invoke);
     const region = within(screen.getByRole("region", { name: "Operation status" }));
     const status = region.getByRole("status");
-    const message = "The connection was lost. Trying again.";
+    const message = "Could not read the Job status. Trying again.";
     await vi.advanceTimersByTimeAsync(1000);
     expect(status.textContent).toContain(running.state);
     expect(region.getByLabelText("Log tail").textContent).toBe(running.log);

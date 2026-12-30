@@ -69,7 +69,7 @@ export function JobStatus(props: {
       <p>Job: {observed().job}</p>
       <p role="status">
         {controlFields.operation.state.title}: {observed().state}
-        <Show when={retrying()}> The connection was lost. Trying again.</Show>
+        <Show when={retrying()}> Could not read the Job status. Trying again.</Show>
       </p>
       <pre aria-label={controlFields.operation.log.title}>{observed().log}</pre>
     </div>
