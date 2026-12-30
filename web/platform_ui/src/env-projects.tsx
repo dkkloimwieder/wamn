@@ -299,22 +299,20 @@ export function EnvironmentProjects(props: {
     );
   };
   const remove = (name: string, data: boolean) => {
-    void start(
-      [name],
-      async () =>
-        value(
-          await projectEnv.deactivate(
-            props.transport,
-            [
-              {
-                project: name,
-                env: props.env,
-                data,
-              },
-            ],
-            options,
-          ),
+    void start([name], async () =>
+      value(
+        await projectEnv.deactivate(
+          props.transport,
+          [
+            {
+              project: name,
+              env: props.env,
+              data,
+            },
+          ],
+          options,
         ),
+      ),
     );
   };
 

@@ -15,6 +15,7 @@ export const controlFields = {
   createProject: requestFields(paths["/wamn_control/project/create"]),
   inviteUser: requestFields(paths["/wamn_control/user/invite"]),
   createRole: requestFields(paths["/wamn_control/role/create"]),
+  edgeDevice: resultFields(paths["/wamn_control/edge_device/list"]).devices.items.properties,
   role: resultFields(paths["/wamn_control/role/list"]).roles.items.properties,
   permission: resultFields(paths["/wamn_control/permission/list"]).operations.items.properties,
   roleUser: resultFields(paths["/wamn_control/user_role/list"]).users.items.properties,
@@ -117,6 +118,22 @@ export const user = {
 export type UserAccessResult = OperationResult<typeof user.access>;
 export type UserListResult = OperationResult<typeof user.list>;
 export type UserListResultUsers = OperationResult<typeof user.list>["users"][number];
+
+export const edgeDevice = {
+  list: bind<Api.WamnControlEdgeDeviceList0100Data, Api.WamnControlEdgeDeviceList0100Response>("edge_device.list"),
+  revoke: bind<Api.WamnControlEdgeDeviceRevoke0100Data, Api.WamnControlEdgeDeviceRevoke0100Response>(
+    "edge_device.revoke",
+  ),
+};
+
+export const connectionApp = {
+  grant: bind<Api.WamnControlConnectionAppGrant0100Data, Api.WamnControlConnectionAppGrant0100Response>(
+    "connection_app.grant",
+  ),
+  revoke: bind<Api.WamnControlConnectionAppRevoke0100Data, Api.WamnControlConnectionAppRevoke0100Response>(
+    "connection_app.revoke",
+  ),
+};
 
 export const role = {
   list: bind<Api.WamnControlRoleList0100Data, Api.WamnControlRoleList0100Response>("role.list"),

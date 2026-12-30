@@ -777,12 +777,15 @@ it("excludes archived documents by default and removes the filter on request", a
 
 function changes() {
   let current: EventTarget;
+  const connect = (source: EventTarget) => {
+    current = source;
+  };
   vi.stubGlobal(
     "EventSource",
     class extends EventTarget {
       constructor() {
         super();
-        current = this;
+        connect(this);
       }
       close() {}
     },

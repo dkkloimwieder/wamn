@@ -309,6 +309,7 @@ impl ControlRoutes<'_> {
                 | HostOperation::PatRevoke
                 | HostOperation::ApiServiceCreate
                 | HostOperation::EdgeDeviceCreate
+                | HostOperation::EdgeDeviceList
                 | HostOperation::EdgeDeviceRevoke
                 | HostOperation::ConnectionAppGrant
                 | HostOperation::ConnectionAppRevoke

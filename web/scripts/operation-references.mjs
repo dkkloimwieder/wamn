@@ -8,7 +8,11 @@ const application = process.argv[2];
 if (!application || /[\\/]/.test(application) || application === "." || application === "..") {
   throw new Error("Pass one application folder name under packages/apps, without path separators or dot segments.");
 }
-const word = application.split(/[^a-z0-9]+/i).filter(Boolean).at(-1) ?? "";
+const word =
+  application
+    .split(/[^a-z0-9]+/i)
+    .filter(Boolean)
+    .at(-1) ?? "";
 const derivedNamespace = /^[a-z]/i.test(word) ? word[0].toUpperCase() + word.slice(1) : `App${word}`;
 const namespace = derivedNamespace.toLowerCase() === "host" ? "AppHost" : derivedNamespace;
 

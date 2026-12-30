@@ -128,6 +128,9 @@ impl Execution<'_> {
                     .map(Service::RevokeApp)
                     .map(Request::Service)
             }
+            HostOperation::EdgeDeviceList => parse_route(&routes::EDGE_DEVICE_LIST, payload)
+                .map(Service::ListDevices)
+                .map(Request::Service),
             HostOperation::EdgeDeviceRevoke => parse_route(&routes::EDGE_DEVICE_REVOKE, payload)
                 .map(Service::RevokeDevice)
                 .map(Request::Service),

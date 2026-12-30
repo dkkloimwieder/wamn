@@ -231,6 +231,45 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
         .fetch_one(&mut observer)
         .await?
     );
+    let issue_pat = async |user: Uuid| {
+        ProjectService {
+            operation: operation(HostOperation::PatIssue)?,
+            ..disable
+        }
+        .commit(
+            Request::IssuePat(super::PatIssueRequest {
+                project: triple.project.to_string(),
+                env: triple.env.to_string(),
+                principal_id: user.into(),
+                label: "reports".into(),
+                lifetime_seconds: 3600,
+            }),
+            connect().await?,
+        )
+        .await
+    };
+    let pat_count = async |db: &mut sqlx::PgConnection, user: Uuid| {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM platform.pat WHERE user_id=$1")
+            .bind(user)
+            .fetch_one(db)
+            .await
+    };
+    let refuse_device_pat = async |db: &mut sqlx::PgConnection| -> Result<()> {
+        let before = pat_count(db, principal).await?;
+        let error = issue_pat(principal)
+            .await
+            .err()
+            .context("pat.issue accepted a device user")?;
+        ensure!(matches!(
+            crate::control_route::operation_refusal(error),
+            Refusal::Declared(error) if matches!(&*error,
+                DeclaredRefusal::InvalidInput { field, message: Some(message) }
+                if field == "principal_id" && message == "A device user cannot get a token here. Run wamn edge-device create to renew the login.")
+        ));
+        ensure!(pat_count(db, principal).await? == before);
+        Ok(())
+    };
+    refuse_device_pat(&mut observer).await?;
     let mut client = connect().await?;
     let device = || json!({"project":"billing","env":"dev","name":"printer"});
     command(
@@ -243,6 +282,7 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
     )
     .await
     .map_err(command_error)?;
+    refuse_device_pat(&mut observer).await?;
     let permission = async |name: &str, grant: bool| {
         let input = ConnectionAppRequest {
             project: triple.project.to_string(),
@@ -278,22 +318,22 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
         .fetch_one(&mut observer)
         .await?
     );
-    let issue = async |key| -> Result<PatToken> {
+    let issue = async |key| -> Result<(PatToken, String)> {
         let input = request("printer", key, vec!["orders".parse()?]);
         let answer = create.run(input, connect, sign, revoke).await?;
         let result: EdgeDeviceCreateResult = serde_json::from_value(answer)?;
-        Ok(result.service.token.parse()?)
+        Ok((result.service.token.parse()?, result.service.expires_at))
     };
     let auth = authorization(&triple, &login)?;
     let target = wamn_registry::project_env_key(&triple.org, &triple.project, &triple.env);
     let first_key = key();
-    let first = issue(first_key.clone()).await?;
+    let (first, _) = issue(first_key.clone()).await?;
     ensure!(
         auth.route_pat(&triple.project, &target, &first)
             .await?
             .is_some()
     );
-    let second = issue(key()).await?;
+    let (second, second_expiry) = issue(key()).await?;
     ensure!(
         auth.route_pat(&triple.project, &target, &first)
             .await?
@@ -472,6 +512,73 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
     )
     .await
     .map_err(command_error)?;
+    // A connection of another type with a service user is not a device.
+    let mut seed = provisioning_transaction(&mut project_admin).await?;
+    sqlx::raw_sql(
+        r#"WITH service AS (
+               INSERT INTO platform."user"(id,issuer,sub,type,email,display_name)
+               VALUES (uuidv7(),'wamn','connection.server','service','server@example.invalid','Server') RETURNING id)
+           INSERT INTO platform.connection(name,integration_type,auth_type,target_id,active_generation,service_principal_id)
+           SELECT 'server','http','none',uuidv7(),1,id FROM service;
+           INSERT INTO platform.connection_generation(connection_id,generation)
+           SELECT id,1 FROM platform.connection WHERE name='server'"#,
+    )
+    .execute(&mut *seed)
+    .await?;
+    seed.commit().await?;
+    let server: Uuid = sqlx::query_scalar(
+        "SELECT service_principal_id FROM platform.connection WHERE name='server'",
+    )
+    .fetch_one(&mut stored)
+    .await?;
+    let before = pat_count(&mut stored, server).await?;
+    issue_pat(server).await?;
+    ensure!(pat_count(&mut stored, server).await? == before + 1);
+    create
+        .commit(request("tablet", key(), vec![]), connect().await?)
+        .await?;
+    permission("tablet", true).await?;
+    // Renew with a shorter lifetime so the previous expiry cannot win.
+    let mut renewal = request("tablet", key(), vec!["orders".parse()?]);
+    let Request::CreateApiService(input, _) = &mut renewal else {
+        unreachable!()
+    };
+    input.lifetime_seconds = 1;
+    let super::Committed::Sign(renewed, _) = create.commit(renewal, connect().await?).await? else {
+        anyhow::bail!("expected a renewed device");
+    };
+    sqlx::query(
+        "SELECT pg_sleep_until(expires_at) FROM platform.pat
+         WHERE user_id=$1 AND revoked_at IS NULL AND expires_at <= now() + interval '1 second'",
+    )
+    .bind(Uuid::from(renewed.principal_id))
+    .fetch_one(&mut stored)
+    .await?;
+    let listed = ProjectService {
+        operation: operation(HostOperation::EdgeDeviceList)?,
+        ..disable
+    }
+    .run(
+        Request::ListDevices(super::CaptureGapCloseRequest {
+            project: triple.project.clone(),
+            env: triple.env.clone(),
+        }),
+        connect,
+        sign,
+        revoke,
+    )
+    .await?;
+    assert_eq!(
+        listed,
+        json!({"devices":[
+            {"name":"1scanner","display_name":"Printer","state":"inactive",
+             "allowed_apps":[],"expires_at":token.expires_at},
+            {"name":"printer","display_name":"Printer","state":"revoked",
+             "allowed_apps":["orders"],"expires_at":second_expiry},
+            {"name":"tablet","display_name":"Printer","state":"active",
+             "allowed_apps":["orders","shop"],"expires_at":renewed.expires_at}
+        ]})
+    );
     let (disabled, activated) = tokio::join!(
         disable_device("1scanner"),
         command(

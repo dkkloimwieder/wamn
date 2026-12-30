@@ -113,6 +113,12 @@ Control commits and closes the connection before it asks identity to sign a NATS
 It checks the service user again before it returns the token and login.
 If a concurrent revoke disables the user, control revokes the key and refuses the request.
 
+`edge_device.list` takes `project` and `env` and returns one row for each `edge` connection, ordered by name.
+A row has `name`, `display_name`, `state`, `allowed_apps` and `expires_at`. It has no token and no token prefix.
+`state` is `revoked` if the service user is inactive, `inactive` if only the connection is inactive, and `active` for the rest.
+`expires_at` is the latest expiry of a token that is not revoked, or null. Revoking a device disables its user and keeps this value.
+Control reads all rows in one statement.
+
 To use `connection_app.grant` or `connection_app.revoke` for one device and app name, the caller must administer the device’s project environment.
 Both accept repeats and work on inactive edge connections. They refuse other connection types.
 Ordinary connection create, change, copy, credential and test routes refuse type `edge`.
@@ -130,6 +136,7 @@ The response carries the raw token once. The database stores only its hash.
 `service_principal.create` and `service_principal.disable` manage local service rows.
 `service_principal.disable` refuses device users even when the connection is inactive. Use `edge_device.revoke` for devices.
 `pat.issue` and `pat.list` use the given service principal ID.
+`pat.issue` refuses device users, also when the connection is inactive. Use `edge_device.create` to renew the login of a device that is not revoked.
 `pat.revoke` uses the token prefix and requires an org admin.
 Each route takes `project` and `env`. Control reads the project login Secret from the environment namespace.
 The system database supplies the platform domain for service email addresses.

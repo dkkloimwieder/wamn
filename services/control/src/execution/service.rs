@@ -14,10 +14,10 @@ use wamn_registry::platform_domain::PlatformDomain;
 use wamn_registry::{EnvName, ProjectId, Triple};
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    ApiServiceCreateRequest, ApiServiceCreateResult, ConnectionAppRequest, EdgeDeviceCreateResult,
-    EdgeDeviceRevokeRequest, PatIssueRequest, PatListRequest, PatListResult,
-    ServicePrincipalCreateRequest, ServicePrincipalCreateResult, ServicePrincipalDisableResult,
-    UserRoleGrantResult, UserRoleRevokeResult,
+    ApiServiceCreateRequest, ApiServiceCreateResult, CaptureGapCloseRequest, ConnectionAppRequest,
+    EdgeDeviceCreateResult, EdgeDeviceListResult, EdgeDeviceRevokeRequest, PatIssueRequest,
+    PatListRequest, PatListResult, ServicePrincipalCreateRequest, ServicePrincipalCreateResult,
+    ServicePrincipalDisableResult, UserRoleGrantResult, UserRoleRevokeResult,
 };
 
 use super::Execution;
@@ -32,6 +32,7 @@ pub(super) enum Request {
     CreateApiService(ApiServiceCreateRequest, Option<Device>),
     GrantApp(ConnectionAppRequest),
     RevokeApp(ConnectionAppRequest),
+    ListDevices(CaptureGapCloseRequest),
     RevokeDevice(EdgeDeviceRevokeRequest),
     CreatePrincipal(ServicePrincipalCreateRequest),
     DisablePrincipal(PatListRequest),
@@ -48,6 +49,7 @@ impl Request {
     pub(super) fn target(&self) -> (&str, &str) {
         match self {
             Self::GrantApp(request) | Self::RevokeApp(request) => (&request.project, &request.env),
+            Self::ListDevices(request) => (request.project.as_str(), request.env.as_str()),
             Self::RevokeDevice(request) => (&request.project, &request.env),
             Self::CreateApiService(request, _) => (&request.project, &request.env),
             Self::CreatePrincipal(request) => (&request.project, &request.env),
@@ -211,7 +213,7 @@ impl ProjectService<'_> {
             target,
         } = *self;
         let mut transaction = project.begin().await?;
-        if !matches!(request, Request::ListPats(_)) {
+        if !matches!(request, Request::ListPats(_) | Request::ListDevices(_)) {
             wamn_postgres::bind_transaction_identity(
                 &mut transaction,
                 caller,
@@ -287,6 +289,9 @@ impl ProjectService<'_> {
                     .await?;
                 routes::CONNECTION_APP_REVOKE.answer(UserRoleRevokeResult { revoked: true })?
             }
+            Request::ListDevices(_) => routes::EDGE_DEVICE_LIST.answer(EdgeDeviceListResult {
+                devices: Administration::new(&mut transaction).list_devices().await?,
+            })?,
             Request::RevokeDevice(request) => {
                 let subject = api_service::subject(
                     api_service::Purpose::EdgeDevice,
@@ -323,9 +328,8 @@ impl ProjectService<'_> {
             Request::DisablePrincipal(request) => {
                 let principal = request.principal_id;
                 service::disable(&mut transaction, &principal).await?;
-                // The UPDATE blocks device creation, and this query sees any creation that committed first.
                 Administration::new(&mut transaction)
-                    .check_principal_disable(principal)
+                    .reject_device_user(principal, "edge_device")
                     .await?;
                 routes::SERVICE_PRINCIPAL_DISABLE.answer(ServicePrincipalDisableResult {
                     principal_id: principal.to_string(),
@@ -338,6 +342,11 @@ impl ProjectService<'_> {
                 )?,
             })?,
             Request::IssuePat(request) => {
+                let mut database = Administration::new(&mut transaction);
+                database.lock_principal(request.principal_id).await?;
+                database
+                    .reject_device_user(request.principal_id, "edge_device_pat")
+                    .await?;
                 let token = service::issue(
                     &mut transaction,
                     &request.principal_id,
