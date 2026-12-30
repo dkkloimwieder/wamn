@@ -157,26 +157,29 @@ it("revokes only after confirmation", async () => {
   expect(writes).toEqual([write("edge_device/revoke", request)]);
 });
 
-it.each(["refusal", "http"] as const)("shows the error of a failed revoke and repeats the same request (%s)", async (failRevoke) => {
-  const { writes } = mount(detail, { expiry: future, failRevoke });
-  fireEvent.click(await screen.findByRole("button", { name: "Revoke device" }));
-  const dialog = within(await screen.findByRole("alertdialog"));
-  fireEvent.click(dialog.getByRole("button", { name: "Revoke device" }));
-  const repeat = await screen.findByRole("button", { name: "Repeat revoke" });
-  const alert = await screen.findByRole("alert");
-  if (failRevoke === "refusal") expect(alert.textContent).toContain(refusal);
-  expect(screen.getByText("revoked")).toBeTruthy();
-  expect(
-    screen.getByText("If the revoke reported an error, the device can still have a NATS login. Repeat the revoke."),
-  ).toBeTruthy();
-  fireEvent.click(repeat);
-  const revoke = write("edge_device/revoke", request);
-  await waitFor(() => {
-    expect(writes).toEqual([revoke, revoke]);
-    expect(screen.getByRole("button", { name: "Repeat revoke" }).hasAttribute("disabled")).toBe(false);
-    expect(screen.queryByRole("alert")).toBeNull();
-  });
-});
+it.each(["refusal", "http"] as const)(
+  "shows the error of a failed revoke and repeats the same request (%s)",
+  async (failRevoke) => {
+    const { writes } = mount(detail, { expiry: future, failRevoke });
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke device" }));
+    const dialog = within(await screen.findByRole("alertdialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Revoke device" }));
+    const repeat = await screen.findByRole("button", { name: "Repeat revoke" });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain(failRevoke === "refusal" ? refusal : "The result is unknown");
+    expect(screen.getByText("revoked")).toBeTruthy();
+    expect(
+      screen.getByText("If the revoke reported an error, the device can still have a NATS login. Repeat the revoke."),
+    ).toBeTruthy();
+    fireEvent.click(repeat);
+    const revoke = write("edge_device/revoke", request);
+    await waitFor(() => {
+      expect(writes).toEqual([revoke, revoke]);
+      expect(screen.getByRole("button", { name: "Repeat revoke" }).hasAttribute("disabled")).toBe(false);
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+  },
+);
 
 it.each([past, null])("shows a revoked device and its apps without actions (expiry %s)", async (expiry) => {
   mount(detail, { revoked: true, expiry });
