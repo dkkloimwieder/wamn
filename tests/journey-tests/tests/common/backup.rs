@@ -182,6 +182,9 @@ pub(crate) async fn lose_database(
     let claims = Api::<PersistentVolumeClaim>::namespaced(cluster.client.clone(), namespace);
     let volumes = Api::<PersistentVolume>::all(cluster.client.clone());
     let selector = database_selector(name);
+    // Pooler pods have the Cluster label, but they belong to their Pooler and stay.
+    let database_pods =
+        ListParams::default().labels(&format!("cnpg.io/cluster={name},cnpg.io/podRole!=pooler"));
     let bound = claims
         .list(&selector)
         .await?
@@ -204,7 +207,7 @@ pub(crate) async fn lose_database(
         "database, pod, claim and volume deletion",
         async || {
             if databases.get_metadata_opt(name).await?.is_some()
-                || !pods.list_metadata(&selector).await?.items.is_empty()
+                || !pods.list_metadata(&database_pods).await?.items.is_empty()
                 || !claims.list_metadata(&selector).await?.items.is_empty()
             {
                 return Ok(None);

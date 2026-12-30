@@ -195,7 +195,7 @@ Do not use it to start recovery. The operator removes unwanted archives manually
    The signing key stays the same. Access tokens that Identity issued before recovery stay valid for up to 900 seconds.
    Keep normal traffic blocked until at least 15 minutes after Identity stopped.
 2. Verify the source archive and the last available WAL. Confirm that the lost Cluster no longer exists.
-   Wait until Kubernetes removes its Pods, persistent volume claims and volumes.
+   Wait until Kubernetes removes its database Pods, persistent volume claims and volumes. The pooler Pods stay.
 3. Keep the original destination. Set the source and an unused output archive in the platform values.
 
    ```yaml
