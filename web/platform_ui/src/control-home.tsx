@@ -67,7 +67,7 @@ function ProjectStatus(props: { screen: ScreenProps; project: string }) {
   );
 }
 
-function EnvironmentStatus(props: { screen: ScreenProps; project: string; env: string }) {
+export function EnvironmentStatus(props: { screen: ScreenProps; project: string; env: string }) {
   const [status, setStatus] = createSignal<EnvStatusResult>();
   const { trouble, run } = createLoad();
   run(async (current) => {

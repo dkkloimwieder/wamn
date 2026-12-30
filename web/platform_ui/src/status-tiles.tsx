@@ -2,7 +2,30 @@ import { createMemo } from "solid-js";
 import { StatusTile, TileRow } from "@wfe/components";
 import { controlFields, type EnvStatusResult } from "./control-client";
 
+function backupTile(backup?: EnvStatusResult["backup"]) {
+  if (!backup) return { value: "Unknown", state: "unknown", detail: undefined } as const;
+  const problem = backup.problem;
+  const detail =
+    problem === "cluster_missing"
+      ? "Database cluster missing"
+      : problem === "backup_failed"
+        ? "Last backup failed"
+        : problem === "read_failed"
+          ? "Backup status unavailable"
+          : undefined;
+  if (!backup.enabled) return { value: "Off", state: problem ? "warning" : "ok", detail } as const;
+  const wal =
+    backup.archiving == null ? "WAL archiving unknown" : backup.archiving ? "WAL archiving works" : "WAL archiving failed";
+  const last = backup.last_success ? `Last success ${backup.last_success}` : problem ? "No known backup" : "No backup yet";
+  return {
+    value: last,
+    state: problem ? "warning" : backup.archiving == null || !backup.last_success ? "unknown" : "ok",
+    detail: detail ? `${detail}. ${wal}` : wal,
+  } as const;
+}
+
 export function EnvironmentTiles(props: { status?: EnvStatusResult; error?: string }) {
+  const backup = createMemo(() => backupTile(props.status?.backup));
   const complete = () => {
     const rollout = props.status?.rollout;
     return (
@@ -31,6 +54,12 @@ export function EnvironmentTiles(props: { status?: EnvStatusResult; error?: stri
         }
         state={!props.status ? "unknown" : complete() ? "ok" : "warning"}
         detail={props.error}
+      />
+      <StatusTile
+        label={controlFields.status.backup.title}
+        value={backup().value}
+        state={backup().state}
+        detail={props.error ?? backup().detail}
       />
       <StatusTile
         label={controlFields.status.users_with_role.title}

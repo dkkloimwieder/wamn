@@ -47,6 +47,32 @@ pub struct EnvConfiguration {
     pub apps: BTreeMap<AppName, AppConfiguration>,
 }
 
+/// The source of the current Cluster, preserved across later applies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recovery {
+    pub archive: String,
+    pub target_time: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restoring {
+    pub source: Recovery,
+    pub archive: String,
+    pub phase: RestorePhase,
+    pub writes_at_risk: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestorePhase {
+    Live,
+    Recovering,
+    AwaitingDeploy,
+    Finishing,
+}
+
 /// Chart settings recorded before a project upgrade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +84,9 @@ pub struct AppliedProjectSettings {
     pub event_retention: crate::env::document::EventRetention,
     pub database: Database,
     pub postgres: PostgresSettings,
+    pub archive: String,
+    pub recovered_from: Option<Recovery>,
+    pub restoring: Option<Restoring>,
     pub nats_public_key: String,
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
     /// Absent in settings saved before the publication listed individual tables.
@@ -303,7 +332,7 @@ pub(crate) async fn read_applied(
         .transpose()
 }
 
-/// Set the chart settings for the active database instance.
+/// Set the chart settings for an active instance or a retained instance during restore.
 pub(crate) async fn write_applied(
     connection: &mut sqlx::PgConnection,
     triple: &Triple,
@@ -311,7 +340,10 @@ pub(crate) async fn write_applied(
 ) -> Result<(), sqlx::Error> {
     sqlx::query_scalar::<_, i32>(
         "UPDATE registry.project_env SET applied=$4
-         WHERE org=$1 AND env=$2 AND project=$3 AND active RETURNING 1",
+         WHERE org=$1 AND env=$2 AND project=$3 AND (active OR
+           (applied IS NOT NULL AND
+            (applied->>'restoring' IS NOT NULL OR $4::jsonb->>'restoring' IS NOT NULL)))
+         RETURNING 1",
     )
     .bind(triple.org.as_str())
     .bind(triple.env.as_str())
@@ -451,7 +483,7 @@ pub(crate) async fn finish_project_applies(
     sqlx::query(
         "UPDATE registry.project_env SET applied = applied - 'pending_capacity'
          WHERE org=$1 AND env=$2 AND active AND applied->'pending_capacity'=$3
-         AND project <> ALL($4::text[])",
+         AND applied->>'restoring' IS NULL AND project <> ALL($4::text[])",
     )
     .bind(org.as_str())
     .bind(env.as_str())
@@ -502,8 +534,9 @@ mod tests {
                 "database":{"instances":2,"storage":"20Gi","cpu":"1","memory":"2Gi",
                             "backup":{"cadence":"0 0 0 * * *","retention":"1w"}},
                 "postgres":{"image":"example.invalid/postgres:test",
-                            "backup":{"endpoint":"https://storage.example.invalid",
+                            "backup":{"provider":"s3","endpoint":"https://storage.example.invalid",
                                       "bucket":"backups","secret":"backup-login"}},
+                "archive":"wamn-pg-example","recovered_from":null,
                 "nats_public_key":"fixture-public-key",
                 "schemas":["receiving"]
             }"#,

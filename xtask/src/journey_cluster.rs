@@ -174,7 +174,8 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .await?;
         out
     };
-    kind::provision_logs(root, &client, &bundle.join("platform/logs/files/retention")).await?;
+    kind::provision_platform_stores(root, &client, &bundle.join("platform/logs/files/retention"))
+        .await?;
     let platform_values_file = private.join("platform-values.json");
     let (base_domain, oauth_secret) = platform_values(
         &bundle,
@@ -319,7 +320,7 @@ pub(super) fn create_private_directory(path: &Path) -> anyhow::Result<()> {
 fn platform_values(
     bundle: &Path,
     endpoint: &kind::RegistryEndpoint,
-    object_store: Value,
+    storage: serde_json::Map<String, Value>,
     path: &Path,
 ) -> anyhow::Result<(String, String)> {
     let charts = bundle.join("platform/platform");
@@ -339,7 +340,7 @@ fn platform_values(
             "port": endpoint.port,
         }),
     );
-    values.insert("objectStore".into(), object_store);
+    values.extend(storage);
     let defaults: Value = serde_saphyr::from_slice_with_options(
         &std::fs::read(charts.join("values.yaml"))?,
         serde_saphyr::options! { with_snippet: false },
@@ -417,6 +418,7 @@ pub async fn prepare_inputs(args: InputArgs) -> anyhow::Result<()> {
     )
     .await?;
     if env.is_some() {
+        kind::provision_backup(&crate::root(), &client, &namespace).await?;
         let encryption: Value = serde_json::from_str(field(&inputs, OAUTH_ENCRYPTION_INPUT)?)?;
         if encryption["provider"] == "local" {
             ensure_oauth_key(&client, &namespace, OAUTH_SECRET).await?;

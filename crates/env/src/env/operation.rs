@@ -142,6 +142,34 @@ impl Packages {
     }
 }
 
+/// Compare every live package and its pinned dependencies with the restored catalog.
+pub(super) async fn required_deploys(
+    platform: &Platform,
+    triple: &Triple,
+    owner: &str,
+) -> anyhow::Result<Vec<String>> {
+    let installed: BTreeMap<_, _> = env_sql_effects::installed_packages_in_database(owner)
+        .await?
+        .into_iter()
+        .collect();
+    let mut commands = Vec::new();
+    for app in platform.cluster.apps(triple).await? {
+        let release = super::document::workload_release(&platform.cluster, triple, &app)
+            .await?
+            .context("live workload has no release")?;
+        let digest = release.package_digest;
+        let packages = Packages::open(platform, digest).await?;
+        if packages.artifacts.iter().any(|(id, artifact)| {
+            installed.get(id).copied().flatten() != artifact.package_root().artifact_digest
+        }) {
+            commands.push(format!(
+                "wamn deploy --env env.yaml --app {app} --release {digest}"
+            ));
+        }
+    }
+    Ok(commands)
+}
+
 pub(super) async fn operation_job_deadline(platform: &Platform) -> anyhow::Result<Instant> {
     let job = platform.cluster.current_job().await?;
     job_deadline(&job)
@@ -205,8 +233,10 @@ pub(super) async fn app(
         document.apps.contains_key(name),
         "application {name} is not declared"
     );
+    let mut restoring = false;
     if matches!(operation, App::Deploy { .. } | App::Apply(_)) {
         let applied = env_sql_effects::require_project_applied(system, triple).await?;
+        restoring = applied.restoring.is_some();
         let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;
         crate::platform_env::require_guest_capacity(
             &triple.project,
@@ -244,7 +274,17 @@ pub(super) async fn app(
             for package in packages.manifests.values() {
                 wamn_release::publish_release::deploy_runtime_schema(package, &packages.manifests)?;
             }
-            let (deadline, readiness) = recover_release(platform, &document, &release).await?;
+            let recovered = if restoring {
+                let live =
+                    super::document::workload_release(&platform.cluster, triple, name).await?;
+                ensure!(
+                    live.is_some_and(|r| r.package_digest == digest),
+                    "Deploy the live release digest to finish the restore."
+                );
+                None
+            } else {
+                Some(recover_release(platform, &document, &release).await?)
+            };
             let registry = platform.packages.repository(component_base).await?;
             for (package, component) in
                 crate::app_chart::plan::published_components(&packages.manifests)
@@ -294,6 +334,12 @@ pub(super) async fn app(
             env_sql_effects::check_workflows(project, &app).await?;
             apply_sql(platform, system, triple, &connection, &owner, &packages).await?;
             env_sql_effects::create_number_sequences(project, &sequences).await?;
+            let Some((deadline, readiness)) = recovered else {
+                // Only the environment Job can check every Cluster before starting the host.
+                return Ok(json!({"release": digest, "messages": [
+                    "Migration complete. Repeat the same wamn env restore command to finish recovery."
+                ]}));
+            };
             super::release::apply_app(
                 &platform.cluster,
                 chart.directory(),
@@ -831,7 +877,7 @@ pub(super) async fn reset(
                 system,
                 &triple.org,
                 &triple.env,
-                None,
+                &[],
                 None,
             )
             .await?;

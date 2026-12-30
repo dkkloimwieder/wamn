@@ -193,6 +193,24 @@ fn member_addresses(
     }))
 }
 
+/// Purge only Data changes. Let old message IDs expire before the reader can resume.
+pub async fn purge_changes(url: &str, credentials: &str, triple: &Triple) -> anyhow::Result<()> {
+    let name = wamn_registry::name::stream_name(&triple.org, &triple.project, &triple.env);
+    let window = timeout(DEPLOYMENT_TIMEOUT, async {
+        let broker = admin(url, credentials).await?;
+        let stream = broker
+            .get_stream(&name)
+            .await
+            .context("read the Data change stream")?;
+        stream.purge().await.context("purge Data changes")?;
+        anyhow::Ok(stream.cached_info().config.duplicate_window)
+    })
+    .await
+    .context("NATS deadline elapsed purging Data changes")??;
+    tokio::time::sleep(window).await;
+    Ok(())
+}
+
 /// Delete the project's event streams and return the names of the deleted streams.
 pub async fn remove(url: &str, credentials: &str, triple: &Triple) -> anyhow::Result<Vec<String>> {
     timeout(DEPLOYMENT_TIMEOUT, async {

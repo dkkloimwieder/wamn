@@ -14,6 +14,15 @@ import { controlSections } from "../src/projects";
 import { userSections } from "../src/users";
 import { CONTROL, identity, input, renderControl } from "./fixtures";
 
+const environmentStatus = {
+  backup: { enabled: false, archiving: null, last_success: null, problem: null },
+  workloads: [],
+  rollout: { replicas: 0, updated_replicas: 0, ready_replicas: 0, available_replicas: 0 },
+  users_with_role: null,
+  roles: null,
+  memberships: null,
+};
+
 function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"]) {
   const session = identity(true, {
     org_admin: orgAdmin,
@@ -95,10 +104,7 @@ function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"])
           : route.endsWith("/user/list")
             ? { users: members.map((entry) => ({ ...entry, status: "active" })) }
             : route.endsWith("/env/status")
-              ? {
-                  workloads: [],
-                  rollout: { replicas: 0, updated_replicas: 0, ready_replicas: 0, available_replicas: 0 },
-                }
+              ? environmentStatus
               : undefined;
     return value ? new Response(JSON.stringify([{ value }])) : session.fetch(url, init);
   };
@@ -345,6 +351,7 @@ describe("control hierarchy navigation", () => {
           return Response.json([{ value: { projects: [{ name: "widgets", active }] } }]);
         if (path.endsWith("/env/list")) return Response.json([{ value: { envs: [{ name: "dev", state: "active" }] } }]);
         if (path.endsWith("/member/list")) return Response.json([{ value: { members: [] } }]);
+        if (path.endsWith("/env/status")) return Response.json([{ value: environmentStatus }]);
         active = path.endsWith("/project/activate");
         const [{ request_id }] = JSON.parse(String(init?.body));
         return Response.json([

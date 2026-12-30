@@ -105,14 +105,24 @@ spec:
             matchLabels: {app.kubernetes.io/name: nats, app.kubernetes.io/instance: wamn}
       ports: [{port: 4222, protocol: TCP}]
 {{- end }}
-{{- with $.Values.networkPolicy.objectStorage }}
+{{- end }}
+{{- if and (not .Values.deleteData) .Values.cluster .Values.cluster.backup }}
+{{- $name := .Values.cluster.name }}
+{{- $policy := "" }}
+{{- if .Values.recovery }}
+{{- $name = printf "%s-restore" $name }}
+{{- $policy = printf "%s-object-storage" $name }}
+{{- else if .Values.operations }}
+{{- $policy = (include "project.networkPolicyNames" . | fromJson).objectStorage }}
+{{- end }}
+{{- with and $policy .Values.networkPolicy.objectStorage }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata: {name: {{ $policy.objectStorage }}, namespace: {{ include "project.namespace" $ | quote }}}
+metadata: {name: {{ $policy }}, namespace: {{ include "project.namespace" $ | quote }}}
 spec:
   podSelector:
-    matchLabels: {{ $cluster | toJson }}
+    matchLabels: {cnpg.io/cluster: {{ $name }}}
   policyTypes: [Egress]
   egress:
     {{- range . }}

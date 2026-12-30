@@ -74,6 +74,11 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     for document in &documents {
         let triple = document.triple();
         let applied = AppliedProjectSettings {
+            archive: name::project_cluster(
+                &connection_for(&triple, &instance, &namespace).database,
+            ),
+            recovered_from: None,
+            restoring: None,
             event_retention: document.event_retention,
             pending_capacity: None,
             database: document.database.clone().unwrap(),
@@ -397,6 +402,124 @@ async fn project_worker(
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn registered_database_and_restore_state_control_project_selection() -> anyhow::Result<()> {
+    use crate::env::restore::{check_clusters, finishing_projects, missing_clusters, status};
+    use crate::env_sql_effects as sql;
+    use crate::registry::configuration::{Recovery, RestorePhase, Restoring};
+
+    let system = wamn_test_infrastructure::database::system().await?;
+    let (capacity, documents) = unchanged_host_projects()?;
+    let triple = documents[0].triple();
+    let (org, env) = (&triple.org, &triple.env);
+    let (lock, settings, _) = project_worker(&system, &documents).await?;
+    let projects =
+        lifecycle::reserve_projects(&lock, &documents, &settings, capacity, None, false, false)
+            .await?;
+    for project in projects.apply {
+        let applied = project.apply.with_reader_key(String::new());
+        sql::save_project_applied(&lock, &project.triple, &applied).await?;
+    }
+    let selected = [triple.project.as_str()];
+    check_clusters(&lock, org, env, &selected, async |_| Ok(false)).await?;
+    for document in &documents {
+        sql::save_deployment(&lock, &document.triple(), Some(&document.configuration())).await?;
+    }
+    let mut observer =
+        wamn_test_infrastructure::database::observer(&system.postgres, &system.database).await?;
+    let (_, mut applied) = configuration::read_applied(&mut observer, &triple).await?.unwrap();
+    let missing = applied.archive.as_str();
+    let exists = async |cluster: &str| Ok(cluster != missing);
+    assert!(check_clusters(&lock, org, env, &[], &exists).await.is_err());
+    let (hosted, _) = sql::host_projects(&lock, org, env, &[], None).await?;
+    assert!(hosted.contains(&triple.project));
+    applied.restoring = Some(Restoring {
+        source: Recovery { archive: applied.archive.clone(), target_time: None },
+        archive: format!("{}-r20261229t195000000000", applied.archive),
+        phase: RestorePhase::Live,
+        writes_at_risk: false,
+    });
+    sql::save_project_applied(&lock, &triple, &applied).await?;
+    let (_, saved) = configuration::read_applied(&mut observer, &triple).await?.unwrap();
+    assert_eq!(saved.restoring, applied.restoring);
+    check_clusters(&lock, org, env, &[], &exists).await?;
+    assert!(check_clusters(&lock, org, env, &selected, async |_| Ok(true)).await.is_err());
+    let (hosted, _) = sql::host_projects(&lock, org, env, &[], None).await?;
+    assert!(!hosted.contains(&triple.project));
+    assert!(hosted.contains(&documents[1].settings.project));
+    let active = configuration::active_applied(&mut observer, org, env).await?;
+    assert!(active.iter().all(|p| p.project != triple.project));
+
+    // Both Clusters are absent. Suspend the first project, then start it alone.
+    let other = &documents[1].settings.project;
+    let lost = missing_clusters(&lock, org, env, &[], Some(triple.project.as_str()), async |_| {
+        Ok(false)
+    })
+    .await?;
+    let excluded: Vec<_> = lost.iter().map(String::as_str).collect();
+    assert_eq!(excluded, [other.as_str()]);
+    assert!(check_clusters(&lock, org, env, &[], async |_| Ok(false)).await.is_err());
+    let (hosted, _) = sql::host_projects(&lock, org, env, &excluded, None).await?;
+    assert!(hosted.is_empty());
+
+    let mut recovered = saved;
+    let state = recovered.restoring.as_mut().unwrap();
+    recovered.archive.clone_from(&state.archive);
+    state.phase = RestorePhase::Recovering;
+    state.writes_at_risk = true;
+    state.archive = format!("{missing}-r20261229t200000000000");
+    sql::save_project_applied(&lock, &triple, &recovered).await?;
+    let (_, retry) = configuration::read_applied(&mut observer, &triple).await?.unwrap();
+    assert_eq!(retry.restoring, recovered.restoring);
+    assert_ne!(retry.archive, retry.restoring.unwrap().archive);
+
+    for phase in [RestorePhase::AwaitingDeploy, RestorePhase::Finishing] {
+        let state = recovered.restoring.as_mut().unwrap();
+        recovered.archive.clone_from(&state.archive);
+        state.phase = phase;
+        sql::save_project_applied(&lock, &triple, &recovered).await?;
+        let (_, retry) = configuration::read_applied(&mut observer, &triple).await?.unwrap();
+        assert_eq!(retry.restoring, recovered.restoring);
+        let (hosted, _) = sql::host_projects(&lock, org, env, &excluded, None).await?;
+        assert!(hosted.is_empty());
+    }
+    let (starting, _) = finishing_projects(&lock, &triple, &excluded).await?;
+    assert!(starting.contains_key(triple.project.as_str()));
+    assert!(!starting.contains_key(other.as_str()));
+
+    applied.restoring = None;
+    sql::save_project_applied(&lock, &triple, &applied).await?;
+    let (hosted, _) = sql::host_projects(&lock, org, env, &excluded, None).await?;
+    assert_eq!(hosted.as_slice(), std::slice::from_ref(&triple.project));
+
+    let lost = missing_clusters(&lock, org, env, &[], Some(other.as_str()), async |cluster| {
+        Ok(cluster == missing)
+    })
+    .await?;
+    let excluded: Vec<_> = lost.iter().map(String::as_str).collect();
+    let (hosted, _) = sql::host_projects(&lock, org, env, &excluded, None).await?;
+    assert!(hosted.contains(&triple.project));
+    assert!(hosted.contains(other));
+
+    sql::deactivate_registry_row(&lock, &triple, false).await?;
+    assert!(check_clusters(&lock, org, env, &selected, exists).await.is_err());
+    assert!(!status(&lock, &triple).await?.0);
+    sql::save_project_applied(&lock, &triple, &recovered).await?;
+    assert!(sql::capture_registration(&lock, &triple).await?.is_some());
+    let retained = sql::require_project_applied(&lock, &triple).await?;
+    assert_eq!(retained.restoring, recovered.restoring);
+    recovered.restoring = None;
+    sql::save_project_applied(&lock, &triple, &recovered).await?;
+    let (_, retained) = configuration::read_applied(&mut observer, &triple).await?.unwrap();
+    assert_eq!(retained.archive, recovered.archive);
+    assert!(retained.restoring.is_none());
+    let (hosted, _) = sql::host_projects(&lock, org, env, &[], None).await?;
+    assert!(!hosted.contains(&triple.project));
+    lock.release().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn worker_refuses_inactive_projects_before_reservation_and_operations() -> anyhow::Result<()>
 {
     let system = wamn_test_infrastructure::database::system().await?;
@@ -688,6 +811,9 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
                      {"name": "support", "database": database, "apps": {"support": {}}}]
     }))?;
     let applied = AppliedProjectSettings {
+        archive: name::project_cluster("fixture"),
+        recovered_from: None,
+        restoring: None,
         event_retention: EventRetention::default(),
         pending_capacity: None,
         database: serde_json::from_value(database)?,
@@ -841,6 +967,63 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
 
 #[test]
 #[ignore = "requires: bin:helm"]
+fn host_settings_select_only_the_environment_kms_key() -> anyhow::Result<()> {
+    let org = "sample".parse()?;
+    let projects = json!({"reports": {"stream": "reports-events", "logins": {}}});
+    let gcp = json!({"provider":"gcp","project":"test","region":"us-central1"});
+    let local = json!({"provider":"local"});
+    for (env, encryption, expected) in [
+        ("dev", &gcp, Some("sample--dev")),
+        ("prod", &gcp, Some("sample--prod")),
+        ("dev", &local, None),
+    ] {
+        let env = env.parse()?;
+        let namespace = name::env_key(&org, &env);
+        let values = host_values(
+            &org,
+            &env,
+            &namespace,
+            &format!("registry.example/host:test@sha256:{}", "a".repeat(64)),
+            30,
+            HostCapacity {
+                host_pods: 1,
+                guest_pool_size: 32,
+            },
+            projects.as_object().unwrap(),
+            "tls://nats.example",
+            "https://identity.example",
+            NonZeroU16::new(8080).unwrap(),
+            false,
+            false,
+            &[],
+            encryption,
+            "workflow-inbox",
+            &wamn_platform_install::org::TraceSettings {
+                endpoint: "http://collector.example:4317".into(),
+                sampler: "always_on".into(),
+                sampling_ratio: "1".into(),
+            },
+            None,
+            false,
+            None,
+            None,
+        );
+        let release = name::env_host_name(&org, &env);
+        let objects = template_chart("env", &release, &namespace, &values)?;
+        let settings: Value = serde_json::from_str(
+            objects
+                .iter()
+                .find_map(|object| object["data"]["settings.json"].as_str())
+                .unwrap(),
+        )?;
+        assert_eq!(&settings["oauth_encryption"], encryption);
+        assert_eq!(settings["oauth_key_name"].as_str(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
 fn node_roles_place_only_the_host_pods() -> anyhow::Result<()> {
     let (org, env) = ("sample".parse()?, "dev".parse()?);
     let namespace = name::env_key(&org, &env);
@@ -979,6 +1162,9 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
     let apps: [AppName; 1] = ["billing".parse()?];
     for instances in [1, 2] {
         let applied = AppliedProjectSettings {
+            archive: name::project_cluster("fixture"),
+            recovered_from: None,
+            restoring: None,
             event_retention: EventRetention::default(),
             pending_capacity: None,
             database: serde_json::from_value(
@@ -1042,6 +1228,9 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
     let instance = "abcd1234".parse()?;
     let app = triple.project.as_str().parse()?;
     let applied = AppliedProjectSettings {
+        archive: name::project_cluster("fixture"),
+        recovered_from: None,
+        restoring: None,
         event_retention: EventRetention::default(),
         pending_capacity: None,
         database: serde_json::from_value(
@@ -1283,6 +1472,9 @@ async fn reader_restart_omits_replaced_table_without_mapping() -> anyhow::Result
     .await?;
     assert!(!tables.is_empty());
     let mut saved = AppliedProjectSettings {
+        archive: name::project_cluster("fixture"),
+        recovered_from: None,
+        restoring: None,
         event_retention: EventRetention::default(),
         pending_capacity: None,
         database: serde_json::from_value(
@@ -1480,6 +1672,9 @@ async fn publication_keeps_mapped_table_after_model_removal() -> anyhow::Result<
     assert!(mapped);
 
     let mut saved = AppliedProjectSettings {
+        archive: name::project_cluster("fixture"),
+        recovered_from: None,
+        restoring: None,
         event_retention: EventRetention::default(),
         pending_capacity: None,
         database: serde_json::from_value(
@@ -1554,6 +1749,54 @@ async fn publication_keeps_mapped_table_after_model_removal() -> anyhow::Result<
         missing.is_empty() && unmapped.is_empty(),
         "surviving table omitted by {missing:?}, unmapped table kept by {unmapped:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn disabled_backups_use_storage_only_for_recovery() -> anyhow::Result<()> {
+    let triple = Triple::new("sample".parse()?, "dev".parse()?, "billing".parse()?);
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let instance = "abcd1234".parse()?;
+    let cluster = name::project_cluster(&connection_for(&triple, &instance, &namespace).database);
+    let mut applied: AppliedProjectSettings = serde_json::from_value(json!({
+        "database":{"instances":1,"storage":"10Gi","memory":"1Gi","cpu":"1","backup":{"enabled":false}},
+        "postgres":{"image":"example.invalid/postgres:test","backup":{"provider":"gcs","bucket":"example"}},
+        "archive":cluster,"schemas":[],"nats_public_key":""
+    }))?;
+    let store = json!({"egress":[{"cidr":"192.0.2.1/32","port":443}]});
+    let values = |settings: &AppliedProjectSettings| -> anyhow::Result<Value> {
+        let mut values = render(
+            &triple,
+            &instance,
+            &namespace,
+            settings,
+            HostCapacity::default(),
+            std::iter::empty(),
+        )?;
+        super::set_backup_egress(&mut values, Some(&store))?;
+        Ok(values)
+    };
+    let fresh = values(&applied)?;
+    assert!(fresh["cluster"]["backup"].is_null());
+    assert!(fresh["networkPolicy"]["objectStorage"].is_null());
+    applied.archive = format!("{cluster}-r20261229t195000000000");
+    applied.recovered_from = Some(configuration::Recovery {
+        archive: cluster,
+        target_time: Some("2026-11-18T12:00:00Z".parse()?),
+    });
+    let restored = values(&applied)?;
+    assert_eq!(restored["cluster"]["archive"], applied.archive);
+    assert_eq!(
+        restored["cluster"]["recovery"]["archive"],
+        fresh["cluster"]["name"]
+    );
+    assert_eq!(
+        restored["cluster"]["recovery"]["targetTime"],
+        "2026-11-18T12:00:00Z"
+    );
+    assert_eq!(restored["cluster"]["backup"]["enabled"], false);
+    assert_eq!(restored["cluster"]["backup"]["bucket"], "example");
+    assert_eq!(restored["networkPolicy"]["objectStorage"], store["egress"]);
     Ok(())
 }
 

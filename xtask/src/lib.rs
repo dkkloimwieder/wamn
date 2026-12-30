@@ -17,6 +17,8 @@ mod tasks;
 mod test_changes;
 mod tracker_example_data;
 
+pub use kind::backup_access;
+
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 

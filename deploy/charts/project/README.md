@@ -15,16 +15,28 @@ The environment file provides sizing. The installation values provide the image 
 The chart uses `cluster.storage` for the disk size and `cluster.storage_class` for the Kubernetes StorageClass.
 If `cluster.storage_class` is absent, Kubernetes uses its default storage class.
 Set `cluster.nodeSelector` and `cluster.tolerations` to place every database instance. Env apply and env refresh set them from the platform `nodeRoles` value.
-If backups are configured, Helm creates an ObjectStore and ScheduledBackup for the project generation.
-Helm keeps the live Cluster and ObjectStore unless `env deactivate-project --data` removes them.
-To restore into a separate release, see [Backup and recovery](../../../docs/operations/backup-and-recovery.md).
+With backups on, Helm creates an ObjectStore and a ScheduledBackup named `<cluster>-backup`.
+With backups off, a recovered project keeps its ObjectStore and has no ScheduledBackup.
+Helm keeps the Cluster and ObjectStore when it removes the release.
+`env restore` replaces the retained Cluster. `env deactivate-project --data` removes both resources.
+Only database Clusters use the environment account `wamn-database`.
+The ObjectStore uses `s3://<bucket>/<cluster>` or `gs://<bucket>/<cluster>`.
+The first archive uses the Cluster name.
+For a restore, `cluster.recovery.archive` names the source.
+`env restore` sets `cluster.archive` from the UTC start time, for example `<cluster>-r20261229t195000000000`.
+Set `cluster.recovery.targetTime` to stop at a specific time.
+Keep the recovery settings on later applies.
+For manual row repair, use a separate release with the source cluster values and top-level `recovery`.
+The repair Cluster writes to the `<cluster>-restore` archive.
+Use an empty archive for each repair.
 The CDC reader mounts its client certificate, key, and `ca.crt` from its login Secret under `/etc/wamn/db/<login-secret>/`.
 Operation Jobs fetch these files from the project login Secret and stage them in their own volume.
 
 The `controlLogin` values name the control ServiceAccount and its permission to read the platform login Secret.
 The Secret contains the client certificate, key, and server CA.
 The project NetworkPolicies allow its host group, control, the worker Jobs, and its CDC reader to reach the project database.
-Set `networkPolicy.objectStorage` to the CIDR and TCP port pairs that the database and backup process use.
+The worker copies `objectStore.egress` into `networkPolicy.objectStorage` for backup and recovery.
+Pass these rules to the manual repair release too.
 
 Project upgrades omit the Helm wait flag. The worker reads the Database, certificates, and CDC reader Deployment by name.
 The worker creates an empty SQL publication before it creates the replication slot.

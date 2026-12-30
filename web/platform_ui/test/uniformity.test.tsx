@@ -52,6 +52,7 @@ function mount(path: string, missing = false) {
             ? { envs: missing ? [] : [{ name: "dev", state: "active" }] }
             : route.endsWith("/env/status")
               ? {
+                  backup: { enabled: false, archiving: null, last_success: null, problem: null },
                   workloads: [],
                   rollout: { replicas: 0, updated_replicas: 0, ready_replicas: 0, available_replicas: 0 },
                 }

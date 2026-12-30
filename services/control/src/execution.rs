@@ -202,6 +202,7 @@ impl Execution<'_> {
                     document: Some(request.document),
                     app,
                     data: false,
+                    restore: None,
                 };
                 let result: AppDeployResult = serde_json::from_value(
                     self.operation_job(&task, command)
@@ -221,6 +222,7 @@ impl Execution<'_> {
                     document: None,
                     app: None,
                     data: request.data,
+                    restore: None,
                 };
                 let result: AppDeployResult = serde_json::from_value(
                     self.operation_job(&task, command)

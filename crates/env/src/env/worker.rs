@@ -120,6 +120,7 @@ async fn execute(
             let mut release = None;
             let result = async {
                 require_active_operation(system, &triple).await?;
+                super::restore::check_operation(platform, system, &triple, operation).await?;
                 if matches!(
                     operation,
                     Operation::Deploy | Operation::Apply | Operation::Reset | Operation::Recover | Operation::Close
@@ -200,6 +201,15 @@ pub enum EnvOperation {
     Configure,
     #[serde(rename = "project_env.deactivate")]
     Deactivate,
+    #[serde(rename = "project_env.restore")]
+    Restore,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreRequest {
+    pub to: Option<chrono::DateTime<chrono::Utc>>,
+    pub confirmed: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -229,6 +239,7 @@ pub enum Task {
         app: Option<wamn_registry::AppName>,
         #[serde(default)]
         data: bool,
+        restore: Option<RestoreRequest>,
     },
 }
 
@@ -301,6 +312,39 @@ pub async fn execute_task(
             .await
         }
         Task::Env {
+            operation: EnvOperation::Restore,
+            project,
+            env,
+            restore,
+            ..
+        } => {
+            let triple = Triple::new(org.clone(), env, project);
+            let request = restore.context("restore request is absent")?;
+            let deadline = operation::operation_job_deadline(&platform).await?;
+            run_environment_task(
+                &mut platform,
+                org,
+                &triple.env,
+                deadline,
+                false,
+                async |platform, lock, deadline| {
+                    super::restore::run(platform, lock, &triple, request, deadline).await
+                },
+                async |_, result| {
+                    let result = result.map_err(|error| {
+                        if error.is::<tokio::time::error::Elapsed>() {
+                            error.context("Database restore timed out. Check the recovery Job and run env restore again to resume.")
+                        } else {
+                            error
+                        }
+                    });
+                    complete(&result, None).await?;
+                    result
+                },
+            )
+            .await
+        }
+        Task::Env {
             operation: EnvOperation::Deactivate,
             project,
             env,
@@ -340,7 +384,7 @@ pub async fn execute_task(
                 &triple.env,
                 deadline,
                 false,
-                async |platform, lock| {
+                async |platform, lock, _| {
                     require_active_env(lock, org, &triple.env).await?;
                     super::lifecycle::configure(platform, lock, document, app.as_ref()).await?;
                     Ok(json!({"configured":true}))
@@ -361,7 +405,7 @@ pub(super) async fn run_environment_task(
     env: &EnvName,
     job_deadline: Instant,
     wait_for_lock: bool,
-    task: impl AsyncFnOnce(&mut Platform, &LifecycleLock) -> anyhow::Result<Value>,
+    task: impl AsyncFnOnce(&mut Platform, &LifecycleLock, Instant) -> anyhow::Result<Value>,
     complete: impl AsyncFnOnce(&str, anyhow::Result<Value>) -> anyhow::Result<Value>,
 ) -> anyhow::Result<Value> {
     let deadline = job_deadline - ENV_RESULT_TIME;
@@ -376,7 +420,7 @@ pub(super) async fn run_environment_task(
     })
     .await
     .context(limit)??;
-    let result = timeout_at(deadline, lock.protect(task(platform, &lock)))
+    let result = timeout_at(deadline, lock.protect(task(platform, &lock, deadline)))
         .await
         .context(limit)
         .and_then(|result| result);

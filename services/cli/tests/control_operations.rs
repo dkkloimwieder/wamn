@@ -442,3 +442,51 @@ fn job_not_started_refuses_without_polling_completed_jobs() -> anyhow::Result<()
     assert!(std::str::from_utf8(&output.stderr)?.contains("job_not_started"));
     Ok(())
 }
+
+#[test]
+fn env_restore_sends_options_and_prints_the_job_result() -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    for options in [
+        &[][..],
+        &["--to", "2026-01-01T04:00:00+04:00", "--confirm", "other"][..],
+    ] {
+        let mut arguments = vec!["env", "restore", "acme/dev", "--project", "apps"];
+        arguments.extend_from_slice(options);
+        let (output, requests) = run(
+            scratch.path(),
+            &arguments,
+            "acme",
+            vec![
+                (200, json!({"value":{"job":"op-restore"}})),
+                (
+                    200,
+                    json!({"value":{"job":"op-restore","state":"succeeded","log":"restored"}}),
+                ),
+            ],
+        )?;
+        assert!(output.status.success());
+        let [start, poll] = requests.as_slice() else {
+            anyhow::bail!("expected submission and status")
+        };
+        assert_eq!(start.path, "/wamn_control/project_env/restore");
+        assert_eq!(
+            start.value,
+            json!({"project":"apps","env":"dev","to":options.get(1),"confirm":options.get(3)})
+        );
+        assert_eq!(
+            poll.path.parse::<hyper::Uri>()?.path(),
+            "/wamn_control/env/operation_status"
+        );
+        assert_eq!(
+            poll.value,
+            json!({"project":"apps","env":"dev","job":"op-restore"})
+        );
+        let mut lines = std::str::from_utf8(&output.stdout)?.lines();
+        assert_eq!(
+            serde_json::from_str::<Value>(lines.next().context("progress")?)?,
+            json!({"job":"op-restore","state":"succeeded"})
+        );
+        assert_eq!(lines.next(), Some("restored"));
+    }
+    Ok(())
+}

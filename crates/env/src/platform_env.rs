@@ -326,16 +326,22 @@ pub fn database_values(
         .map(|role| role.chart_role(database))
         .collect();
     let mut sizing = serde_json::to_value(database_sizing)?;
-    if let Some(backup) = sizing.get_mut("backup") {
-        for (key, value) in backup_fields(settings)? {
-            backup[key] = value.into();
-        }
+    if database_sizing
+        .backup
+        .as_ref()
+        .is_some_and(|backup| backup.enabled)
+    {
+        add_destination(&mut sizing, settings)?;
+    } else {
+        sizing["backup"] = Value::Null;
     }
     sizing["name"] = json!(cluster);
+    sizing["serviceAccountName"] = name::DATABASE_ACCOUNT.into();
     sizing["image"] = settings.image.as_str().into();
     sizing["roles"] = serde_json::to_value(roles)?;
     sizing["parameters"] = parameters(database_sizing, capacity)?;
-    sizing["initializeRoles"] = crate::project_setup::ensure_project_roles_sql().into();
+    sizing["initializeRoles"] = crate::project_setup::initialize_roles_sql().into();
+    sizing["grantSwitchWal"] = crate::project_setup::grant_switch_wal_sql().into();
     if node_roles {
         crate::node_role::place(&mut sizing, crate::node_role::NodeRole::Database);
     }
@@ -351,23 +357,24 @@ pub fn database_values(
 
 pub(crate) fn backup_fields(
     settings: &PostgresSettings,
-) -> anyhow::Result<[(&'static str, &str); 3]> {
-    let destination = settings
+) -> anyhow::Result<&wamn_kubernetes::deployment_components::PostgresBackupSettings> {
+    settings
         .backup
         .as_ref()
-        .context("installation PostgreSQL backup endpoint is absent")?;
-    let fields = [
-        ("endpoint", destination.endpoint.as_str()),
-        ("bucket", destination.bucket.as_str()),
-        ("secret", destination.secret.as_str()),
-    ];
-    for (key, value) in fields {
-        ensure!(
-            !value.is_empty(),
-            "installation PostgreSQL backup {key} is absent"
-        );
+        .context("PostgreSQL backup requires a platform destination")
+}
+
+pub(crate) fn add_destination(
+    cluster: &mut Value,
+    settings: &PostgresSettings,
+) -> anyhow::Result<()> {
+    let destination = serde_json::to_value(backup_fields(settings)?)?;
+    if let Value::Object(fields) = destination {
+        for (key, value) in fields {
+            cluster["backup"][key] = value;
+        }
     }
-    Ok(fields)
+    Ok(())
 }
 
 #[cfg(test)]

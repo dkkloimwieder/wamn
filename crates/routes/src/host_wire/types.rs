@@ -1,6 +1,6 @@
 //! Native input and outcome values for the route table.
 
-use super::{ConnectionSummary, nullable, present};
+use super::{ConnectionSummary, nullable, nullable_enum, present};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -721,8 +721,29 @@ pub struct EnvDocumentRequest {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnvBackupDefaultsResult {
+    pub enabled: bool,
+    pub cadence: String,
+    pub retention: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct EnvDocumentResult(#[schemars(schema_with = "super::env_file_schema")] pub Value);
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectEnvRestoreRequest {
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
+    #[schemars(schema_with = "nullable::<String>")]
+    pub to: Option<String>,
+    #[schemars(schema_with = "nullable::<String>")]
+    pub confirm: Option<String>,
+}
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -837,7 +858,31 @@ pub struct EnvStatusResultWorkload {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupProblem {
+    ClusterMissing,
+    ArchivingFailed,
+    BackupFailed,
+    ReadFailed,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnvStatusResultBackup {
+    pub enabled: bool,
+    #[schemars(schema_with = "nullable::<String>")]
+    pub last_success: Option<String>,
+    #[schemars(schema_with = "nullable::<bool>")]
+    pub archiving: Option<bool>,
+    #[schemars(schema_with = "nullable_enum::<BackupProblem>")]
+    pub problem: Option<BackupProblem>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EnvStatusResult {
+    #[schemars(title = "Database backup")]
+    pub backup: EnvStatusResultBackup,
     #[schemars(title = "Host replicas")]
     pub rollout: EnvStatusResultRollout,
     #[schemars(title = "Workloads")]

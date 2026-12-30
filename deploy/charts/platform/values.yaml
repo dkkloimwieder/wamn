@@ -334,7 +334,7 @@ systemSql:
     limits: {memory: 2Gi}
 appChart: ""
 postgres:
-  # Set endpoint, bucket, and secret to configure the project backup destination.
+  # Set bucketPrefix and provider. For s3, also set endpoint and secret.
   backup: null
   pooler:
     maxClientConnections: 4096

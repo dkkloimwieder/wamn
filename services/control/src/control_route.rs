@@ -238,6 +238,27 @@ impl ControlRoutes<'_> {
         Ok(())
     }
 
+    pub(crate) async fn start_restore(
+        &self,
+        attachment: &HostAttachment,
+        command: &Command,
+    ) -> Result<(), Refusal> {
+        let mut writer = self.writer.lock().await?;
+        let mut transaction = self
+            .begin(&mut writer, attachment, &command.principal_id)
+            .await?;
+        wamn_platform_install::platform_event::record_in(
+            &mut transaction,
+            self.org,
+            command,
+            Outcome::Started,
+            None,
+        )
+        .await?;
+        transaction.commit().await.map_err(anyhow::Error::from)?;
+        Ok(())
+    }
+
     async fn begin_command(
         &self,
         command: Option<&Command>,
@@ -593,6 +614,41 @@ impl ControlRoutes<'_> {
                     })
                     .map_err(anyhow::Error::from)?)
             }
+            HostOperation::EnvBackupDefaults => {
+                let request = parse_route(&routes::ENV_BACKUP_DEFAULTS, &payload)?;
+                let env = EnvName::try_from(request.env).map_err(|_| invalid_input("env"))?;
+                let (namespace, prod) = self
+                    .read(caller, async |connection| {
+                        crate::control_sql::backup_environment(connection, self.org, &env)
+                            .await
+                            .map_err(anyhow::Error::from)?
+                            .ok_or_else(|| {
+                                DeclaredRefusal::EnvNotFound {
+                                    field: json!("env"),
+                                }
+                                .into()
+                            })
+                    })
+                    .await?;
+                let target = wamn_kubernetes::Target {
+                    namespace,
+                    client: self.execution.handlers.kubernetes.clone(),
+                    kubeconfig: std::path::PathBuf::default(),
+                    context: String::new(),
+                };
+                let settings = target.postgres_settings().await?;
+                let backup = wamn_env::env::document::Backup::for_environment(
+                    prod,
+                    settings.backup.is_some(),
+                );
+                Ok(routes::ENV_BACKUP_DEFAULTS
+                    .answer(wamn_routes::host_wire::EnvBackupDefaultsResult {
+                        enabled: backup.enabled,
+                        cadence: backup.cadence,
+                        retention: backup.retention,
+                    })
+                    .map_err(anyhow::Error::from)?)
+            }
             HostOperation::EnvDocument => {
                 let request = parse_route(&routes::ENV_DOCUMENT, &payload)?;
                 let env = EnvName::try_from(request.env).map_err(|_| invalid_input("env"))?;
@@ -657,21 +713,29 @@ impl ControlRoutes<'_> {
             }
             HostOperation::EnvStatus => {
                 let request = parse_route(&routes::ENV_STATUS, &payload)?;
-                self.read(caller, async |connection| {
-                    require_env_in_project(connection, self.org, &request.project, &request.env)
+                let request =
+                    wamn_registry::Triple::new(self.org.clone(), request.env, request.project);
+                let saved = self
+                    .read(caller, async |connection| {
+                        require_env_in_project(
+                            connection,
+                            self.org,
+                            &request.project,
+                            &request.env,
+                        )
                         .await
-                        .map_err(identity_refusal)
-                })
-                .await?;
+                        .map_err(identity_refusal)?;
+                        Ok(status::project_backup(connection, &request).await?)
+                    })
+                    .await?;
                 let namespace = self.logins.namespace(&request.env).await?;
-                let status = crate::env_status::read(
-                    &self.execution.handlers.kubernetes,
-                    &namespace,
-                    self.org,
-                    &request.project,
-                    &request.env,
-                )
-                .await?;
+                let api = &self.execution.handlers.kubernetes;
+                let (runtime, backup) = tokio::join!(
+                    crate::env_status::read(api, &namespace, &request),
+                    status::project_backup_status(api, &namespace, saved),
+                );
+                let mut status = runtime?;
+                status.backup = backup;
                 let login = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
                     self.login(&request.project, &request.env),
@@ -872,6 +936,46 @@ impl ControlRoutes<'_> {
                 }
                 Ok(routes::PROJECT_ADMIN_REVOKE
                     .answer(result)
+                    .map_err(anyhow::Error::from)?)
+            }
+            HostOperation::ProjectEnvRestore => {
+                use wamn_env::env::worker::{EnvOperation, RestoreRequest, Task};
+
+                authorization?;
+                let request = parse_route(&routes::PROJECT_ENV_RESTORE, payload)?;
+                let confirmed = match request.confirm {
+                    Some(name) if name != request.project.as_str() => {
+                        return Err(invalid_input("confirm"));
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
+                let to = request
+                    .to
+                    .as_deref()
+                    .map(chrono::DateTime::parse_from_rfc3339)
+                    .transpose()
+                    .map_err(|_| invalid_input("to"))?
+                    .map(|time| time.to_utc());
+                let command = command.context("missing restore command")?;
+                self.start_restore(attachment, command).await?;
+                *started = true;
+                let task = Task::Env {
+                    operation: EnvOperation::Restore,
+                    project: request.project,
+                    env: request.env,
+                    document: None,
+                    app: None,
+                    data: false,
+                    restore: Some(RestoreRequest { to, confirmed }),
+                };
+                let result = self
+                    .execution
+                    .operation_job(&task, Some(command))
+                    .await
+                    .map_err(operation_refusal)?;
+                Ok(routes::PROJECT_ENV_RESTORE
+                    .answer(serde_json::from_value(result).map_err(anyhow::Error::from)?)
                     .map_err(anyhow::Error::from)?)
             }
             HostOperation::EnvActivate | HostOperation::EnvDeactivate => {

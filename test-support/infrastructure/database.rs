@@ -72,6 +72,8 @@ struct Initdb {
     owner: String,
     #[serde(rename = "postInitSQL", default)]
     post_init_sql: Vec<String>,
+    #[serde(rename = "postInitApplicationSQL", default)]
+    post_init_application_sql: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,14 +197,15 @@ fn render(
     .map_err(Into::into)
 }
 
-/// Create a managed role in the test database.
+/// Apply managed attributes even when initdb already created the role.
 /// The stand-in has no client certificates. It gives every login the shared
 /// test password, including roles with `disablePassword` set to `true`.
 fn managed_role_sql(role: &ManagedRole) -> Result<String> {
     let flag = |enabled: bool, on: &'static str, off: &'static str| if enabled { on } else { off };
+    let name = escape_identifier(&role.name);
     let mut sql = format!(
-        "CREATE ROLE {} {} {} {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS",
-        escape_identifier(&role.name),
+        "{} ALTER ROLE {name} {} {} {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS",
+        wamn_postgres::ensure_acl_roles_sql(&[&role.name]),
         flag(role.login, "LOGIN", "NOLOGIN"),
         flag(role.inherit, "INHERIT", "NOINHERIT"),
         flag(role.replication, "REPLICATION", "NOREPLICATION"),
@@ -210,16 +213,11 @@ fn managed_role_sql(role: &ManagedRole) -> Result<String> {
     if let Some(limit) = role.connection_limit {
         write!(sql, " CONNECTION LIMIT {limit}")?;
     }
-    if !role.in_roles.is_empty() {
-        let groups: Vec<String> = role
-            .in_roles
-            .iter()
-            .map(|group| escape_identifier(group))
-            .collect();
-        write!(sql, " IN ROLE {}", groups.join(", "))?;
-    }
     if role.login {
         write!(sql, " PASSWORD {}", escape_literal(PASSWORD))?;
+    }
+    for group in &role.in_roles {
+        write!(sql, "; GRANT {} TO {name}", escape_identifier(group))?;
     }
     Ok(sql)
 }
@@ -251,8 +249,18 @@ async fn cloudnative_pg(postgres: &Postgres, resources: &[Resource]) -> Result<(
         for statement in &initdb.post_init_sql {
             execute(&mut admin, statement).await?;
         }
+        if !initdb.post_init_application_sql.is_empty() {
+            let url = database_admin_url(postgres, &initdb.database)?;
+            let mut application = wamn_postgres::connect(url.as_str()).await?;
+            for statement in &initdb.post_init_application_sql {
+                execute(&mut application, statement).await?;
+            }
+        }
         for role in &spec.managed.roles {
-            execute(&mut admin, &managed_role_sql(role)?).await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(managed_role_sql(role)?))
+                .execute(&mut admin)
+                .await
+                .context("apply managed role")?;
         }
     }
     for resource in resources {

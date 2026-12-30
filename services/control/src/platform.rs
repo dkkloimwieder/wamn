@@ -184,16 +184,15 @@ async fn record_worker_result(
             command.package_digest = Some(release.package_digest);
             command.helm_revision = i32::try_from(release.revision).ok();
         }
-        let outcome = worker_outcome(result);
         let recorded = async {
             let mut connection =
                 wamn_postgres::connect(&config.apply_transaction_database(database)?).await?;
-            platform_event::record(
+            write_worker_result(
                 &mut connection,
                 &config.org,
                 command,
-                outcome,
-                Some((job_namespace, job_name)),
+                result,
+                (job_namespace, job_name),
             )
             .await
         }
@@ -207,6 +206,16 @@ async fn record_worker_result(
         }
     }
     Ok(())
+}
+
+pub(crate) async fn write_worker_result(
+    connection: &mut sqlx::PgConnection,
+    org: &wamn_registry::OrgId,
+    command: &Command,
+    result: &anyhow::Result<Value>,
+    job: (&str, &str),
+) -> anyhow::Result<()> {
+    platform_event::record(connection, org, command, worker_outcome(result), Some(job)).await
 }
 
 fn worker_outcome(result: &anyhow::Result<Value>) -> Outcome {

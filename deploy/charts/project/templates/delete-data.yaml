@@ -10,7 +10,7 @@
   (list "cert-manager.io/v1" "Issuer" $root)
   (list "networking.k8s.io/v1" "NetworkPolicy" (include "project.operatorPolicy" $cluster)) }}
 {{- if $.Capabilities.APIVersions.Has "barmancloud.cnpg.io/v1/ObjectStore" }}
-  {{- $targets = append $targets (list "barmancloud.cnpg.io/v1" "ObjectStore" (printf "%s-store" $cluster)) }}
+  {{- $targets = append $targets (list "barmancloud.cnpg.io/v1" "ObjectStore" (include "project.objectStore" $cluster)) }}
 {{- end }}
 {{- range $targets }}
   {{- $object := include "project.lookup" (list $ (index . 0) (index . 1) $namespace (index . 2)) | fromJson }}

@@ -173,3 +173,49 @@ fn assert_edge_access(
     assert_eq!(enabled_rules, expected_rules);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn backup_user_cannot_read_or_write_another_environment_bucket() -> anyhow::Result<()> {
+    use wamn_registry::name::env_key;
+    use wamn_test_infrastructure::containers::{
+        OBJECT_STORE_PORT, create_object_store_account, object_store_admin, start_object_store,
+    };
+
+    let org = "local".parse()?;
+    let (own, statements) = xtask::backup_access(&env_key(&org, &"east".parse()?));
+    let (other, _) = xtask::backup_access(&env_key(&org, &"west".parse()?));
+    let (rustfs, _, _) = start_object_store(&own).await?;
+    let (account, secret) = create_object_store_account(&rustfs, "backup", statements).await?;
+    let check = object_store_admin(
+        r#"
+        rc bucket create "local/$OTHER"
+        request() {
+            expected=$1
+            bucket=$2
+            shift 2
+            status=$(printf 'user = "%s:%s"\n' "$ACCOUNT" "$SECRET" |
+                curl --config - --aws-sigv4 aws:amz:us-east-1:s3 --silent --output /dev/null \
+                    --write-out '%{http_code}' "http://127.0.0.1:$PORT/$bucket/archive" "$@")
+            test "$status" = "$expected"
+        }
+        ACCOUNT=$RUSTFS_ACCESS_KEY SECRET=$RUSTFS_SECRET_KEY request 200 "$OTHER" -X PUT --data backup
+        request 200 "$OWN" -X PUT --data backup
+        request 200 "$OWN"
+        request 403 "$OTHER"
+        request 403 "$OTHER" -X PUT --data backup
+        "#,
+    )
+    .with_env_vars([
+        ("PORT", OBJECT_STORE_PORT.to_string()),
+        ("OWN", own),
+        ("OTHER", other),
+        ("ACCOUNT", account),
+        ("SECRET", secret),
+    ]);
+    rustfs
+        .exec(check)
+        .await
+        .map_err(|_| anyhow::anyhow!("RustFS backup access check failed"))?;
+    Ok(())
+}

@@ -14,6 +14,7 @@ pub mod lifecycle;
 pub mod operation;
 mod refresh;
 mod release;
+mod restore;
 pub mod runtime;
 pub mod sql;
 pub mod stage;

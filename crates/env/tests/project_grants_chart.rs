@@ -8,7 +8,9 @@ use anyhow::Context as _;
 use serde_json::{Value, json};
 use wamn_env::env::{chart_values, lifecycle};
 use wamn_env::provision_project_env::workload;
-use wamn_kubernetes::deployment_components::{PostgresBackupSettings, PostgresSettings};
+use wamn_kubernetes::deployment_components::{
+    BackupStorage, PostgresBackupSettings, PostgresSettings,
+};
 use wamn_platform_install::env_install;
 use wamn_postgres::database::{capture_configuration, connection_for};
 use wamn_registry::{AppName, Triple, name};
@@ -73,9 +75,11 @@ fn the_env_worker_holds_every_project_grant() -> anyhow::Result<()> {
         &PostgresSettings {
             image: "example.invalid/postgres:test".into(),
             backup: Some(PostgresBackupSettings {
-                endpoint: "https://storage.example.invalid".into(),
                 bucket: "backups".into(),
-                secret: "backup-login".into(),
+                storage: BackupStorage::S3 {
+                    endpoint: "https://storage.example.invalid".into(),
+                    secret: "backup-login".into(),
+                },
             }),
         },
         false,
@@ -115,6 +119,16 @@ fn the_env_worker_holds_every_project_grant() -> anyhow::Result<()> {
         &values,
     )?;
 
+    assert!(
+        boundary
+            .iter()
+            .any(|object| object["kind"] == "ServiceAccount"
+                && object["metadata"]["namespace"] == namespace
+                && object["metadata"]["name"] == name::DATABASE_ACCOUNT)
+    );
+    for object in boundary.iter().chain(&project) {
+        check_database_account(object, name::DATABASE_ACCOUNT);
+    }
     let held = held_rules(&boundary, &worker);
     let roles: BTreeMap<_, _> = boundary
         .iter()
@@ -146,6 +160,204 @@ fn the_env_worker_holds_every_project_grant() -> anyhow::Result<()> {
                     "{worker} lacks {right:?} in {namespace}, which Role {} grants",
                     role["metadata"]["name"],
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_database_account(object: &Value, account: &str) {
+    fn uses_account(value: &Value, account: &str) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(|item| uses_account(item, account)),
+            Value::Object(fields) => fields.iter().any(|(field, value)| {
+                (field == "serviceAccountName" && value == account) || uses_account(value, account)
+            }),
+            _ => false,
+        }
+    }
+    assert_eq!(uses_account(object, account), object["kind"] == "Cluster");
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn database_archives_and_egress_follow_the_destination() -> anyhow::Result<()> {
+    use wamn_kubernetes::deployment_components::POSTGRES_SETTINGS_KEY;
+    use wamn_platform_install::install::infrastructure_overrides;
+
+    let triple = Triple::new("sample".parse()?, "dev".parse()?, "reports".parse()?);
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let owner = connection_for(&triple, &"abcdefgh".parse()?, &namespace);
+    let egress =
+        json!([{"cidr":"192.0.2.1/32","port":443},{"cidr":"169.254.169.254/32","port":80}]);
+    for (scheme, destination) in [
+        ("gs", json!({"provider":"gcs","bucketPrefix":"example"})),
+        (
+            "s3",
+            json!({"provider":"s3","bucketPrefix":"example","endpoint":"https://storage.example.invalid","secret":"backup-login"}),
+        ),
+    ] {
+        let mut platform: Value = serde_saphyr::from_slice(&fs::read(
+            Path::new(PLATFORM_CHART).join("values-kind.yaml"),
+        )?)?;
+        platform["logs"]["enabled"] = false.into();
+        platform["registryEgress"] = json!([{"cidr":"172.18.0.2/32","port":5000}]);
+        platform["appChart"] =
+            format!("oci://registry.example/wamn/app@sha256:{}", "a".repeat(64)).into();
+        platform["postgres"]["backup"] = json!(destination);
+        platform["objectStore"] = json!({"egress":egress});
+        let mut system = infrastructure_overrides(&[], &platform)?;
+        let objects = render_platform_with(platform, &["templates/org-provisioning.yaml"])?;
+        let inputs = &objects
+            .iter()
+            .find(|o| o["metadata"]["name"] == "wamn-org-inputs")
+            .unwrap()["data"];
+        let boundary = env_install::chart_inputs(&triple.org, &triple.env, inputs, &owner, &[])?;
+        let store = &boundary["workerSettings"]["object_store"];
+        assert!(store.get("origin").is_none());
+        let postgres: PostgresSettings = serde_json::from_str(
+            boundary["postgresSettings"][POSTGRES_SETTINGS_KEY]
+                .as_str()
+                .unwrap(),
+        )?;
+        let mut project = wamn_env::platform_env::database_values(
+            &owner,
+            wamn_env::platform_env::HostCapacity::default(),
+            &serde_json::from_value(
+                json!({"instances":1,"storage":"10Gi","memory":"1Gi","cpu":"1","backup":{}}),
+            )?,
+            &postgres,
+            false,
+        )?;
+        chart_values::set_operation_values(
+            &mut project,
+            &triple,
+            &name::project_cluster(&owner.database),
+            &owner.database,
+            std::iter::empty(),
+        )?;
+        chart_values::set_backup_egress(&mut project, Some(store))?;
+        system["postgres"]["backup"] = destination;
+        system["objectStore"] = json!({"egress":egress});
+        for (chart, ns, field, mut values) in [
+            ("project", namespace.as_str(), "cluster", project),
+            ("infrastructure", "platform", "systemDatabase", system),
+        ] {
+            let mut original = String::new();
+            for restore in [false, true] {
+                let objects = render(chart, "sample", ns, &values)?;
+                let resource = |ty: &str| objects.iter().find(|o| o["kind"] == ty).unwrap();
+                let cluster = resource("Cluster");
+                let spec = &cluster["spec"];
+                let name = cluster["metadata"]["name"].as_str().unwrap();
+                let storage = resource("ObjectStore");
+                let config = &storage["spec"]["configuration"];
+                let bucket = name::backup_bucket("example", ns);
+                assert_eq!(
+                    config["destinationPath"],
+                    format!("{scheme}://{bucket}/{name}")
+                );
+                assert_eq!(
+                    config["googleCredentials"]["gkeEnvironment"] == true,
+                    scheme == "gs"
+                );
+                assert_eq!(config["s3Credentials"].is_object(), scheme == "s3");
+                let plugin = &spec["plugins"][0];
+                assert_eq!(plugin["isWALArchiver"], true);
+                assert_eq!(
+                    plugin["parameters"]["barmanObjectName"],
+                    storage["metadata"]["name"]
+                );
+                let schedule = &resource("ScheduledBackup")["spec"];
+                assert_eq!(schedule["cluster"]["name"], name);
+                assert_eq!(schedule["method"], "plugin");
+                assert_eq!(schedule["immediate"], true);
+                if chart == "project" {
+                    let policy = objects
+                        .iter()
+                        .find(|o| {
+                            o["kind"] == "NetworkPolicy"
+                                && o["spec"]["egress"][0]["to"][0]["ipBlock"].is_object()
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        policy["spec"]["podSelector"]["matchLabels"]["cnpg.io/cluster"],
+                        name
+                    );
+                    let rules: Vec<_> = policy["spec"]["egress"].as_array().unwrap().iter().map(|r| json!({"cidr":r["to"][0]["ipBlock"]["cidr"],"port":r["ports"][0]["port"]})).collect();
+                    assert_eq!(json!(rules), egress);
+                } else {
+                    let account = "wamn-system-database";
+                    for object in &objects {
+                        check_database_account(object, account);
+                    }
+                    assert!(
+                        objects
+                            .iter()
+                            .any(|o| o["kind"] == "ServiceAccount"
+                                && o["metadata"]["name"] == account)
+                    );
+                }
+                if restore {
+                    assert_eq!(name, original);
+                    assert!(spec["bootstrap"]["initdb"].is_null());
+                    let database = if chart == "project" {
+                        owner.database.as_str()
+                    } else {
+                        name::SYSTEM_DATABASE
+                    };
+                    let recovery = &spec["bootstrap"]["recovery"];
+                    assert_eq!(recovery["database"], database);
+                    assert_eq!(recovery["owner"], database);
+                    let source = &spec["externalClusters"][0];
+                    assert_eq!(source["name"], recovery["source"]);
+                    assert_eq!(
+                        recovery["recoveryTarget"]["targetTime"],
+                        values[field]["recovery"]["targetTime"]
+                    );
+                    if chart == "project" {
+                        assert_eq!(
+                            cluster["metadata"]["annotations"]["wamn.dev/database"],
+                            owner.database
+                        );
+                        assert!(spec["managed"]["roles"].is_array());
+                        assert!(spec["certificates"].is_object());
+                    }
+                    assert_eq!(source["plugin"]["parameters"]["serverName"], original);
+                    assert_eq!(
+                        source["plugin"]["parameters"]["barmanObjectName"],
+                        storage["metadata"]["name"]
+                    );
+                    assert_eq!(plugin["parameters"]["serverName"], values[field]["archive"]);
+                } else {
+                    let initdb = &spec["bootstrap"]["initdb"];
+                    assert!(initdb.is_object());
+                    if chart == "project" {
+                        let login =
+                            postgres_protocol::escape::escape_identifier(owner.username.as_str());
+                        assert!(
+                            initdb["postInitSQL"]
+                                .as_array()
+                                .unwrap()
+                                .contains(&values[field]["initializeRoles"])
+                        );
+                        let grant = format!(
+                            "GRANT EXECUTE ON FUNCTION pg_catalog.pg_switch_wal() TO {login};"
+                        );
+                        assert!(
+                            initdb["postInitApplicationSQL"]
+                                .as_array()
+                                .unwrap()
+                                .contains(&json!(grant))
+                        );
+                    }
+                    assert_eq!(plugin["parameters"]["serverName"], name);
+                    original = name.to_owned();
+                    values[field]["recovery"] =
+                        json!({"archive":name,"targetTime":"2026-11-18T12:00:00Z"});
+                    assert!(render(chart, "sample", ns, &values).is_err());
+                    values[field]["archive"] = format!("{name}-r20261229t195000000000").into();
+                }
             }
         }
     }

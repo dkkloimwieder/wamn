@@ -60,11 +60,27 @@ pub(crate) fn revoke_default_function_execute_sql(quoted_login: &str) -> String 
 }
 
 /// Create shared project roles before selecting the database owner.
-pub(crate) fn ensure_project_roles_sql() -> &'static str {
+fn ensure_project_roles_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         wamn_postgres::ensure_acl_roles_sql(&[APP_ROLE, wamn_role::PLATFORM_ROLE])
     });
     &SQL
+}
+
+/// Only initdb creates the migration role. CloudNativePG enables login later.
+pub(crate) fn initialize_roles_sql() -> String {
+    format!(
+        "{} CREATE ROLE {} NOLOGIN NOINHERIT;",
+        ensure_project_roles_sql(),
+        escape_identifier(WorkloadRoleFamily::Migration.login_name()),
+    )
+}
+
+pub(crate) fn grant_switch_wal_sql() -> String {
+    format!(
+        "GRANT EXECUTE ON FUNCTION pg_catalog.pg_switch_wal() TO {};",
+        escape_identifier(WorkloadRoleFamily::Migration.login_name()),
+    )
 }
 
 fn stable_surface_sql(family: WorkloadRoleFamily) -> Option<&'static str> {

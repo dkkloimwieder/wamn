@@ -163,15 +163,7 @@ async fn restore_env_status(active: bool) -> anyhow::Result<()> {
     let unchanged: (bool, i64) = sqlx::query_as(state).fetch_one(&mut observer).await?;
     assert_eq!(unchanged, (current, version));
 
-    let owner = system
-        .postgres
-        .database_url("alpha_dev", wamn_role::MIGRATION_ROLE, PASSWORD)?;
-    let mut owner = wamn_postgres::connect(owner.as_str()).await?;
-    sqlx::raw_sql(include_str!(
-        "../../../../deploy/sql/restore-reset-project.sql"
-    ))
-    .execute(&mut owner)
-    .await?;
+    wamn_platform_install::provision_system::recover_system(&mut admin, "system-r2").await?;
     copy().await?;
     let expected: (bool, i64) = sqlx::query_as(include_str!(
         "../../../../deploy/sql/restore-check-system.sql"
@@ -180,7 +172,8 @@ async fn restore_env_status(active: bool) -> anyhow::Result<()> {
     .await?;
     let restored: (bool, i64) = sqlx::query_as(state).fetch_one(&mut observer).await?;
     assert_eq!(restored, expected);
-    assert_eq!(restored, (backup.active, backup.version));
+    assert_eq!(restored.0, backup.active);
+    assert!(restored.1 > version);
     Ok(())
 }
 
@@ -1233,5 +1226,95 @@ async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> 
     .fetch_one(&mut platform)
     .await?;
     assert!(pending);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn recovery_ends_logins_and_password_tokens_once_per_archive() -> anyhow::Result<()> {
+    use wamn_identity::identity::{
+        create_or_reuse_user, org::invite_member, password::issue_reset,
+        password_login::create_login,
+    };
+    use wamn_identity_protocol::records::MemberGrants;
+    use wamn_platform_install::provision_system::recover_system;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+    use wamn_test_infrastructure::database;
+
+    let system = database::system().await?;
+    let mut admin = system.admin().await?;
+    let org = "acme".parse()?;
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    sqlx::raw_sql(
+        "INSERT INTO registry.project (org, id) VALUES ('acme', 'alpha');
+         SELECT registry.provision_env('acme', 'dev');
+         INSERT INTO registry.project_env (org, env, project, instance_suffix)
+         VALUES ('acme', 'dev', 'alpha', 'a1b2c3d4');",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let email = "ann@example.invalid";
+    let user = create_or_reuse_user(&mut tx, email, "Ann")
+        .await?
+        .principal_id;
+    let pending = create_or_reuse_user(&mut tx, "bob@example.invalid", "Bob")
+        .await?
+        .principal_id;
+    for id in [user, pending] {
+        invite_member(&mut tx, &id, &org, &MemberGrants::default()).await?;
+    }
+    tx.commit().await?;
+    let mut issuer = control_issuer(&system).await?;
+    control_sessions(
+        &mut admin,
+        &mut issuer,
+        &system.identity_issuer,
+        &org,
+        &[user],
+    )
+    .await?;
+    issue_reset(&mut admin, PlatformComponent::Provisioning, &user, email).await?;
+    issue_invitation(&mut admin, PlatformComponent::Provisioning, &pending).await?;
+
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let open = async |reader: &mut sqlx::PgConnection| {
+        sqlx::query_as::<_, (bool, bool, bool)>(
+            "SELECT EXISTS(SELECT FROM identity.password_login WHERE revoked_at IS NULL),
+                    EXISTS(SELECT FROM identity.password_token WHERE purpose='reset' AND consumed_at IS NULL),
+                    EXISTS(SELECT FROM identity.password_token WHERE purpose='invitation' AND consumed_at IS NULL)",
+        )
+        .fetch_one(reader)
+        .await
+    };
+    assert_eq!(open(&mut observer).await?, (true, true, true));
+    recover_system(&mut admin, "system-r2").await?;
+    assert_eq!(open(&mut observer).await?, (false, false, false));
+
+    let (loss, version): (i64, i64) = sqlx::query_as(
+        "SELECT l.version, v.version FROM identity.project_access_loss l
+         JOIN identity.project_authority_version v USING (principal_id, org)
+         WHERE l.principal_id = $1 AND l.org = 'acme' AND l.project = 'alpha' AND l.env = 'dev'",
+    )
+    .bind(sqlx::types::Uuid::from(user))
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(loss, version);
+    assert!(loss >> 32 > 0);
+
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    create_login(
+        &mut tx,
+        &user,
+        &system.identity_issuer,
+        &name::org_audience(&org),
+    )
+    .await?
+    .context("new login")?;
+    tx.commit().await?;
+    issue_invitation(&mut admin, PlatformComponent::Provisioning, &pending).await?;
+    recover_system(&mut admin, "system-r2").await?;
+    assert_eq!(open(&mut observer).await?, (true, false, true));
+    recover_system(&mut admin, "system-r3").await?;
+    assert_eq!(open(&mut observer).await?, (false, false, false));
     Ok(())
 }

@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use wamn_postgres::database::ConnectionConfig;
-use wamn_registry::{EnvName, OrgId, ProjectId, Triple, name};
+use wamn_registry::{EnvName, OrgId, Triple, name};
 
 use super::Platform;
 
@@ -24,7 +24,7 @@ pub(super) async fn suspend_project(
         system,
         &triple.org,
         &triple.env,
-        Some(&triple.project),
+        &[triple.project.as_str()],
         drain_bound_seconds,
     )
     .await?;
@@ -37,9 +37,17 @@ pub(super) async fn wait_for_unmount(
     system: &LifecycleLock,
     triple: &Triple,
 ) -> anyhow::Result<()> {
-    let name = name::env_host_name(&triple.org, &triple.env);
     let connection = env_sql_effects::connection(system, triple).await?;
-    let login = name::project_login_certificate(&connection.database, wamn_role::PLATFORM_LOGIN);
+    wait_for_database_unmount(platform, triple, &connection.database).await
+}
+
+pub(super) async fn wait_for_database_unmount(
+    platform: &Platform,
+    triple: &Triple,
+    database: &str,
+) -> anyhow::Result<()> {
+    let name = name::env_host_name(&triple.org, &triple.env);
+    let login = name::project_login_certificate(database, wamn_role::PLATFORM_LOGIN);
     wait_for_hosts(platform, &name, |pod| {
         pod["spec"]["volumes"]
             .as_array()
@@ -104,17 +112,11 @@ pub(super) async fn read_host_values(
     system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
-    excluded: Option<&ProjectId>,
+    excluded: &[&str],
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<Value> {
-    let (projects, drain_bound_seconds) = read_host_projects(
-        system,
-        org,
-        env,
-        excluded.map(ProjectId::as_str).as_slice(),
-        drain_bound_seconds,
-    )
-    .await?;
+    let (projects, drain_bound_seconds) =
+        read_host_projects(system, org, env, excluded, drain_bound_seconds).await?;
     let capacity = env_sql_effects::host_capacity(system, org, env).await?;
     let stop = !env_sql_effects::env_active(system, org, env).await?;
     render_host_values(
@@ -177,7 +179,11 @@ pub(super) async fn render_host_values(
         .context("release chart is not selected")?
         .image("host")?;
 
-    let workflow = super::broker::workflow_inbox(platform, org, env).await?;
+    let workflow = if stop {
+        String::new()
+    } else {
+        super::broker::workflow_inbox(platform, org, env).await?
+    };
     let mut values = host_values(
         org,
         env,
@@ -289,7 +295,7 @@ pub fn host_values(
             "subjects":format!("{},{}", name::env_event_subjects(org, env), name::env_topic_subjects(org, env)),
         },
     });
-    if let Some(object_store) = object_store {
+    if let Some(object_store) = object_store.filter(|store| store.get("origin").is_some()) {
         values["objectStore"].clone_from(object_store);
     }
     if node_roles {

@@ -9,6 +9,7 @@ import {
   envRoutes,
   project,
   projectEnv,
+  type BackupDefaults,
   type EnvironmentDocument,
   type ProjectListResultProjects,
 } from "./control-client";
@@ -20,21 +21,29 @@ import type { ScreenProps } from "./shell";
 type EnvProject = EnvironmentDocument["projects"][number];
 type Client = NonNullable<EnvProject["apps"][string]["client"]>;
 
+function effectiveBackup(defaults: BackupDefaults, entry?: EnvProject): BackupDefaults {
+  const backup = entry?.database.backup;
+  return backup ? { ...defaults, enabled: true, ...backup } : defaults;
+}
+
 function ProjectForm(props: {
+  backupDefaults: BackupDefaults;
   entry?: EnvProject;
   choices: readonly string[];
   onSave: (entry: EnvProject) => void;
   onCancel: () => void;
 }) {
   const entry = untrack(() => props.entry);
+  const backup = untrack(() => effectiveBackup(props.backupDefaults, entry));
   const defaults = {
     name: entry?.name ?? "",
     instances: entry?.database.instances,
     storage: entry?.database.storage ?? "",
     cpu: entry?.database.cpu ?? "",
     memory: entry?.database.memory ?? "",
-    cadence: entry?.database.backup?.cadence ?? "",
-    retention: entry?.database.backup?.retention ?? "",
+    backup: backup.enabled ? "On" : "Off",
+    cadence: backup.cadence,
+    retention: backup.retention,
     apps: Object.entries(entry?.apps ?? {}).map(([name, { client }]) => ({
       id: name,
       name,
@@ -55,9 +64,6 @@ function ProjectForm(props: {
       if (![input.storage, input.cpu, input.memory].every((quantity) => quantity.trim())) {
         return { form: "Enter storage, CPU, and memory." };
       }
-      if (!!input.cadence.trim() !== !!input.retention.trim()) {
-        return { form: "Enter both backup cadence and backup retention, or leave both blank." };
-      }
       const apps = input.apps.map(({ name }) => name.trim());
       if (!apps.every(Boolean) || apps.length !== new Set(apps).size) {
         return { form: "Enter a different name for each application." };
@@ -77,7 +83,14 @@ function ProjectForm(props: {
       return { rows: { apps: rows } };
     },
     onSubmit: async (input) => {
-      const cadence = input.cadence.trim();
+      const cadence = input.cadence.trim() || props.backupDefaults.cadence;
+      const retention = input.retention.trim() || props.backupDefaults.retention;
+      const enabled = input.backup === "On";
+      const useDefault =
+        !entry?.database.backup &&
+        enabled === backup.enabled &&
+        cadence === backup.cadence &&
+        retention === backup.retention;
       const apps = Object.fromEntries(
         input.apps.map((app) => {
           const name = app.name.trim();
@@ -98,7 +111,7 @@ function ProjectForm(props: {
           ...(entry?.database.storage_class ? { storage_class: entry.database.storage_class } : {}),
           cpu: input.cpu.trim(),
           memory: input.memory.trim(),
-          ...(cadence ? { backup: { cadence, retention: input.retention.trim() } } : {}),
+          ...(useDefault ? {} : { backup: { enabled, cadence, retention } }),
         },
         apps,
       });
@@ -108,6 +121,10 @@ function ProjectForm(props: {
   const title = entry ? `Edit ${entry.name}` : "Add project";
   return (
     <FormSection label={title} framed>
+      <p>
+        If you omit backup settings, backups are {props.backupDefaults.enabled ? "on" : "off"}. The default cadence is{" "}
+        <code>{props.backupDefaults.cadence}</code> and the default retention is {props.backupDefaults.retention}.
+      </p>
       <FormView
         aria-label={title}
         description={
@@ -116,7 +133,7 @@ function ProjectForm(props: {
             layout: {
               fieldColumns: [
                 ["name", "instances", "storage", "cpu"],
-                ["memory", "cadence", "retention"],
+                ["memory", "backup", "cadence", "retention"],
               ],
             },
             fields: [
@@ -125,6 +142,7 @@ function ProjectForm(props: {
               { field: "storage", label: "Storage", control: "text" },
               { field: "cpu", label: "CPU", control: "text" },
               { field: "memory", label: "Memory", control: "text" },
+              { field: "backup", label: "Backups", control: "select" },
               { field: "cadence", label: "Backup cadence", control: "text" },
               { field: "retention", label: "Backup retention", control: "text" },
               {
@@ -145,7 +163,10 @@ function ProjectForm(props: {
         messages={{ addRow: "Add application", removeRow: "Remove application" }}
         bindings={{
           form,
-          choices: { name: () => props.choices.map((name) => ({ value: name, label: name })) },
+          choices: {
+            name: () => props.choices.map((name) => ({ value: name, label: name })),
+            backup: () => ["On", "Off"].map((value) => ({ value, label: value })),
+          },
           disabled: (field) => field === "name" && !!entry,
           repeated: {
             apps: {
@@ -171,6 +192,7 @@ export function EnvironmentProjects(props: {
   onCleanup(() => controller.abort());
   const options = { signal: controller.signal };
   const [document, setDocument] = createSignal<EnvironmentDocument>();
+  const [backupDefaults, setBackupDefaults] = createSignal<BackupDefaults>();
   const [activeNames, setActiveNames] = createSignal<ReadonlySet<string>>(new Set());
   const [changes, setChanges] = createSignal<ReadonlyMap<string, EnvProject>>(new Map());
   const [editor, setEditor] = createSignal<{ entry?: EnvProject; choices: readonly string[] }>();
@@ -200,9 +222,10 @@ export function EnvironmentProjects(props: {
   const refresh = async () => {
     const request = ++read;
     const listRequest = ++projectRead;
-    const [result, listed] = await Promise.all([
+    const [result, listed, defaults] = await Promise.all([
       envRoutes.document(props.transport, [{ env: props.env }], options),
       project.list(props.transport, [{}], options),
+      envRoutes.backupDefaults(props.transport, [{ env: props.env }], options),
     ]);
     if (!active() || request !== read) return;
     props.onMissing(result.status === "refused" && result.code === "env_not_found");
@@ -211,6 +234,7 @@ export function EnvironmentProjects(props: {
       updateActiveNames(value(listed).projects);
       setTrouble(undefined);
     }
+    setBackupDefaults(value(defaults));
     setDocument(saved);
     setNeedsReload(false);
   };
@@ -324,16 +348,22 @@ export function EnvironmentProjects(props: {
             { id: "cpu", size: 60, header: "CPU", accessorFn: (entry) => entry.database.cpu },
             { id: "memory", size: 80, header: "Memory", accessorFn: (entry) => entry.database.memory },
             {
+              id: "backup",
+              size: 85,
+              header: "Backups",
+              accessorFn: (entry) => (effectiveBackup(backupDefaults()!, entry).enabled ? "On" : "Off"),
+            },
+            {
               id: "cadence",
               size: 130,
               header: "Backup cadence",
-              accessorFn: (entry) => entry.database.backup?.cadence,
+              accessorFn: (entry) => effectiveBackup(backupDefaults()!, entry).cadence,
             },
             {
               id: "retention",
               size: 130,
               header: "Backup retention",
-              accessorFn: (entry) => entry.database.backup?.retention,
+              accessorFn: (entry) => effectiveBackup(backupDefaults()!, entry).retention,
             },
             {
               id: "apps",
@@ -402,6 +432,7 @@ export function EnvironmentProjects(props: {
           {(selected) => (
             <ProjectForm
               {...selected}
+              backupDefaults={backupDefaults()!}
               onCancel={() => setEditor(undefined)}
               onSave={(entry) => {
                 setChanges(new Map(changes()).set(entry.name, entry));

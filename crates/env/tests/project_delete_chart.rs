@@ -4,7 +4,9 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use serde_json::{Value, json};
 use wamn_env::env::{chart_values, lifecycle};
-use wamn_kubernetes::deployment_components::{PostgresBackupSettings, PostgresSettings};
+use wamn_kubernetes::deployment_components::{
+    BackupStorage, PostgresBackupSettings, PostgresSettings,
+};
 use wamn_postgres::database::{capture_configuration, connection_for};
 use wamn_registry::{Triple, name};
 
@@ -203,9 +205,11 @@ fn database_values(
         &PostgresSettings {
             image: "example.invalid/postgres:test".into(),
             backup: Some(PostgresBackupSettings {
-                endpoint: "https://storage.example.invalid".into(),
                 bucket: "backups".into(),
-                secret: "backup-login".into(),
+                storage: BackupStorage::S3 {
+                    endpoint: "https://storage.example.invalid".into(),
+                    secret: "backup-login".into(),
+                },
             }),
         },
         false,

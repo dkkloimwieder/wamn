@@ -33,6 +33,8 @@ pub struct ProvisionSystemRequest {
     pub database: ConnectionConfig,
     /// The email domain of the platform principal rows.
     pub platform_domain: PlatformDomain,
+    /// The new archive name when the system database starts from a backup.
+    pub recovery_archive: Option<String>,
 }
 
 /// Install the control store and record the platform domain.
@@ -50,7 +52,43 @@ pub async fn provision_system(request: &ProvisionSystemRequest) -> anyhow::Resul
     let pooler = wamn_postgres::database_configuration(&database, "postgres")
         .await
         .context("select postgres for Pooler authentication setup")?;
-    install_system(&mut client, &pooler, &request.platform_domain).await
+    install_system(&mut client, &pooler, &request.platform_domain).await?;
+    if let Some(archive) = &request.recovery_archive {
+        recover_system(&mut client, archive).await?;
+    }
+    Ok(())
+}
+
+/// End restored logins and advance project copies once per new archive.
+pub async fn recover_system(client: &mut Client, archive: &str) -> anyhow::Result<()> {
+    let minutes = std::time::SystemTime::UNIX_EPOCH.elapsed()?.as_secs() / 60;
+    recover_at(client, archive, minutes.try_into()?).await
+}
+
+async fn recover_at(client: &mut Client, archive: &str, minutes: i64) -> anyhow::Result<()> {
+    let mut tx = wamn_postgres::provisioning_transaction::provisioning_transaction(client).await?;
+    sqlx::query("SET LOCAL ROLE wamn_system")
+        .execute(&mut *tx)
+        .await?;
+    // Concurrent retries wait for the same metadata row and recheck the archive.
+    let changed = sqlx::query(
+        "UPDATE registry.meta SET recovery_archive = $1 WHERE recovery_archive IS DISTINCT FROM $1",
+    )
+    .bind(archive)
+    .execute(&mut *tx)
+    .await?;
+    if changed.rows_affected() != 0 {
+        sqlx::query(crate::platform_sql::RECOVER_STATUS_SQL)
+            .bind(minutes)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(crate::platform_sql::RECOVER_SYSTEM_SQL)
+            .execute(&mut *tx)
+            .await
+            .context("end restored sessions and advance project versions")?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Install the control store and Pooler authentication, then record the platform domain.
@@ -226,6 +264,32 @@ async fn apply_system_grants(owner: &mut Client) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn later_restore_from_the_same_backup_advances_the_base() -> anyhow::Result<()> {
+        use wamn_test_infrastructure::database;
+
+        let system = database::system().await?;
+        let mut admin = system.admin().await?;
+        let mut reader = database::observer(&system.postgres, &system.database).await?;
+        for (archive, minute) in [("system-r2", 100_i64), ("system-r3", 101)] {
+            let mut tx =
+                wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin)
+                    .await?;
+            sqlx::query("UPDATE registry.org SET status_version = 7 WHERE id = 'acme'")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            recover_at(&mut admin, archive, minute).await?;
+            let version: i64 =
+                sqlx::query_scalar("SELECT status_version FROM registry.org WHERE id = 'acme'")
+                    .fetch_one(&mut reader)
+                    .await?;
+            assert_eq!(version, (minute << 32) + 7);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]

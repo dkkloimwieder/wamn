@@ -320,7 +320,7 @@ pub async fn read_project_authority(
     principal: &PrincipalId,
 ) -> Result<VersionedProjectAuthority, IdentityError> {
     let row = sqlx::query(
-        "SELECT COALESCE(v.version, 0), p.email, p.display_name,
+        "SELECT COALESCE(v.version, registry.recovery_base($2)), p.email, p.display_name,
                 identity.project_admin_grant(p.id,$2,$4,$3), loss.version
          FROM (SELECT $1::uuid AS id) requested
          LEFT JOIN identity.project_authority_version v ON v.principal_id=requested.id AND v.org=$2

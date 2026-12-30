@@ -176,7 +176,7 @@ pub(crate) async fn host_projects(
         "SELECT d.project FROM registry.project_env d
          JOIN registry.project p ON (p.org,p.id)=(d.org,d.project)
          WHERE d.org=$1 AND d.env=$2 AND d.active AND p.active
-         AND d.project <> ALL($3::text[])
+         AND d.applied->>'restoring' IS NULL AND d.project <> ALL($3::text[])
          AND d.schema_mode IS NOT NULL ORDER BY d.project",
     )
     .bind(org.as_str())
@@ -1067,7 +1067,8 @@ pub(crate) async fn capture_gap_open(
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM registry.capture_gap g
          JOIN registry.project_env p USING (org, env, project)
-         WHERE g.org = $1 AND g.project = $2 AND g.env = $3 AND p.active AND g.resync_at IS NULL)",
+         WHERE g.org = $1 AND g.project = $2 AND g.env = $3 AND g.resync_at IS NULL
+           AND (p.active OR p.applied->>'restoring' IS NOT NULL))",
     )
     .bind(triple.org.as_str())
     .bind(triple.project.as_str())

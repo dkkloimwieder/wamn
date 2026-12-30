@@ -11,12 +11,35 @@ Set `registryEgress` to a list of `cidr` and `port` pairs for registry access fr
 If the list is empty, `wamn platform deploy` derives one entry from `registryEndpoint` using `/32` for IPv4 or `/128` for IPv6.
 The command requires one of these inputs. The chart writes `registryEgress` as JSON in `wamn-org-inputs`.
 
-For kind, copy the `objectStore` block that `cargo xtask kind-cluster-create` prints.
-It supplies `addressType`, `address`, `port`, and an `egress` list of `cidr` and `port` pairs.
+For kind, copy the `objectStore` and `postgres` blocks that `cargo xtask kind-cluster-create` prints.
+The `postgres` block supplies the backup destination.
+The `objectStore` block supplies `addressType`, `address`, `port`, and an `egress` list of `cidr` and `port` pairs.
 The chart creates the `wamn-object-store` Service on port 9000 and points it at the RustFS container.
 The chart passes the Service origin and egress list through `wamn-org-inputs` for environment provisioning.
-The default and GCP values leave `objectStore` null.
 Create the credentials Secret outside Helm. [Local platform](../../../docs/operations/deployment.md#local-platform)
+
+The default and GCP values leave `objectStore` null.
+For backup access alone, set only `objectStore.egress`.
+List each storage CIDR and TCP port.
+For GKE pod identity, include the [metadata server addresses and ports](../../../docs/operations/backup-and-recovery.md#buckets-and-access) for your network.
+The chart adds no metadata rule for database pods.
+
+Set `postgres.backup.bucketPrefix` and `postgres.backup.provider` to enable storage.
+Use `gcs` for GKE pod identity.
+For `s3`, also set `endpoint` to the service URL and `secret` to the Secret name.
+Use an HTTP or HTTPS endpoint with a host. Omit user information, the query and the fragment.
+Create that Secret in each database namespace with entries `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY`.
+Keep credentials out of Helm values.
+Create the buckets `<bucketPrefix>-platform` and `<bucketPrefix>-<org>--<env>`.
+Each name has a limit of 63 bytes.
+Grant access to `wamn-system-database` in `platform` and to `wamn-database` in each environment for its own bucket.
+The system database uses `systemDatabase.backup.cadence` and `systemDatabase.backup.retention`.
+The defaults are `0 0 2 * * *` and `14d`.
+Platform deploy supplies the resolved bucket in `systemDatabase.bucket` to the infrastructure chart.
+The ScheduledBackup name is `<archive>-backup`. The first archive name is the Cluster name.
+Each new archive starts an immediate backup. Helm removes the schedule when you disable backups.
+For recovery, set `systemDatabase.recovery.archive` to the source and `systemDatabase.archive` to a new name.
+Set `systemDatabase.recovery.targetTime` for recovery to a specific time.
 
 `wamn platform deploy` supplies the fixed workload HTTP port and IPv4 exclusions from Rust.
 The platform chart publishes both through `workloadNetwork` in `wamn-org-inputs`.

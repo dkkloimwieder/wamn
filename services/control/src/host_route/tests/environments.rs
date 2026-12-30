@@ -653,3 +653,159 @@ async fn env_job_start_failure_returns_an_operation_error() -> anyhow::Result<()
     assert!(matches!(result, Err(Refusal::Failed(_))));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn restore_requires_current_admin_of_the_target_org() -> anyhow::Result<()> {
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+    use wamn_routes::{HostOperation, HostRouteSet};
+
+    let f = Environments::start().await?;
+    let input = || json!({"project":"alpha","env":"dev"});
+    let denied = async || -> anyhow::Result<()> {
+        let (status, _) = f.post(&f.dev, "project_env/restore", input()).await?;
+        assert_eq!(status, 403);
+        Ok(())
+    };
+    denied().await?;
+    let mut db = f.system.admin().await?;
+    let mut tx = provisioning_transaction(&mut db).await?;
+    sqlx::query("INSERT INTO registry.org (id) VALUES ('other')")
+        .execute(&mut *tx)
+        .await?;
+    org::invite_member(
+        &mut tx,
+        &f.admin,
+        &"other".parse()?,
+        &MemberGrants {
+            org_admin: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    denied().await?;
+
+    let input = input();
+    let routes = f.routes();
+    let mut tx = provisioning_transaction(&mut db).await?;
+    org::grant_org_admin(&mut tx, &f.admin, routes.org).await?;
+    tx.commit().await?;
+    let (_, attachment) = HostRouteSet::Control
+        .attachments()
+        .find(|(_, a)| a.route.operation == HostOperation::ProjectEnvRestore)
+        .context("restore route")?;
+    routes
+        .authorize_command(attachment, &f.admin, &input)
+        .await
+        .unwrap();
+    let command =
+        crate::platform_event::command(attachment.route.operation.name(), f.admin, &input)
+            .context("restore command")?;
+    let mut tx = provisioning_transaction(&mut db).await?;
+    org::revoke_org_admin(&mut tx, &f.admin, routes.org).await?;
+    tx.commit().await?;
+    assert!(matches!(
+        routes.start_restore(attachment, &command).await,
+        Err(Refusal::Delivery(
+            wamn_app::native_routes::DeliveryError::PermissionDenied(_)
+        ))
+    ));
+    let mut reader = database::observer(&f.system.postgres, &f.system.database).await?;
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM provisioning.platform_event WHERE event_type='project_env_restore')"
+    ).fetch_one(&mut reader).await?);
+    assert!(f.server.created.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn restore_checks_confirmation_and_time_before_submission() -> anyhow::Result<()> {
+    let f = Environments::start().await?;
+    for mut input in [
+        json!({"confirm":"alpha "}),
+        json!({"to":"2026-01-01T00:00:00"}),
+    ] {
+        input["project"] = json!("alpha");
+        input["env"] = json!("dev");
+        let (status, body) = f.post(&f.owner, "project_env/restore", input).await?;
+        assert_eq!(status, 200);
+        assert_eq!(body[0]["error"]["code"], "invalid_input");
+        assert!(f.server.created.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn restore_of_stopped_project_records_job_outcome_with_start_id() -> anyhow::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct WorkerRequest {
+        task: Task,
+        command: crate::platform_event::Command,
+        job_namespace: String,
+        job_name: String,
+    }
+
+    let mut f = Environments::start().await?;
+    f.change_status("project/deactivate", json!({"project":"alpha"}))
+        .await?;
+    f.submitted_job("dev")?;
+    f.submitted_job("prod")?;
+    let mut reader = database::observer(&f.system.postgres, &f.system.database).await?;
+    for confirmed in [false, true] {
+        let mut input = json!({"project":"alpha","env":"dev"});
+        if confirmed {
+            input["confirm"] = json!("alpha");
+            input["to"] = json!("2026-01-01T03:00:00+03:00");
+        }
+        let (status, body) = f.post(&f.owner, "project_env/restore", input).await?;
+        assert_eq!(status, 200);
+        let (name, request) = f.submitted_request::<WorkerRequest>()?;
+        assert_eq!(body[0]["value"]["job"], name);
+        assert_eq!(request.job_name, name);
+        assert!(f.server.created.is_empty());
+        let Task::Env {
+            operation: EnvOperation::Restore,
+            restore: Some(restore),
+            project,
+            env,
+            ..
+        } = request.task
+        else {
+            anyhow::bail!("expected a restore task");
+        };
+        assert_eq!(project.as_str(), "alpha");
+        assert_eq!(env.as_str(), "dev");
+        assert_eq!(restore.confirmed, confirmed);
+        assert_eq!(
+            restore.to,
+            confirmed.then_some("2026-01-01T00:00:00Z".parse::<chrono::DateTime<chrono::Utc>>()?)
+        );
+        let (result, outcome) = if confirmed {
+            (Ok(Value::Null), "succeeded")
+        } else {
+            (Err(anyhow::anyhow!("restore failed")), "failed")
+        };
+        let mut connection = f.delivery.handlers.control.acquire().await?;
+        crate::platform::write_worker_result(
+            &mut connection,
+            &f.delivery.handlers.org,
+            &request.command,
+            &result,
+            (&request.job_namespace, &request.job_name),
+        )
+        .await?;
+        let events = sqlx::query_scalar::<_, String>(
+            "SELECT outcome FROM provisioning.platform_event
+             WHERE command_id=$1 AND event_type='project_env_restore'
+               AND org='acme' AND env='dev' AND project='alpha' ORDER BY id",
+        )
+        .bind(request.command.id)
+        .fetch_all(&mut reader)
+        .await?;
+        assert_eq!(events, ["started", outcome]);
+    }
+    Ok(())
+}

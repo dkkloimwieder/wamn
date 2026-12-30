@@ -8,6 +8,7 @@ fn event_type(operation: &str) -> Option<EventType> {
     Some(match operation {
         "env.configure" => EventType::EnvApply,
         "project_env.deactivate" => EventType::ProjectEnvDeactivate,
+        "project_env.restore" => EventType::ProjectEnvRestore,
         "app.deploy" => EventType::Deploy,
         "app.rollback" => EventType::Rollback,
         "schema.apply" => EventType::SchemaApply,

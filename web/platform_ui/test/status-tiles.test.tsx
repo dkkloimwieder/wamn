@@ -7,6 +7,7 @@ import { ControlHome } from "../src/control-home";
 import { CONTROL } from "./fixtures";
 
 const status: EnvStatusResult = {
+  backup: { enabled: true, archiving: true, last_success: "2026-12-01T02:00:00Z", problem: null },
   rollout: { replicas: 2, updated_replicas: 2, ready_replicas: 2, available_replicas: 2 },
   users_with_role: 3,
   roles: 4,
@@ -31,6 +32,21 @@ function tile(label: string, expected: readonly number[], view: Pick<typeof scre
 }
 
 describe("Environment tiles", () => {
+  it("warns about WAL failure and keeps the last successful backup visible", () => {
+    const backup = { ...status.backup, archiving: false, problem: "archiving_failed" } as const;
+    render(() => <EnvironmentTiles status={{ ...status, backup }} />);
+    const group = screen.getByRole("group", { name: "Database backup" });
+    expect(group.dataset.state).toBe("warning");
+    expect(group.textContent).toContain(backup.last_success);
+  });
+
+  it("warns about a missing database even with backups off", () => {
+    const backup = { enabled: false, archiving: null, last_success: null, problem: "cluster_missing" } as const;
+    render(() => <EnvironmentTiles status={{ ...status, backup }} />);
+    const group = screen.getByRole("group", { name: "Database backup" });
+    expect(group.dataset.state).toBe("warning");
+  });
+
   it("shows a complete rollout, counts and ready workloads from one snapshot", () => {
     render(() => <EnvironmentTiles status={status} />);
     tile("Host replicas", [2, 2]);
@@ -157,6 +173,7 @@ describe("Control splash", () => {
               {
                 value: {
                   rollout: { replicas: 2, updated_replicas: 2, ready_replicas: 2, available_replicas: 2 },
+                  backup: status.backup,
                   users_with_role: input.project === "widgets" ? 3 : 8,
                   roles: 4,
                   memberships: 5,

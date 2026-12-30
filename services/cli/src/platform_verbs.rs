@@ -20,6 +20,8 @@ pub enum ProductPlatformCommand {
     Deploy(DeployArgs),
     /// Apply the installed platform bundle to all active environments.
     Rollout,
+    /// Show system database backup and WAL archiving status.
+    Status,
 }
 
 #[derive(Debug, Args)]
@@ -48,6 +50,18 @@ pub async fn run_product(
     match command {
         ProductPlatformCommand::Deploy(args) => {
             interruptible(pin!(deploy(&args, registry_auth_file)), None).await
+        }
+        ProductPlatformCommand::Status => {
+            let target = Target::developer("platform")
+                .await
+                .map_err(|_| anyhow::anyhow!("cannot open the Kubernetes context"))?;
+            let backup = wamn_env::status::system_backup_status(&target).await;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"backup": backup}))?
+            );
+            anyhow::ensure!(backup.problem.is_none(), "system database backup problem");
+            Ok(())
         }
         ProductPlatformCommand::Rollout => {
             let ca_paths = crate::package_verbs::registry_ca_paths();

@@ -79,7 +79,8 @@ async fn read_applied_environment(
                     ) ORDER BY p.project)
                     FROM registry.project_env p
                     JOIN registry.project project ON (project.org,project.id)=(p.org,p.project)
-                    WHERE (p.org,p.env)=(e.org,e.env) AND p.active AND p.applied IS NOT NULL), '[]') AS projects
+                    WHERE (p.org,p.env)=(e.org,e.env) AND p.active AND p.applied IS NOT NULL
+                      AND ($3 OR p.applied->>'restoring' IS NULL)), '[]') AS projects
          FROM registry.env e LEFT JOIN registry.target t ON t.id=e.target_id
          WHERE e.org=$1 AND e.env=$2",
     )

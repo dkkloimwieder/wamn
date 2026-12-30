@@ -22,6 +22,19 @@ pub enum Command {
     Activate(EnvTarget),
     Deactivate(EnvTarget),
     DeactivateProject(DeactivateProject),
+    /// Restore a project database from its archive.
+    Restore {
+        #[arg(value_name = "ORG/ENV")]
+        environment: String,
+        #[arg(long)]
+        project: ProjectId,
+        /// RFC 3339 time with an offset. Omit to restore to the end of the archive.
+        #[arg(long, value_name = "TIME")]
+        to: Option<String>,
+        /// Repeat the project name to replace a live database.
+        #[arg(long, value_name = "PROJECT")]
+        confirm: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -131,6 +144,22 @@ pub async fn run(command: Command, registry_auth_file: Option<&Path>) -> anyhow:
             return ControlHost::for_org_from_env(&triple.org)?
                 .change_status(operation, &triple.project, Some(&triple.env))
                 .await;
+        }
+        Command::Restore {
+            environment,
+            project,
+            to,
+            confirm,
+        } => {
+            let triple = parse_coordinate(&format!("{environment}/{project}"))?;
+            return ControlHost::for_org_from_env(&triple.org)?
+                .env(
+                    "project_env.restore",
+                    &triple,
+                    json!({"to":to,"confirm":confirm}),
+                )
+                .await
+                .context("restore project database");
         }
         Command::DeactivateProject(args) => {
             if args.data {

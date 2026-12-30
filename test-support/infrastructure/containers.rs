@@ -49,7 +49,7 @@ cat /tmp/wamn-server.crt > "$data/server.crt"
 cat /tmp/wamn-server.key > "$data/server.key"
 # Keep synchronous commits so logical decoding can read WAL as soon as a commit returns.
 exec postgres -D "$data" -h '*' -k '' \
-    -c ssl=on -c wal_level=logical -c fsync=off -c full_page_writes=off
+    -c ssl=on -c wal_level=logical -c fsync=off -c full_page_writes=off "$@"
 "#;
 
 #[derive(Deserialize)]
@@ -127,6 +127,21 @@ impl fmt::Debug for Postgres {
 
 /// Start a fresh Postgres server and authenticate over verified TLS.
 pub async fn start_postgres() -> Result<Postgres> {
+    postgres(&[]).await
+}
+
+/// Start Postgres with WAL archiving in the test container.
+pub async fn start_postgres_with_archive(command: &str) -> Result<Postgres> {
+    postgres(&[
+        "-c",
+        "archive_mode=on",
+        "-c",
+        &format!("archive_command={command}"),
+    ])
+    .await
+}
+
+async fn postgres(options: &[&str]) -> Result<Postgres> {
     let password = random_password()?;
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
     let certificate_pem = certificate.cert.pem();
@@ -146,7 +161,11 @@ pub async fn start_postgres() -> Result<Postgres> {
             "/tmp/wamn-server.key",
             certificate.signing_key.serialize_pem().into_bytes(),
         )
-        .with_cmd(["-ec", START_POSTGRES])
+        .with_cmd(
+            ["-ec", START_POSTGRES, "postgres"]
+                .into_iter()
+                .chain(options.iter().copied()),
+        )
         .with_startup_timeout(Duration::from_secs(120))
         .start()
         .await

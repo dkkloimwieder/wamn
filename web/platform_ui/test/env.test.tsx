@@ -10,6 +10,7 @@ import { controlSections } from "../src/projects";
 import { CONTROL, identity, input, renderControl } from "./fixtures";
 
 const releaseDigest = `sha256:${"a".repeat(64)}`;
+const backupDefaults = { enabled: false, cadence: "0 0 2 * * *", retention: "14d" };
 const projectDocument: EnvironmentDocument = {
   org: "acme",
   env: "dev",
@@ -25,7 +26,7 @@ const projectDocument: EnvironmentDocument = {
         storage: "20Gi",
         cpu: "1",
         memory: "2Gi",
-        backup: { cadence: "0 0 0 * * *", retention: "1w" },
+        backup: { enabled: true, cadence: "0 0 0 * * *", retention: "1w" },
       },
       schema: { mode: "migrate" },
       apps: {
@@ -56,6 +57,7 @@ function fixture(initial: "active" | "inactive" = "active", digest: string | nul
         ]),
       );
     }
+    if (path.includes("/env/backup_defaults")) return Response.json([{ value: backupDefaults }]);
     if (path.includes("/project/list"))
       return Response.json([{ value: { projects: ["billing", "widgets"].map((name) => ({ name, active: true })) } }]);
     const value = path.includes("/member/list")
@@ -66,6 +68,7 @@ function fixture(initial: "active" | "inactive" = "active", digest: string | nul
           ? { envs: [{ name: "dev", state }] }
           : path.includes("/env/status")
             ? {
+                backup: { enabled: true, archiving: null, last_success: null, problem: null },
                 users_with_role: 3,
                 roles: 4,
                 memberships: 5,
@@ -126,6 +129,18 @@ describe("Environment", () => {
     fireEvent.click(await within(table).findByRole("link", { name: "dev" }));
     await screen.findByRole("region", { name: "Environment status" });
     expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets/dev`);
+  });
+
+  it.each(["projects/widgets", "projects/widgets/dev"])("shows a pending first backup on %s", async (path) => {
+    const data = fixture();
+    renderControl(path, controlSections, data.fetch, {
+      org_admin: false,
+      projects: [{ project: "widgets", admin_envs: ["dev"] }],
+    });
+    await waitFor(() => {
+      const group = screen.getByRole("group", { name: "Database backup" });
+      expect(group.dataset.state).toBe("unknown");
+    });
   });
 
   it("shows environment status", async () => {
@@ -290,7 +305,12 @@ describe("Projects in this environment", () => {
   }
   const panel = async () => within(await screen.findByRole("region", { name: "Projects in this environment" }));
 
-  function setup(initial = projectDocument, path = "projects/widgets/dev", workerError?: string) {
+  function setup(
+    initial = projectDocument,
+    path = "projects/widgets/dev",
+    workerError?: string,
+    defaults = backupDefaults,
+  ) {
     const base = fixture();
     let document = initial;
     const inactive = new Set(["retired"]);
@@ -302,6 +322,7 @@ describe("Projects in this environment", () => {
     renderControl(path, controlSections, async (url, init) => {
       const address = new URL(String(url), "http://fixture");
       const action = address.pathname;
+      if (action.endsWith("/env/backup_defaults")) return found(defaults);
       if (action.endsWith("/env/document")) {
         calls.push({ action, request: { env: JSON.parse(address.searchParams.get("env")!) } });
         if (failNextDocument) {
@@ -450,6 +471,55 @@ describe("Projects in this environment", () => {
     await status.findByText(refusal);
   });
 
+  it.each([true, false])("previews omitted backup settings with enabled=%s and saves an override", async (enabled) => {
+    const entry = projectDocument.projects[0]!;
+    const defaults = { ...backupDefaults, enabled };
+    const data = setup(
+      { ...projectDocument, prod: enabled, projects: [{ ...entry, database: { ...entry.database, backup: undefined } }] },
+      undefined,
+      undefined,
+      defaults,
+    );
+    const scope = await panel();
+    const row = within(await scope.findByRole("row", { name: new RegExp(entry.name) }));
+    expect(row.getByRole("cell", { name: enabled ? "On" : "Off" })).toBeTruthy();
+    await projectAction(row, "Edit");
+    const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
+    expect(form.getByLabelText<HTMLInputElement>("Backup cadence").value).toBe(defaults.cadence);
+    expect(form.getByLabelText<HTMLInputElement>("Backup retention").value).toBe(defaults.retention);
+    fireEvent.keyDown(form.getByRole("button", { name: /^Backups / }), { key: "Enter" });
+    const state = enabled ? "Off" : "On";
+    fireEvent.keyDown(await screen.findByRole("option", { name: state }), { key: "Enter" });
+    fireEvent.click(form.getByRole("button", { name: "Save project" }));
+    await scope.findByRole("cell", { name: state });
+    fireEvent.click(scope.getByRole("button", { name: "Apply" }));
+    await waitFor(() => {
+      const sent = data.request("env/configure")?.document as EnvironmentDocument | undefined;
+      expect(sent?.projects[0]?.database.backup).toEqual({ ...defaults, enabled: !enabled });
+    });
+  });
+
+  it("keeps backup omitted when only storage changes", async () => {
+    const entry = projectDocument.projects[0]!;
+    const data = setup({
+      ...projectDocument,
+      prod: true,
+      projects: [{ ...entry, database: { ...entry.database, backup: undefined } }],
+    });
+    const scope = await panel();
+    await projectAction(scope, "Edit");
+    const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
+    input(form.getByLabelText("Storage"), "25Gi");
+    fireEvent.click(form.getByRole("button", { name: "Save project" }));
+    await scope.findByRole("cell", { name: "25Gi" });
+    fireEvent.click(scope.getByRole("button", { name: "Apply" }));
+    await waitFor(() => {
+      const sent = data.request("env/configure")?.document as EnvironmentDocument | undefined;
+      expect(sent?.projects[0]?.database.storage).toBe("25Gi");
+      expect(sent?.projects[0]?.database.backup).toBeUndefined();
+    });
+  });
+
   it("adds an available project with database sizing and empty application selections", async () => {
     const data = setup();
     const scope = await panel();
@@ -459,6 +529,8 @@ describe("Projects in this environment", () => {
     const choice = await screen.findByRole("option", { name: "widgets" });
     expect(screen.queryByRole("option", { name: "billing" })).toBeNull();
     fireEvent.keyDown(choice, { key: "Enter" });
+    fireEvent.keyDown(form.getByRole("button", { name: /^Backups / }), { key: "Enter" });
+    fireEvent.keyDown(await screen.findByRole("option", { name: "On" }), { key: "Enter" });
     for (const [label, setting] of Object.entries({
       Instances: "3",
       Storage: "30Gi",
@@ -486,7 +558,7 @@ describe("Projects in this environment", () => {
                 storage: "30Gi",
                 cpu: "2",
                 memory: "4Gi",
-                backup: { cadence: "0 0 1 * * *", retention: "2w" },
+                backup: { enabled: true, cadence: "0 0 1 * * *", retention: "2w" },
               },
               apps: { receiving: {} },
             },
