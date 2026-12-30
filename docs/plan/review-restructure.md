@@ -58,6 +58,9 @@ Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is s
 - Recover from database loss or loss of the whole Kubernetes cluster. Loss of a Google region is outside this scope.
 - The system database has its own backup bucket and database service account in `platform`.
 - A database can start from an archive. A system database restore ends all sign-in sessions.
+- If the system Cluster is absent, [infrastructure deployment](../operations/deployment.md#deployment) requires `--system-database new` or `--system-database restore`.
+- After Identity stops, [keep traffic blocked](../operations/backup-and-recovery.md#restore-the-system-database) for at least 15 minutes.
+- Only active [project users](../architecture/data-access.md#actors) need unique email addresses. Invitations never reuse old rows.
 - Identity and each environment have separate encryption keys. Keep the keys outside the cluster.
 - Production requires multiple system database instances. Development uses one.
 - Direct NATS signing. Closed in A1 (`1fb3eb34e`). The operator root key stays in the system database and signs the operator JWT and every account JWT. Each account key signs its own user JWTs. Revocation entries never clear (`wamn-der5n.1`).

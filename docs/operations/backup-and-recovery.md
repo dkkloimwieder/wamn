@@ -94,6 +94,18 @@ A reported backup problem causes a nonzero exit.
 A new archive can have no reported problem and no successful base backup yet.
 Verify the first successful backup before you rely on recovery.
 
+## Credentials after recovery
+
+A restore can bring back credentials that you revoked or removed after the recovery time.
+WAMN does not automatically revoke these credentials.
+Compare the restored state with independent records.
+
+- For service tokens, use the [`pat.list` route](../architecture/platform-services.md#pat-issuance).
+  To revoke a token, run `wamn revoke-pat --project PROJECT --env env.yaml --prefix PREFIX`.
+- For connections, read the metadata with [`wamn connection get`](deployment.md#project-integrations-and-environment-connections).
+  To remove credentials, run `wamn connection deactivate --file /private/target.json`.
+- For an edge device, use [`wamn edge-device revoke`](edge.md#connect-to-the-platform) to revoke access.
+
 ## Restore one project database
 
 Use this procedure for a lost or live database. For individual rows, use a [separate Cluster](#restore-to-a-separate-cluster).
@@ -102,6 +114,22 @@ Allow up to two extra minutes of downtime. The Job waits for old message IDs to 
 
 1. Pause traffic and writers for the project. Keep control available to operators.
 2. Check the archive and recovery window. Choose the latest available WAL or a specific time.
+   The project needs saved database settings and a capture registration.
+   With `--to`, the command selects the newest known archive that started at or before the target time.
+   It never falls back to an older archive.
+
+   If ObjectStore status shows no base backup at or before the target, the command stops before it changes anything.
+   The message gives the archive start time and the first possible recovery time.
+   For the first archive, it identifies the archive by name instead of a start time.
+   If no base backup exists, it reports that fact instead of a recovery time.
+   Only a missing Cluster can use the saved archive without ObjectStore status.
+   The command then knows only that archive, and it refuses a target time before the start of that archive.
+   In that case, make sure that the archive contains a suitable base backup before you start.
+
+   After database loss, recovery can fail after the command removes the old Cluster.
+   This can occur if the target time is later than the last archived write. WAMN keeps the archives.
+   If this occurs, repeat the command with an earlier `--to` time.
+   If a replacement Cluster exists, include `--confirm PROJECT`.
 3. Sign in as an administrator of the target organization.
    For a missing Cluster, run the first command. For an existing Cluster, repeat the project name with `--confirm PROJECT`.
    The second example replaces a live database at a specific recovery time.
@@ -112,14 +140,11 @@ Allow up to two extra minutes of downtime. The Job waits for old message IDs to 
    ```
 
    Both commands accept `--to` with an RFC 3339 time and offset. Omit it for the end of the archive.
-   The project needs saved database settings and a capture registration.
-   Only a missing Cluster can use the saved archive without ObjectStore status. Check its base backup before you start.
-
    A live database needs backups and an active WAL archiver.
    The command stops the project and archives the last writes.
    If archiving fails, the command refuses to replace the database.
    If the database is unreachable, a confirmed restore can proceed without the last writes.
-   The command deletes the old Cluster and its volumes. It keeps the old archive.
+   The command deletes the old Cluster and its volumes.
    Recovery uses the same database endpoint. With backups on, it writes to a new archive.
    Recovery leaves inactive projects and retained deployments inactive.
 
@@ -132,9 +157,11 @@ Allow up to two extra minutes of downtime. The Job waits for old message IDs to 
    Repeat the same `wamn env restore` command to check the packages and finish recovery.
    Repeat this step if the Job lists more deployments.
    After recovery, use the [package list](#find-the-last-deployed-packages) for missing applications.
-5. Restore records a [capture gap](#recover-a-lost-cdc-slot) and repairs capture. Resynchronize affected applications.
+5. Review [service tokens and connection credentials](#credentials-after-recovery) that you revoked or removed after the recovery time.
+   Revoke or remove them again. The Job result reminds you to do this.
+6. Restore records a [capture gap](#recover-a-lost-cdc-slot) and repairs capture. Resynchronize affected applications.
    Run `wamn close-capture-gap --project fixture --env env.yaml` after resynchronization.
-6. Check application data and backup status before you resume traffic.
+7. Check application data and backup status before you resume traffic.
 
 For a lost database, recovery to the latest WAL can lose about five minutes of writes with healthy archiving.
 An archive interruption increases that interval.
@@ -145,7 +172,13 @@ Do not use it to start recovery. The operator removes unwanted archives manually
 
 ## Restore the system database
 
-1. Block normal traffic. Stop control and other system database writers.
+1. Block normal traffic. Stop control.
+   To stop Identity, delete the `identity` Deployment in `platform`. The deploy in step 4 creates it again.
+   Do not scale it, because a changed replica count conflicts with the next Helm upgrade.
+   Wait for the last Identity pod to stop. Record that time.
+   Stop all other system database writers.
+   The signing key stays the same. Access tokens that Identity issued before recovery stay valid for up to 900 seconds.
+   Keep normal traffic blocked until at least 15 minutes after Identity stopped.
 2. Verify the source archive and the last available WAL. Confirm that the lost Cluster no longer exists.
    Wait until Kubernetes removes its Pods, persistent volume claims and volumes.
 3. Keep the original destination. Set the source and an unused output archive in the platform values.
@@ -159,33 +192,33 @@ Do not use it to start recovery. The operator removes unwanted archives manually
    ```
 
    Omit `targetTime` for the latest available WAL. Use the actual source archive for subsequent restores.
-4. Run `wamn platform deploy platform.yaml --chart "$CHART_DIGEST"` with the administrator kubeconfig.
+4. With the administrator kubeconfig, run `wamn platform deploy platform.yaml --chart "$CHART_DIGEST" --system-database restore`.
+   See [deployment](deployment.md#deployment) for the system database choices.
    With recovery settings, deploy checks an existing system Cluster before it changes anything.
    It refuses the deploy if the Cluster did not start from the requested source or writes to a different archive.
-   `--only platform` requires an existing Cluster that passes both checks. It cannot create the recovery Cluster.
    Keep the recovery settings for later deployments.
    Infrastructure starts `platform/wamn-pg` from the archive.
-   Without recovery settings, the chart uses `initdb` for a new Cluster.
    Platform SQL ends sign-in sessions and advances organization status and project authority versions once per new archive.
-   All open invitations expire. Users created after the recovery time need new invitations.
+   All open invitations expire. Users created after the recovery time need [new invitations](../architecture/data-access.md#actors).
 5. Check for database password changes after the recovery time. The restored passwords can differ from the Secrets.
    For each affected control login, run `wamn org create <org> --owner <email>` with the original owner email.
    For each affected environment worker, remove only the `password` entry from the `wamn-apply-db` Secret in the environment namespace.
    Then run `wamn env create --env env.yaml` with that environment's file.
-6. Restart control with operator access only. Sign in again.
+6. Make sure that Identity runs again. Restart control with operator access only. Sign in again.
    Compare restored access with independent records. Disable users again if administrators disabled them after the recovery time.
-   Check later role changes and revocations.
+   Review later role changes and revocations.
+   Review [edge devices and connections](#credentials-after-recovery) that you revoked or removed after the recovery time.
+   Revoke or remove them again.
 7. Let control copy status and authority to the project databases.
    Users without access in the restored state lose their application-defined roles in the affected projects.
-
-   **Known fault.** A project can retain an inactive user row with the same email address as a new invitation.
-   The new user ID conflicts with that row. Control cannot copy authority for any user in that project.
-   Check control logs for `project authority reconciliation failed`. Report the failure and keep traffic blocked until the copy succeeds.
 
    Run `deploy/sql/restore-check-system.sql` on the system database with read access across the affected organizations.
    Run `deploy/sql/restore-check-project.sql` on each listed project database.
    Compare `active` and `version` for each deployment. Keep traffic paused until they match.
-8. Check `wamn platform status` and project access before reopening traffic.
+   These values do not show the copy of user authority. Control repeats that copy every minute.
+   Read the control logs for `project authority reconciliation failed`. Keep traffic blocked until a full minute passes without this message.
+8. Run `wamn platform status`. Make sure that project access is correct.
+   After the checks pass and the 15-minute wait ends, reopen normal traffic.
 
 Allow for about five minutes of lost system writes with healthy archiving.
 Surviving project databases and NATS streams can contain later changes. Check them against the restored registry.
@@ -204,11 +237,13 @@ Surviving project databases and NATS streams can contain later changes. Check th
 ### Rebuild in dependency order
 
 1. Isolate the lost cluster. Keep public traffic off throughout recovery.
+   Identity stopped with the lost cluster. Record the time of that loss for the [system recovery wait](#restore-the-system-database).
 2. Recreate Kubernetes and the [deployment prerequisites](deployment.md), including storage, network policies, DNS and TLS.
 3. Restore bucket access, key access and operator Secrets before their consumers start.
-4. Follow [system recovery](#restore-the-system-database) through platform deployment. Defer project checks until the databases exist.
+4. Complete steps 2 through 4 of [system recovery](#restore-the-system-database).
+   Defer project checks until the databases exist.
 5. Run `wamn org create <org> --owner <email>` for each restored organization with its original owner.
-6. Sign in again and review disabled users and access changes.
+6. Complete the password and access checks in steps 5 and 6 of system recovery for the available resources.
 7. Run `wamn env create --env env.yaml` for each environment with its original configuration.
    The command installs the environment boundary and publishes the worker login before refresh.
    A missing registered database for an active deployment blocks refresh and apply, even with backups off.
@@ -228,7 +263,8 @@ Surviving project databases and NATS streams can contain later changes. Check th
 9. Run `wamn env apply --env env.yaml` for active environments.
    For each new database, redeploy the applications and reload their data from other sources.
    Verify deployments and resynchronize applications.
-10. Complete the system recovery checks. Test sign-in, application access and backup status before you restore public traffic.
+10. Complete all deferred checks. Make sure that sign-in works.
+    To restore public traffic, complete steps 7 and 8 of system recovery.
 
 Each database can lose about five minutes of writes with healthy archiving.
 Recovery points can differ across databases. Waiting NATS messages disappear with the NATS volumes.
