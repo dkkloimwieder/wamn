@@ -115,17 +115,25 @@ common::journey! {
         values["systemDatabase"]["recovery"] = json!({"archive": SYSTEM_CLUSTER});
         let file = tempfile::NamedTempFile::new()?;
         serde_json::to_writer(file.as_file(), &values)?;
-        let deploy = async || {
+        let deploy = || {
             let mut command = cluster.command();
             command.args(["platform", "deploy"]).arg(file.path()).arg("--chart").arg(&cluster.outputs.bundle);
-            common::run(command).await.map(drop)
+            command
         };
         lose_database(cluster, PLATFORM, SYSTEM_CLUSTER).await?;
-        deploy().await?;
+        refused_output(deploy()).await?;
+        ensure!(postgres_clusters(&cluster.client, PLATFORM).get_metadata_opt(SYSTEM_CLUSTER).await?.is_none(),
+            "deploy without a database choice created the system Cluster");
+        let recover = async || {
+            let mut command = deploy();
+            command.args(["--system-database", "restore"]);
+            common::run(command).await.map(drop)
+        };
+        recover().await?;
         ensure!(org.renewal_status().await? == StatusCode::UNAUTHORIZED, "restored session still renews");
         org.sign_in(&email, &password).await?;
         require_access(env).await?;
-        deploy().await?;
+        recover().await?;
         ensure!(org.renewal_status().await? == StatusCode::OK, "second deploy ended the new session");
         require_access(env).await?;
 
@@ -220,7 +228,7 @@ async fn require_access(env: &Env) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn refuse(command: Command) -> anyhow::Result<()> {
+async fn refused_output(command: Command) -> anyhow::Result<Vec<u8>> {
     let output = timeout(
         COMMAND_DEADLINE,
         tokio::process::Command::from(command)
@@ -232,7 +240,12 @@ async fn refuse(command: Command) -> anyhow::Result<()> {
         matches!(output.status.code(), Some(code) if code != 0),
         "expected command refusal"
     );
-    let progress = serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>();
+    Ok(output.stdout)
+}
+
+async fn refuse(command: Command) -> anyhow::Result<()> {
+    let stdout = refused_output(command).await?;
+    let progress = serde_json::Deserializer::from_slice(&stdout).into_iter::<Value>();
     ensure!(
         progress
             .map_while(Result::ok)

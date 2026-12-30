@@ -142,7 +142,8 @@ The platform system schema seeds integration types. Only `wamn platform deploy` 
 Deploy, rollback, status, schema, workflow, and integration administration use authenticated routes.
 They require control credentials and have no direct database fallback.
 Build, dev and eject stay local.
-Use `wamn platform deploy <values> --chart <bundle> --only infrastructure` to install or upgrade only infrastructure.
+For a [first infrastructure install](../operations/deployment.md#deployment), run `wamn platform deploy <values> --chart <bundle> --only infrastructure --system-database new`.
+To upgrade only infrastructure, omit `--system-database new`.
 Use `--only platform` to select the platform chart alone.
 If you omit `--only`, the command installs or upgrades both charts.
 The service selects the worker image.

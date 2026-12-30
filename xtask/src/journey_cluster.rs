@@ -241,8 +241,12 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
             .args(["--only", chart])
             .env("KUBECONFIG", &kubeconfig)
             .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
+        let infrastructure = chart == "infrastructure";
+        if infrastructure {
+            command.args(["--system-database", "new"]);
+        }
         process::execute(&mut command).await?;
-        if chart == "infrastructure" {
+        if infrastructure {
             ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
         }
     }

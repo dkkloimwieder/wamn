@@ -9,6 +9,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use tokio::signal::unix::{SignalKind, signal};
 use wamn_kubernetes::Target;
 use wamn_platform_install::{
+    install::{Releases, SystemDatabase},
     platform_install::{app_chart_reference, registry_egress},
     release_chart::bundle,
 };
@@ -34,6 +35,15 @@ pub struct DeployArgs {
     /// Select the deploy step. The platform step includes enabled log collection.
     #[arg(long, value_enum)]
     only: Option<DeployChart>,
+    /// Required when infrastructure creates the system Cluster. Restore uses systemDatabase.recovery.
+    #[arg(long, value_enum)]
+    system_database: Option<DatabaseChoice>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum DatabaseChoice {
+    New,
+    Restore,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -87,10 +97,15 @@ async fn deploy(args: &DeployArgs, registry_auth_file: Option<&Path>) -> anyhow:
         &target,
         &chart.directory().join("platform"),
         &values,
-        infrastructure,
+        Releases {
+            infrastructure,
+            registry_egress,
+        },
         &app_chart,
-        registry_egress,
-        !matches!(args.only, Some(DeployChart::Infrastructure)),
+        args.system_database.map(|choice| match choice {
+            DatabaseChoice::New => SystemDatabase::New,
+            DatabaseChoice::Restore => SystemDatabase::Restore,
+        }),
     )
     .await
 }

@@ -1150,7 +1150,7 @@ The owner runs step 1. The agent runs steps 2 through 7.
    )
    ```
 
-3. Follow the platform deployment procedure before you create the first org. [Google Cloud platform values](deployment.md#gke-platform-values)
+3. Before you create the first org, [install the platform](deployment.md#gke-platform-values) with `--system-database new`.
    Keep the exported `HELM_REGISTRY_CONFIG` for org and environment creation.
 4. Set `ENV` to the environment name. Create both namespaces and give Helm ownership.
    If a namespace already exists, require both matching Helm release annotations and `app.kubernetes.io/managed-by=Helm`.
@@ -1250,12 +1250,13 @@ A build without `--cluster` pins no UI.
 The build commands need the release checkout root, and `wamn platform deploy`, `wamn platform rollout`, `wamn org create`, and `wamn web upload` need no checkout.
 The Docker configuration under `DOCKER_CONFIG` listed only the gcloud credential helper.
 The platform values file sets `gcp.buckets.web` to `wamn-dev-web`.
+For a first install, use the deploy command as shown. For an upgrade, omit `--system-database new`.
 Before rollout, [prepare the OAuth state key](deployment.md#org-oauth-state-key) for each existing org.
 
 ```bash
 pnpm install --offline
 cargo xtask build-platform --registry us-central1-docker.pkg.dev/wamn-dev/wamn --out '<bundle folder>' --cluster '<platform values file>'
-wamn platform deploy '<platform values file>' --chart '<bundle folder>'
+wamn platform deploy '<platform values file>' --chart '<bundle folder>' --system-database new
 wamn platform rollout
 ```
 

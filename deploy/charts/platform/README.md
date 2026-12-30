@@ -1,6 +1,6 @@
 # Platform chart
 
-This chart installs shared services in `platform` and the edge in `hosts`. Use `wamn platform deploy` to install the infrastructure chart first. The platform Helm release is `wamn` in namespace `platform`.
+This chart installs shared services in `platform` and the edge in `hosts`. For a [first install](../../../docs/operations/deployment.md#deployment), run `wamn platform deploy <values> --only infrastructure --system-database new` first. The platform Helm release is `wamn` in namespace `platform`.
 The edge account lists and watches Service and Namespace metadata for web routes.
 It also lists and watches EndpointSlices across all namespaces for application connection retries.
 The infrastructure chart sets Pod Security enforcement and warnings to `restricted` in `platform`. This chart sets the same policy in `hosts`.
@@ -38,8 +38,7 @@ The defaults are `0 0 2 * * *` and `14d`.
 Platform deploy supplies the resolved bucket in `systemDatabase.bucket` to the infrastructure chart.
 The ScheduledBackup name is `<archive>-backup`. The first archive name is the Cluster name.
 Each new archive starts an immediate backup. Helm removes the schedule when you disable backups.
-For recovery, set `systemDatabase.recovery.archive` to the source and `systemDatabase.archive` to a new name.
-Set `systemDatabase.recovery.targetTime` for recovery to a specific time.
+For recovery, use the [system database restore procedure](../../../docs/operations/backup-and-recovery.md#restore-the-system-database).
 
 `wamn platform deploy` supplies the fixed workload HTTP port and IPv4 exclusions from Rust.
 The platform chart publishes both through `workloadNetwork` in `wamn-org-inputs`.

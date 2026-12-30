@@ -6,9 +6,20 @@ It does not compile source, build JavaScript, publish packages, or select applic
 A fresh platform contains zero application environments and zero application releases.
 
 [Building](building.md#platform-artifacts) explains how to prepare the chart bundle.
-Run `wamn platform deploy <values>` on a developer machine with Helm 4 and an administrator kubeconfig.
+Use a developer machine with Helm 4 and an administrator kubeconfig.
+For a first install with an empty database, run `wamn platform deploy <values> --system-database new`.
 The command uses the current Kubernetes context. Helm validates the operator's values against the platform chart schema.
 Set `WAMN_RELEASE_CHART` to the prepared bundle directory or its published OCI digest reference. You can also pass it with `--chart`.
+
+For infrastructure or platform deployments, `wamn platform deploy` checks the system Cluster before the first Helm change.
+If the Cluster is absent and the deploy includes infrastructure, the command requires `--system-database`.
+Without this option, the command refuses the deploy and names both choices.
+
+- `new` creates an empty system database. The command refuses this choice if you set `systemDatabase.recovery`.
+- `restore` starts from the [system archive](backup-and-recovery.md#restore-the-system-database). The command refuses this choice if you omit `systemDatabase.recovery`.
+
+If the Cluster exists, the option has no effect.
+If the Cluster is absent, the command refuses `--only platform`.
 
 The command installs or upgrades infrastructure first, then the platform. Helm waits for the system SQL Job before it applies the platform workloads. Identity reports readiness through its `/readyz` probe.
 Use `--only infrastructure` for cert-manager, trust-manager, CloudNativePG, Barman Cloud, the system database, and Traefik when enabled.
@@ -225,7 +236,7 @@ Install the infrastructure release to label the `platform` namespace.
 
 ```bash
 kubectl config use-context kind-wamn-local
-wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only infrastructure
+wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only infrastructure --system-database new
 ```
 
 Identity uses the `key` entry in `platform/wamn-oauth` to encrypt its signing keys.
@@ -714,7 +725,7 @@ export WAMN_RELEASE_CHART='<published OCI digest reference>'
 Install infrastructure first so that it creates the `platform` namespace.
 
 ```bash
-wamn platform deploy platform-gcp.yaml --only infrastructure
+wamn platform deploy platform-gcp.yaml --only infrastructure --system-database new
 ```
 
 Run the Resend setup on every deployment. [Resend setup](gcp.md#resend)
@@ -868,9 +879,12 @@ Sign in as an org administrator to apply the environment.
 | Web | CLI |
 | --- | --- |
 | 1. Sign in at `https://mgmt.<org>.<domain>`. In *Projects*, select a project. Under *Environments*, enter the *Environment name*. Select *Open environment*. | 1. Run `wamn login --url 'https://mgmt.<org>.<domain>'`. Set `WAMN_CONTROL_URL` to the same URL. |
-| 2. In *Projects in this environment*, select *Add project*. Select the project. Enter its database size and applications. Select *Save project*. | 2. Add the project, its database size, and its applications to `projects` in [the environment file](#application-and-schema-operations). |
+| 2. In *Projects in this environment*, select *Add project*. Select the project. Enter its database size and applications. Under *Backups*, select *Default*, *On* or *Off*. Select *Save project*. | 2. Add the project, its database size, and its applications to `projects` in [the environment file](#application-and-schema-operations). |
 | 3. To change a project, select *Edit*. Update its fields. Select *Save project*. Select *Apply* to apply the projects. | 3. To change a project, edit its entry in `env.yaml`. Run `wamn env apply --env env.yaml` to apply the projects. |
 | 4. To deactivate a project deployment, select *Remove from environment* for that project. | 4. To deactivate a project deployment, run `wamn env deactivate-project ORG/ENV/PROJECT`. If you apply the file again, omit that project. |
+
+With *Default*, the console sends no backup setting. See [backup defaults](backup-and-recovery.md#schedule-and-status).
+The project table and the form that opens when you select *Edit* show the saved backup settings.
 
 ## Application and schema operations
 
@@ -983,7 +997,7 @@ Set `postgres.backup` to null, or supply `bucketPrefix` and `provider` in the pl
 For `s3`, also supply `endpoint` and the Secret name in `secret`. For `gcs`, use pod identity.
 Set `systemDatabase.backup.cadence` and `systemDatabase.backup.retention` to override the system defaults below.
 Set `projects[].database.backup` to control backups for each project.
-If you omit `backup`, WAMN enables backups only when `prod` is true and the platform has a backup destination.
+If you omit `backup`, WAMN uses the [backup defaults](backup-and-recovery.md#schedule-and-status).
 Set `backup: {enabled: false}` to turn backups off.
 Set `backup: {}` to turn backups on with the defaults. This requires a backup destination.
 To change the schedule or retention, set these fields in the `database` entry.

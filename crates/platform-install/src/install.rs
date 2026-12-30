@@ -166,20 +166,61 @@ fn check_recovery_cluster(database: &Value, cluster: &Value) -> anyhow::Result<(
     Ok(())
 }
 
-/// Refuse a live system Cluster that did not start from the requested archive.
-/// Returns whether the requested state is present.
-async fn check_recovery(installer: &Target, database: &Value) -> anyhow::Result<bool> {
-    if database["recovery"].is_null() {
-        return Ok(true);
+/// How to create a missing system Cluster.
+#[derive(Debug, Clone, Copy)]
+pub enum SystemDatabase {
+    New,
+    Restore,
+}
+
+/// The platform release needs registry egress and includes enabled log collection.
+#[derive(Debug)]
+pub struct Releases {
+    pub infrastructure: bool,
+    pub registry_egress: Option<Value>,
+}
+
+impl Releases {
+    fn needs_system_database(&self) -> bool {
+        self.infrastructure || self.registry_egress.is_some()
     }
-    let cluster =
-        deployment_components::database_cluster(&installer.client, PLATFORM, SYSTEM_CLUSTER)
-            .await?;
-    let Some(cluster) = cluster else {
-        return Ok(false);
-    };
-    check_recovery_cluster(database, &cluster)?;
-    Ok(true)
+}
+
+fn check_system_database(
+    choice: Option<SystemDatabase>,
+    releases: &Releases,
+    database: &Value,
+    cluster: Option<&Value>,
+) -> anyhow::Result<()> {
+    if !releases.needs_system_database() {
+        return Ok(());
+    }
+    let recovery = !database["recovery"].is_null();
+    if let Some(cluster) = cluster {
+        // Helm can change bootstrap settings, but only a new Cluster restores.
+        if recovery {
+            check_recovery_cluster(database, cluster)?;
+        }
+        return Ok(());
+    }
+    ensure!(
+        releases.infrastructure,
+        "--only platform requires system Cluster {PLATFORM}/{SYSTEM_CLUSTER}"
+    );
+    match choice {
+        Some(SystemDatabase::New) => ensure!(
+            !recovery,
+            "--system-database new conflicts with systemDatabase.recovery"
+        ),
+        Some(SystemDatabase::Restore) => ensure!(
+            recovery,
+            "--system-database restore requires systemDatabase.recovery"
+        ),
+        None => anyhow::bail!(
+            "system Cluster {PLATFORM}/{SYSTEM_CLUSTER} is absent. Choose --system-database new or --system-database restore"
+        ),
+    }
+    Ok(())
 }
 
 /// Install the selected releases in dependency order.
@@ -187,13 +228,13 @@ pub async fn install(
     installer: &Target,
     charts: &Path,
     values: &Path,
-    infrastructure: bool,
+    releases: Releases,
     app_chart: &str,
-    registry_egress: Option<Value>,
-    deploy_logs: bool,
+    system_database: Option<SystemDatabase>,
 ) -> anyhow::Result<()> {
     let inputs = read_values(values)?;
-    validate_recovery(&inputs["systemDatabase"])?;
+    let database = &inputs["systemDatabase"];
+    validate_recovery(database)?;
     let api_server =
         api_destinations(org_resources::api_addresses(installer.client.client()).await?)?;
     let overrides = infrastructure_overrides(&api_server, &inputs)?;
@@ -224,17 +265,26 @@ pub async fn install(
     } else {
         None
     };
-    if infrastructure {
-        // Helm can change the bootstrap of a running Cluster, but only a new Cluster restores.
-        check_recovery(installer, &inputs["systemDatabase"]).await?;
+    let read_cluster =
+        || deployment_components::database_cluster(&installer.client, PLATFORM, SYSTEM_CLUSTER);
+    let cluster = if releases.needs_system_database() {
+        read_cluster().await?
+    } else {
+        None
+    };
+    check_system_database(system_database, &releases, database, cluster.as_ref())?;
+    let platform = releases.registry_egress.is_some();
+    if releases.infrastructure {
         install_infrastructure(installer, charts, values, &api_server, &overrides).await?;
+        if platform && !database["recovery"].is_null() {
+            // Verify the Cluster created by infrastructure before platform SQL runs.
+            let cluster = read_cluster()
+                .await?
+                .context("system recovery requires a restored system Cluster")?;
+            check_recovery_cluster(database, &cluster)?;
+        }
     }
-    if let Some(registry_egress) = registry_egress {
-        let restored = check_recovery(installer, &inputs["systemDatabase"]).await?;
-        ensure!(
-            restored,
-            "system recovery requires a restored system Cluster"
-        );
+    if let Some(registry_egress) = releases.registry_egress {
         let overrides = json!({
             "appChart": app_chart,
             "registryEgress": registry_egress,
@@ -242,7 +292,9 @@ pub async fn install(
         });
         install_platform(installer, charts, values, overrides).await?;
     }
-    if deploy_logs && let Some((collector, overrides)) = collector {
+    if (!releases.infrastructure || platform)
+        && let Some((collector, overrides)) = collector
+    {
         let logs_file = tempfile::NamedTempFile::new()?;
         serde_json::to_writer(logs_file.as_file(), &overrides)?;
         upgrade(&collector, &charts.join("logs"), LOGS, &[logs_file.path()]).await?;
@@ -265,6 +317,76 @@ fn backup_requires_egress_and_a_bucket_within_the_size_limit() -> anyhow::Result
     backup.bucket_prefix.push('a');
     assert!(resolve_bucket(&backup, &store, namespace).is_err());
     Ok(())
+}
+
+#[test]
+fn missing_system_cluster_requires_a_matching_choice() {
+    use SystemDatabase::{New, Restore};
+
+    let recovery = json!({"archive":"next", "recovery":{"archive":"previous"}});
+    for registry_egress in [None, Some(json!([]))] {
+        let releases = Releases {
+            infrastructure: true,
+            registry_egress,
+        };
+        let check =
+            |choice, database: &Value| check_system_database(choice, &releases, database, None);
+        for database in [json!({}), json!({"recovery":null})] {
+            assert!(check(None, &database).is_err());
+            assert!(check(Some(Restore), &database).is_err());
+            assert!(check(Some(New), &database).is_ok());
+        }
+        assert!(check(None, &recovery).is_err());
+        assert!(check(Some(New), &recovery).is_err());
+        assert!(check(Some(Restore), &recovery).is_ok());
+    }
+}
+
+#[test]
+fn first_install_can_be_repeated() -> anyhow::Result<()> {
+    use SystemDatabase::{New, Restore};
+
+    let releases = Releases {
+        infrastructure: true,
+        registry_egress: None,
+    };
+    let database = json!({});
+    let cluster = json!({"spec":{"bootstrap":{"initdb":{}}}});
+    let deploy = |choice, observed: Option<&Value>| {
+        check_system_database(choice, &releases, &database, observed)
+    };
+    deploy(Some(New), None)?;
+    for choice in [Some(New), Some(Restore), None] {
+        deploy(choice, Some(&cluster))?;
+    }
+    let recovery = json!({"archive":"next", "recovery":{"archive":"previous"}});
+    assert!(check_system_database(Some(Restore), &releases, &recovery, Some(&cluster)).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_platform_requires_a_cluster_but_logs_do_not() {
+    let platform = Releases {
+        infrastructure: false,
+        registry_egress: Some(json!([])),
+    };
+    let logs = Releases {
+        infrastructure: false,
+        registry_egress: None,
+    };
+    for database in [
+        json!({}),
+        json!({"archive":"next", "recovery":{"archive":"previous"}}),
+    ] {
+        for choice in [
+            None,
+            Some(SystemDatabase::New),
+            Some(SystemDatabase::Restore),
+        ] {
+            assert!(check_system_database(choice, &platform, &database, None).is_err());
+            assert!(check_system_database(choice, &logs, &database, None).is_ok());
+        }
+    }
 }
 
 #[test]
