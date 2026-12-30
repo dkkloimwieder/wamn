@@ -21,8 +21,16 @@ pub enum Configuration {
     /// The host and identity service read mounted key files.
     /// Control reads the environment's Kubernetes Secret through `ProjectLogins::oauth_key`.
     Local,
-    /// Use the regional wamn/oauth-token Cloud KMS key and pod identity.
-    Gcp { project: String, region: String },
+    /// Use pod identity and the regional wamn key ring.
+    Gcp(KmsLocation),
+}
+
+/// The platform supplies the location. Each service selects its own key.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KmsLocation {
+    pub project: String,
+    pub region: String,
 }
 
 /// An encryption failure with fixed operation context and a safe source.

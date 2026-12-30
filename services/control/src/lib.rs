@@ -262,17 +262,15 @@ pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow:
     )?;
     let oauth = config
         .oauth_encryption
-        .as_ref()
+        .take()
         .map(|configuration| {
-            let envelope = match configuration {
+            let kms = match configuration {
                 wamn_envelope::encryption::Configuration::Local => None,
-                wamn_envelope::encryption::Configuration::Gcp { project, region } => {
-                    Some(Arc::new(wamn_key::from_kms(project, region)?))
-                }
+                wamn_envelope::encryption::Configuration::Gcp(location) => Some(location),
             };
             control_route::oauth_authorization::Authorization::new(
                 &config.public_origin,
-                envelope,
+                kms,
                 state_key,
             )
             .map(Arc::new)

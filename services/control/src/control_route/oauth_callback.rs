@@ -23,24 +23,14 @@ pub async fn response(
     let Ok(login) = logins.options(&callback.project, &callback.env).await else {
         return page(503, "callback database unavailable");
     };
-    let local;
-    let envelope = if let Some(envelope) = oauth.shared_envelope() {
-        envelope.as_ref()
-    } else {
-        let Ok(namespace) = logins.namespace(&callback.env).await else {
-            return page(503, "callback database unavailable");
-        };
-        let Ok(key) = logins.oauth_key(&namespace).await else {
-            return page(503, "callback key unavailable");
-        };
-        local = key;
-        &local
+    let Ok(envelope) = logins.oauth_key(&callback.env, oauth.kms.as_ref()).await else {
+        return page(503, "callback key unavailable");
     };
     let Ok(database) = wamn_postgres::connect(login.clone()).await else {
         return page(503, "callback database unavailable");
     };
     let result = oauth
-        .callback(logins.system(), &login, database, envelope, callback)
+        .callback(logins.system(), &login, database, &envelope, callback)
         .await;
     match result {
         Ok(()) => page(200, "Authorization succeeded. You can close this page."),

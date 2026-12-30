@@ -206,16 +206,9 @@ impl ControlRoutes<'_> {
                 }),
                 Outcome::Authorize(row) => {
                     let oauth = self.oauth()?;
-                    let local;
-                    let envelope = if let Some(envelope) = oauth.shared_envelope() {
-                        envelope
-                    } else {
-                        let namespace = self.logins.namespace(env).await?;
-                        local = self.logins.oauth_key(&namespace).await?;
-                        &local
-                    };
+                    let envelope = self.credential_envelope(env).await?;
                     let authorization = oauth
-                        .prepare_authorization(envelope, &row, &target.project, env)
+                        .prepare_authorization(&envelope, &row, &target.project, env)
                         .await
                         .map_err(|error| Refusal::Failed(error.into()))?;
                     let mut project = begin_project_write(&mut client, self.org, env).await?;
@@ -299,14 +292,9 @@ impl ControlRoutes<'_> {
             })
         };
         let oauth = self.oauth.ok_or_else(unavailable)?;
-        if let Some(envelope) = oauth.shared_envelope() {
-            return Ok(Arc::clone(envelope));
-        }
-        let namespace = self.logins.namespace(env).await?;
         self.logins
-            .oauth_key(&namespace)
+            .oauth_key(env, oauth.kms.as_ref())
             .await
-            .map(Arc::new)
             .map_err(|error| {
                 tracing::warn!(%error, %env, "environment credential key unavailable");
                 unavailable()

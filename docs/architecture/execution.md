@@ -1187,6 +1187,10 @@ An envelope key protects that data key.
 Local wrapping authenticates the fixed JSON context `["data-key-wrap"]`.
 The host reads its provider from the `oauth_encryption` field in its settings file.
 Use `gcp` for Cloud KMS or `local` for a key file.
+For Cloud KMS, the host reads `oauth_key_name` from its settings.
+The name is the environment namespace, `<org>--<env>`, in the `wamn` key ring.
+Control selects the same key for each connection in that environment.
+For local encryption, control reads the Secret that the host mounts in that environment.
 The [environment chart](../../deploy/charts/env/templates/host.yaml) writes that field to the host settings file.
 Each host retains at most 1024 unwrapped keys and evicts the least recently used key.
 The cache identity includes both `key_id` and `wrapped_key`.

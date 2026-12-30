@@ -165,22 +165,22 @@ The owner supplies these external cloud inputs.
 
    Set the Cloud KMS project and region to the values in `identity.oauthEncryption`.
    Enable the Cloud KMS API in that project.
-   If the `wamn` key ring or the `oauth-token` key is missing, create the missing resource.
+   Create the `wamn` key ring and the `platform` key if they do not exist.
 
    ```bash
    KMS_PROJECT=wamn-dev
    KMS_REGION=us-central1
    gcloud services enable cloudkms.googleapis.com --project "$KMS_PROJECT"
    gcloud kms keyrings create wamn --project "$KMS_PROJECT" --location "$KMS_REGION"
-   gcloud kms keys create oauth-token --project "$KMS_PROJECT" --location "$KMS_REGION" \
+   gcloud kms keys create platform --project "$KMS_PROJECT" --location "$KMS_REGION" \
      --keyring wamn --purpose encryption
    ```
 
-   Grant identity access to encrypt and decrypt before you deploy the platform.
-   Control saves and reads credentials and OAuth state. The host reads credentials and refreshes tokens. Identity saves and reads signing keys.
+   Grant only identity access to the `platform` key before you deploy the platform.
+   Identity uses this key for session signing keys and NATS signing keys.
 
    ```bash
-   gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
+   gcloud kms keys add-iam-policy-binding platform --project "$KMS_PROJECT" \
      --location "$KMS_REGION" --keyring wamn --member "$POOL/platform/sa/identity" \
      --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
    ```
@@ -193,14 +193,20 @@ The owner supplies these external cloud inputs.
    ENV_NAMESPACE="$ORG--$ENV"
    ```
 
-   Under owner block D, the agent ran this command to grant Cloud KMS access to control.
-   If you apply the grant as the owner, omit the agent account flag (`--account`).
-   In the agent shell, set `NUMBER`, `POOL`, `KMS_PROJECT`, and `KMS_REGION` to the values above before you apply the grant.
+   Under owner block D, the agent granted control access to the old `oauth-token` key.
+   For each environment, create a key with the environment namespace as its name.
+   Grant access only to the org control account and the host account in that environment.
+   Control encrypts connection credentials, OAuth tokens and authorization verifiers.
+   The host reads credentials and refreshes tokens.
 
    ```bash
-   gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
-     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+   gcloud kms keys create "$ENV_NAMESPACE" --project "$KMS_PROJECT" --location "$KMS_REGION" \
+     --keyring wamn --purpose encryption
+   gcloud kms keys add-iam-policy-binding "$ENV_NAMESPACE" --project "$KMS_PROJECT" \
      --location "$KMS_REGION" --keyring wamn --member "$POOL/$ORG/sa/wamn-control-$ORG" \
+     --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
+   gcloud kms keys add-iam-policy-binding "$ENV_NAMESPACE" --project "$KMS_PROJECT" \
+     --location "$KMS_REGION" --keyring wamn --member "$POOL/$ENV_NAMESPACE/sa/wamn-host-$ENV_NAMESPACE" \
      --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
    ```
 
@@ -219,14 +225,6 @@ The owner supplies these external cloud inputs.
    On 2026-12-06, temporary pods in `dkk--prod` (`wamn-env`, `app.kubernetes.io/component=wamn-worker`) and `dkk` (`wamn-control-dkk`, `app.kubernetes.io/name=c-dkk`) used metadata server tokens to read `https://us-central1-docker.pkg.dev/v2/wamn-dev/wamn/wamn/packages/manifests/<digest>` and received HTTP 200.
    Both used `curlimages/curl` by digest at the `restricted` Pod Security level, and the `dkk` readiness probe always failed to keep Service traffic away.
    Repeat with the same pod configuration under existing RBAC and policies, then delete both pods as in the original test.
-
-   Before the host first uses the key, grant it Cloud KMS access.
-
-   ```bash
-   gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
-     --location "$KMS_REGION" --keyring wamn --member "$POOL/$ENV_NAMESPACE/sa/wamn-host-$ENV_NAMESPACE" \
-     --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
-   ```
 
    For another target, use its configured repositories and buckets.
    These direct grants need no Google service account or `iam.gke.io` annotation.
@@ -314,7 +312,7 @@ The teardown keeps these project resources. Set them up once.
   The edge still returns HTTP 200 for `https://dkk.wamn.dev/` and both asset files.
 - The Google service accounts `wamn-edge` and `wamn-blob`. The display name of `wamn-blob` is `wamn host blob store`.
   The charts and deployment docs show no consumer for either Google service account.
-- The `wamn` KMS key ring and its keys `oauth-token` and `etcd`. See owner input 4 for `oauth-token` use. The charts name no consumer for `etcd`.
+- The `wamn` KMS key ring and its keys `oauth-token` and `etcd`. The recorded grants for `oauth-token` predate the separate keys in owner input 4. The charts name no consumer for `etcd`.
 - The cost guard `wamn-guard` acts once when a budget message crosses a threshold. At 50 percent it only logs, at 90 percent it sets every pool to 0 nodes, and at 100 percent it unlinks billing. It keeps the last threshold of the month in `gs://wamn-dev-tofu-state/guard/state.json`. The first message of a new month resets it.
 - The Artifact Registry repository configured by the target holds platform images and product artifacts.
   The layout is `<registry>/wamn/{packages,components}`.
@@ -1072,7 +1070,7 @@ After the CLI fix, the agent used the same file to create `dkk/prod` with `prod:
 The owner runs step 1. The agent runs steps 2 through 7.
 
 1. Grant registry read access to `<org>` and `<org>--<env>`. [Owner input 4](#1-owner-inputs)
-2. Set `ORG` to the org name. Grant Cloud KMS access to `<org>/wamn-control-<org>`. [Owner input 4](#1-owner-inputs)
+2. Set `ORG` and `ENV`. Create the environment key and grant control and the environment host access to it. [Owner input 4](#1-owner-inputs)
    Set `EDGE_ADDRESS` to the reserved `wamn-edge` address. [Edge setup commands](#set-up-the-edge-address-and-certificate)
    The certificate and map entry for `*.wamn.dev` cover only one label before `wamn.dev`.
    Both `mgmt.<org>.wamn.dev` and `<env>.<org>.wamn.dev` need the org wildcard `*.<org>.wamn.dev`.
