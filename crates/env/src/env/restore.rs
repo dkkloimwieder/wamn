@@ -206,37 +206,35 @@ fn plan(
         to.is_none_or(|time| time <= now),
         "The recovery target is in the future. Current time is {now}."
     );
-    archive_start(cluster, current).context("invalid project archive name")?;
-    let mut source = current;
-    let windows: BTreeMap<String, Window>;
-    if let Some(status) = status {
-        windows = recovery_windows(status)?;
-        let mut earliest = None;
-        let mut best = None;
-        for (archive, window) in &windows {
-            let Some(start) = archive_start(cluster, archive) else {
-                continue;
-            };
-            if let Some(first) = window.first_recoverability_point {
-                earliest = Some(first.min(earliest.unwrap_or(first)));
-                if to.is_some() && window.covers(to) && best.is_none_or(|prev| start > prev) {
-                    best = Some(start);
-                    source = archive;
-                }
+    let current_start = archive_start(cluster, current).context("invalid project archive name")?;
+    let windows = status.map(recovery_windows).transpose()?;
+    let (source, start) = if let Some(target) = to {
+        windows
+            .iter()
+            .flat_map(BTreeMap::keys)
+            .filter_map(|name| Some((name.as_str(), archive_start(cluster, name)?)))
+            .chain([(current, current_start)])
+            .filter(|(_, start)| *start <= target.naive_utc())
+            .max_by_key(|(_, start)| *start)
+            .context("No known archive started at or before the recovery target.")?
+    } else {
+        (current, current_start)
+    };
+    if let Some(windows) = &windows {
+        let window = windows.get(source);
+        if !window.is_some_and(|window| window.covers(to)) {
+            if to.is_none() {
+                anyhow::bail!("The current archive has no successful base backup.");
             }
-        }
-        if to.is_some() {
-            let earliest =
-                earliest.context("No recoverable base backup exists for this project.")?;
-            ensure!(
-                best.is_some(),
-                "The earliest possible recovery time is {earliest}."
-            );
-        } else {
-            ensure!(
-                windows.get(current).is_some_and(|window| window.covers(to)),
-                "The current archive has no successful base backup."
-            );
+            let description = if source == cluster {
+                format!("{source} is the first archive.")
+            } else {
+                format!("Archive {source} started at {}.", start.and_utc())
+            };
+            if let Some(first) = window.and_then(|window| window.first_recoverability_point) {
+                anyhow::bail!("{description} The first possible recovery time is {first}.");
+            }
+            anyhow::bail!("{description} No base backup exists yet.");
         }
     }
     Ok(Restoring {
@@ -555,6 +553,10 @@ pub(super) async fn run(
         }
     }
     let mut messages = finish(platform, lock, triple, &connection.to_json()?, &excluded).await?;
+    messages.push(
+        "Check service tokens and connection credentials revoked or removed after the recovery time."
+            .to_owned(),
+    );
     for other in missing {
         messages.push(format!(
             "Missing database Cluster. Run wamn env restore {org}/{env} --project {other}."
@@ -773,7 +775,9 @@ mod tests {
         for (target, expected) in [
             (Some(9), None),
             (Some(10), Some("db")),
-            (Some(49), Some(earlier)),
+            (Some(39), Some(earlier)),
+            (Some(40), None),
+            (Some(49), None),
             (Some(50), Some(current)),
             (Some(101), None),
             (None, Some(current)),
@@ -788,6 +792,29 @@ mod tests {
             }
         }
         assert!(plan("db", earlier, None, None, status(), now).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn current_archive_without_a_window_prevents_fallback() {
+        let current = "db-r19700101t000040000001";
+        let now = DateTime::from_timestamp(100, 0).unwrap();
+        let target = DateTime::from_timestamp(40, 2_000).unwrap();
+        let status = json!({"serverRecoveryWindow": {
+            "db": {"firstRecoverabilityPoint": DateTime::from_timestamp(10, 0).unwrap()}
+        }});
+        assert!(plan("db", current, None, Some(target), Some(status), now).is_err());
+    }
+
+    #[test]
+    fn lost_store_requires_a_target_at_or_after_the_saved_start() -> anyhow::Result<()> {
+        let current = "db-r19700101t000040000001";
+        let now = DateTime::from_timestamp(100, 0).unwrap();
+        let before = DateTime::from_timestamp(40, 999).unwrap();
+        let start = DateTime::from_timestamp(40, 1_000).unwrap();
+        assert!(plan("db", current, None, Some(before), None, now).is_err());
+        let state = plan("db", current, None, Some(start), None, now)?;
+        assert_eq!(state.source.archive, current);
         Ok(())
     }
 
