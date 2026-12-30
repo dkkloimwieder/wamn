@@ -11,6 +11,10 @@
     | toJson -}}
 {{- end -}}
 
+{{- define "project.objectStore" -}}
+{{- printf "%s-store" . -}}
+{{- end -}}
+
 {{- define "project.operatorPolicy" -}}
 {{- printf "%s-allow-cnpg-operator" . -}}
 {{- end -}}
@@ -26,7 +30,8 @@
   (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $meta) .release.Namespace)) -}}
   {{- fail (printf "%s does not belong to Helm release %s/%s" $name .release.Namespace .release.Name) -}}
 {{- end -}}
-{{- if and (eq $object.kind "Cluster") (ne (dig "spec" "bootstrap" "initdb" "database" "" $object) .database) -}}
+{{- $database := dig "annotations" "wamn.dev/database" "" $meta -}}
+{{- if and (eq $object.kind "Cluster") (ne $database .database) -}}
   {{- fail (printf "Cluster %s does not belong to database %s" $meta.name .database) -}}
 {{- end -}}
 {{- /* Keep the live spec. The UID and resource version make the apply conditional on the same object. */ -}}

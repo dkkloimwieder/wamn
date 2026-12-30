@@ -119,10 +119,14 @@ pub async fn status(args: StatusArgs) -> anyhow::Result<()> {
     let host = ControlHost::from_env(None)?;
     let mut statuses = Vec::with_capacity(projects.len());
     let mut failed = false;
+    let mut backup_problem = false;
     for project in projects {
         let selection = json!({"project":project,"env":document.env});
         match host.call("env.status", &selection).await {
-            Ok(status) => statuses.push(json!({"project":project,"status":status})),
+            Ok(status) => {
+                backup_problem |= !status["backup"]["problem"].is_null();
+                statuses.push(json!({"project":project,"status":status}));
+            }
             Err(error) => {
                 failed = true;
                 statuses.push(json!({"project":project,"error":format!("{error:#}")}));
@@ -131,5 +135,6 @@ pub async fn status(args: StatusArgs) -> anyhow::Result<()> {
     }
     println!("{}", serde_json::to_string_pretty(&statuses)?);
     anyhow::ensure!(!failed, "could not read status for every selected project");
+    anyhow::ensure!(!backup_problem, "project database backup problem");
     Ok(())
 }

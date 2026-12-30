@@ -224,9 +224,7 @@ impl Watches {
         let triple = &env.triple;
         let cluster_name = active_project_cluster(&org.cluster, triple).await?;
         let cluster = self.clusters.get(&cluster_name).await?;
-        let database_name = cluster.data["spec"]["bootstrap"]["initdb"]["database"]
-            .as_str()
-            .context("the project Cluster does not name its database")?;
+        let database_name = wamn_kubernetes::deployment_components::project_database(&cluster)?;
         let host_name = name::host_deployment_name(&name::env_host_name(&triple.org, &triple.env));
         let (database, host) = tokio::try_join!(
             self.databases.get(database_name),

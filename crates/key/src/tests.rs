@@ -106,9 +106,16 @@ async fn wrong_envelope_key_and_tampered_columns_refuse() {
 
 #[tokio::test]
 async fn kms_rest_wraps_and_unwraps_with_bearer_and_preserves_the_version() {
+    for key in [PLATFORM_KEY, "acme--dev", "acme--prod"] {
+        kms_round_trip(key).await;
+    }
+}
+
+async fn kms_round_trip(key: &str) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let name = "projects/test/locations/us-central1/keyRings/wamn/cryptoKeys/oauth-token";
+    let name = format!("projects/test/locations/us-central1/keyRings/wamn/cryptoKeys/{key}");
+    let version_name = format!("{name}/cryptoKeyVersions/7");
     let server = tokio::spawn(async move {
         let mut data_key = String::new();
         for operation in ["encrypt", "decrypt"] {
@@ -132,12 +139,12 @@ async fn kms_rest_wraps_and_unwraps_with_bearer_and_preserves_the_version() {
             stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).as_bytes()).await.unwrap();
         }
     });
-    let mut kms = kms("test", "us-central1").unwrap();
+    let mut kms = kms("test", "us-central1", key).unwrap();
     kms.endpoint = format!("http://{address}/v1");
     let token = "fixture-pod-token";
     let data_key = [7; 32];
     let (version, wrapped) = kms.wrap(&data_key, token).await.unwrap();
-    assert_eq!(version, format!("{name}/cryptoKeyVersions/7"));
+    assert_eq!(version, version_name);
     assert_eq!(
         kms.unwrap(&wrapped, token).await.unwrap().as_slice(),
         data_key
@@ -181,12 +188,20 @@ fn gcp_configuration_selects_the_regional_kms_key() {
     let configuration: Configuration =
         serde_json::from_str(r#"{"provider":"gcp","project":"test","region":"us-central1"}"#)
             .unwrap();
-    let Configuration::Gcp { project, region } = configuration else {
+    let Configuration::Gcp(location) = configuration else {
         panic!("KMS configuration required")
     };
-    let kms = kms(&project, &region).unwrap();
+    let kms = kms(&location.project, &location.region, PLATFORM_KEY).unwrap();
     assert_eq!(
         kms.name,
-        "projects/test/locations/us-central1/keyRings/wamn/cryptoKeys/oauth-token"
+        "projects/test/locations/us-central1/keyRings/wamn/cryptoKeys/platform"
     );
+}
+
+#[test]
+fn kms_refuses_invalid_key_names() {
+    for key in ["", "a/b", "a:b", &"a".repeat(64)] {
+        assert!(from_kms("test", "us-central1", key).is_err());
+    }
+    assert!(from_kms("test", "us-central1", &"a".repeat(63)).is_ok());
 }

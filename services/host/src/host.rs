@@ -193,6 +193,7 @@ struct Settings {
     insecure_registry: bool,
     object_store_origin: Option<String>,
     oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
+    oauth_key_name: Option<String>,
     database_credential_root: PathBuf,
     projects: BTreeMap<wamn_registry::ProjectId, wamn_postgres::HostProject>,
 }
@@ -712,8 +713,19 @@ async fn plugins(
             wamn_envelope::encryption::Configuration::Local => {
                 wamn_key::from_file(Path::new(OAUTH_KEY))
             }
-            wamn_envelope::encryption::Configuration::Gcp { project, region } => {
-                wamn_key::from_kms(project, region)
+            wamn_envelope::encryption::Configuration::Gcp(location) => {
+                let expected = wamn_registry::name::env_key(&settings.org, &settings.env);
+                let key = settings
+                    .oauth_key_name
+                    .as_deref()
+                    .filter(|key| *key == expected)
+                    .ok_or_else(|| {
+                        wamn_envelope::encryption::Error::new(
+                            "open",
+                            "invalid environment KMS key name",
+                        )
+                    })?;
+                wamn_key::from_kms(&location.project, &location.region, key)
             }
         })
         .transpose()?

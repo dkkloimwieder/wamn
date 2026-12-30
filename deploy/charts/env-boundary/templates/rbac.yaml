@@ -14,6 +14,10 @@ subjects:
 {{- $manage := list "get" "list" "watch" "create" "update" "patch" "delete" | toJson }}
 apiVersion: v1
 kind: ServiceAccount
+metadata: {name: {{ required "Set databaseAccount." .Values.databaseAccount }}, namespace: {{ $namespace | quote }}}
+---
+apiVersion: v1
+kind: ServiceAccount
 metadata: {name: {{ $worker | quote }}, namespace: {{ $namespace | quote }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -24,6 +28,7 @@ rules:
   - {apiGroups: [""], resources: [secrets], resourceNames: {{ required "Set natsUserSecrets." .Values.natsUserSecrets | toJson }}, verbs: [patch]}
   - {apiGroups: [""], resources: [configmaps, services, serviceaccounts], verbs: {{ $manage }}}
   - {apiGroups: [""], resources: [pods], verbs: [get, list, watch, delete]}
+  - {apiGroups: [""], resources: [persistentvolumeclaims], verbs: [list]}
   - {apiGroups: [""], resources: [events, pods/log], verbs: [get, list, watch]}
   - {apiGroups: [apps], resources: [deployments, replicasets, statefulsets], verbs: {{ $manage }}}
   - {apiGroups: [batch], resources: [jobs], verbs: {{ $manage }}}
@@ -61,6 +66,8 @@ rules:
   - {apiGroups: [""], resources: [pods/log], verbs: [get]}
   - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
   - {apiGroups: [apps], resources: [deployments], verbs: [get, list, watch]}
+  - {apiGroups: [postgresql.cnpg.io], resources: [clusters], verbs: [get]}
+  - {apiGroups: [barmancloud.cnpg.io], resources: [objectstores], verbs: [get]}
   - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddaemonsets], verbs: [get, list, watch]}
 ---
 {{ include "wamn-env-boundary.roleBinding" (dict "name" "wamn-control-operations" "namespace" $namespace "account" .Values.controlAccount "accountNamespace" .Values.org) }}

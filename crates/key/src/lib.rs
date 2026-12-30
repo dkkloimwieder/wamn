@@ -27,12 +27,17 @@ enum Backend {
     Kms(Kms),
 }
 
+/// Identity protects session and NATS signing keys with this key.
+pub const PLATFORM_KEY: &str = "platform";
+
 /// Open the regional Cloud KMS envelope key with pod identity.
 ///
 /// # Errors
-/// Returns an error if the project or region is invalid or a client cannot start.
-pub fn from_kms(project: &str, region: &str) -> Result<Envelope, Error> {
-    Ok(Envelope::new(Box::new(Backend::Kms(kms(project, region)?))))
+/// Returns an error if the project, region or key name is invalid or a client cannot start.
+pub fn from_kms(project: &str, region: &str, key: &str) -> Result<Envelope, Error> {
+    Ok(Envelope::new(Box::new(Backend::Kms(kms(
+        project, region, key,
+    )?))))
 }
 
 /// Open a local key shared by all hosts of one target.
@@ -47,14 +52,19 @@ pub fn from_secret(key: &[u8]) -> Result<Envelope, Error> {
     Ok(Envelope::new(Box::new(Backend::File(local_key(key)))))
 }
 
-fn kms(project: &str, region: &str) -> Result<Kms, Error> {
-    if ![project, region].iter().all(|value| {
-        !value.is_empty()
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    }) {
-        return Err(Error::new("open", "invalid KMS project or region"));
+fn kms(project: &str, region: &str, key: &str) -> Result<Kms, Error> {
+    if key.len() > 63
+        || ![project, region, key].iter().all(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err(Error::new(
+            "open",
+            "invalid KMS project, region or key name",
+        ));
     }
     let metadata =
         Metadata::shared().map_err(|_| Error::new("open", "pod identity client unavailable"))?;
@@ -62,7 +72,7 @@ fn kms(project: &str, region: &str) -> Result<Kms, Error> {
         client: HttpClient::shared().map_err(|_| Error::new("open", "KMS client unavailable"))?,
         metadata,
         endpoint: "https://cloudkms.googleapis.com/v1".into(),
-        name: format!("projects/{project}/locations/{region}/keyRings/wamn/cryptoKeys/oauth-token"),
+        name: format!("projects/{project}/locations/{region}/keyRings/wamn/cryptoKeys/{key}"),
     })
 }
 

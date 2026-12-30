@@ -43,6 +43,12 @@ spec:
             - provision-system
             - --platform-domain
             - {{ required "Set platformDomain to the platform email domain." .Values.platformDomain | quote }}
+            {{- with .Values.systemDatabase }}
+            {{- if .recovery }}
+            - --recovery-archive
+            - {{ required "Set systemDatabase.archive for recovery." .archive | quote }}
+            {{- end }}
+            {{- end }}
           volumeMounts:
             - {name: configuration, mountPath: /etc/wamn/system-sql, readOnly: true}
             - {name: database, mountPath: {{ $system.credentialRoot | quote }}, readOnly: true}

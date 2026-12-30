@@ -58,6 +58,7 @@ use wamn_package::registered_operation::RegisteredOperation;
 use wamn_registry::{OrgId, Triple, name};
 
 pub(crate) mod activity;
+pub(crate) mod backup;
 pub(crate) mod capture;
 pub(crate) mod cluster;
 pub(crate) use cluster::{Cluster, Observed, exec, run};
@@ -201,6 +202,7 @@ pub(super) use journey;
 const CAPACITY: usize = 4;
 pub(crate) const ENV: &str = "dev";
 const PROJECT: &str = "fixture";
+pub(super) const DEFAULT_CALLER_SECONDS: u64 = 900;
 /// The role of the API service that calls the fixture routes.
 pub(super) const CALLER_ROLE: &str = "route-caller";
 /// How long CloudNativePG takes to apply the observer's pg_hba line.
@@ -213,7 +215,7 @@ const FIELD_MANAGER: &str = "wamn-journey-observer";
 static RUNNING: Mutex<usize> = Mutex::new(0);
 static FREED: Condvar = Condvar::new();
 
-async fn load_cluster() -> anyhow::Result<Cluster> {
+pub(super) async fn load_cluster() -> anyhow::Result<Cluster> {
     Cluster::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).await
 }
 
@@ -283,6 +285,20 @@ impl Org {
 
     pub async fn token(&self) -> anyhow::Result<String> {
         self.session.token(300).await
+    }
+
+    pub async fn sign_in(&self, email: &str, password: &SecretString) -> anyhow::Result<()> {
+        let (identity, base, _forward) =
+            host::identity_client(&self.cluster.client, "password").await?;
+        let session = password_session(&identity, &base, &self.name, email, password).await?;
+        *self.session.credentials.lock().await = session;
+        Ok(())
+    }
+
+    /// Exercise the saved session even if its access token has time left.
+    pub async fn renewal_status(&self) -> anyhow::Result<StatusCode> {
+        let mut credentials = self.session.credentials.lock().await;
+        self.session.renew(&mut credentials).await
     }
 
     /// Provision an env through the operator command.
@@ -455,18 +471,30 @@ impl App {
     /// Create an org and environment, and deploy `source` as application `app`.
     pub async fn prepare(source: &Path, app: &str) -> anyhow::Result<Self> {
         let env = Org::create().await?.apply(app).await?;
-        Self::deploy(env, source, app).await
+        Self::deploy(env, source, app, DEFAULT_CALLER_SECONDS).await
     }
 
     /// Deploy a fixture with fresh grant reads for tests that change grants between calls.
     pub async fn prepare_without_grant_cache(source: &Path, app: &str) -> anyhow::Result<Self> {
         let env = Org::create().await?.apply_without_grant_cache(app).await?;
-        Self::deploy(env, source, app).await
+        Self::deploy(env, source, app, DEFAULT_CALLER_SECONDS).await
     }
 
-    async fn deploy(env: Env, source: &Path, app: &str) -> anyhow::Result<Self> {
+    pub(super) async fn deploy(
+        env: Env,
+        source: &Path,
+        app: &str,
+        lifetime_seconds: u64,
+    ) -> anyhow::Result<Self> {
         env.deploy(source, app).await?;
-        let (caller, bearer) = prepare_caller(&env.org, &env.triple, &env.file, source).await?;
+        let (caller, bearer) = prepare_caller_with_lifetime(
+            &env.org,
+            &env.triple,
+            &env.file,
+            source,
+            lifetime_seconds,
+        )
+        .await?;
         let routes = Routes::for_app(&env, app, bearer)?;
         Ok(Self {
             routes,
@@ -507,8 +535,26 @@ pub(super) async fn prepare_caller(
     env_file: &Path,
     source: &Path,
 ) -> anyhow::Result<(PrincipalId, String)> {
+    prepare_caller_with_lifetime(org, triple, env_file, source, DEFAULT_CALLER_SECONDS).await
+}
+
+async fn prepare_caller_with_lifetime(
+    org: &Org,
+    triple: &Triple,
+    env_file: &Path,
+    source: &Path,
+    lifetime_seconds: u64,
+) -> anyhow::Result<(PrincipalId, String)> {
     prepare_caller_role(org, triple, env_file, source).await?;
-    request::caller(org, triple, env_file, triple.env.as_str(), "Route fixture").await
+    request::caller(
+        org,
+        triple,
+        env_file,
+        triple.env.as_str(),
+        "Route fixture",
+        lifetime_seconds,
+    )
+    .await
 }
 
 pub(super) async fn prepare_caller_role(
@@ -642,11 +688,8 @@ pub async fn observe_project_cluster(
         .get(name)
         .await
         .with_context(|| format!("read Cluster {namespace}/{name}"))?;
+    let database = wamn_kubernetes::deployment_components::project_database(&project)?.to_owned();
     let spec = &mut project.data["spec"];
-    let database = spec["bootstrap"]["initdb"]["database"]
-        .as_str()
-        .context("the project Cluster has no initdb database")?
-        .to_owned();
     let server_ca_secret = spec["certificates"]["serverCASecret"]
         .as_str()
         .context("the project Cluster has no server CA Secret")?
@@ -1178,27 +1221,29 @@ impl OwnerSession {
         )
         .context("system time in seconds exceeds the session timestamp range")?;
         if credentials.expires_at.saturating_sub(now) < minimum_seconds {
-            *credentials = renew_owner(&self.client, &self.audience, &credentials.renewal_token)
+            let status = self
+                .renew(&mut credentials)
                 .await
                 .context("renew the journey owner session")?;
+            ensure!(status == StatusCode::OK, "session answered {status}");
         }
         Ok(credentials.access_token.clone())
     }
-}
 
-async fn renew_owner(
-    client: &kube::Client,
-    audience: &str,
-    renewal_token: &str,
-) -> anyhow::Result<SessionResponse> {
-    let (identity, base, _forward) = host::identity_client(client, "password").await?;
-    let response = identity
-        .send(json_request(
-            Request::post(format!("{base}{PASSWORD_RENEW_PATH}")),
-            &json!({"renewal_token": renewal_token, "aud": audience}),
-        )?)
-        .await?;
-    read_session(response).await
+    async fn renew(&self, credentials: &mut SessionResponse) -> anyhow::Result<StatusCode> {
+        let (identity, base, _forward) = host::identity_client(&self.client, "password").await?;
+        let response = identity
+            .send(json_request(
+                Request::post(format!("{base}{PASSWORD_RENEW_PATH}")),
+                &json!({"renewal_token": credentials.renewal_token, "aud": self.audience}),
+            )?)
+            .await?;
+        let status = response.status;
+        if status == StatusCode::OK {
+            *credentials = read_session(response).await?;
+        }
+        Ok(status)
+    }
 }
 
 /// Enroll a password and open a session for the org audience.
@@ -1230,13 +1275,24 @@ async fn session_with_password(
         .await?;
     let status = enrolled.status;
     ensure!(status == StatusCode::NO_CONTENT, "enroll answered {status}");
+    let session = password_session(&identity, &base, org, email, &password).await?;
+    Ok((session, password))
+}
+
+async fn password_session(
+    identity: &HttpsClient,
+    base: &str,
+    org: &OrgId,
+    email: &str,
+    password: &SecretString,
+) -> anyhow::Result<SessionResponse> {
     let session = identity
         .send(json_request(
             Request::post(format!("{base}{PASSWORD_SESSION_PATH}")),
             &json!({"email": email, "password": password.expose_secret(), "aud": name::org_audience(org)}),
         )?)
         .await?;
-    Ok((read_session(session).await?, password))
+    read_session(session).await
 }
 
 async fn read_session(response: HttpsResponse) -> anyhow::Result<SessionResponse> {

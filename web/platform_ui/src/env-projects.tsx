@@ -20,6 +20,11 @@ import type { ScreenProps } from "./shell";
 type EnvProject = EnvironmentDocument["projects"][number];
 type Client = NonNullable<EnvProject["apps"][string]["client"]>;
 
+function backupChoice(backup: EnvProject["database"]["backup"]) {
+  if (!backup) return "Default";
+  return backup.enabled === false ? "Off" : "On";
+}
+
 function ProjectForm(props: {
   entry?: EnvProject;
   choices: readonly string[];
@@ -27,14 +32,16 @@ function ProjectForm(props: {
   onCancel: () => void;
 }) {
   const entry = untrack(() => props.entry);
+  const backup = entry?.database.backup;
   const defaults = {
     name: entry?.name ?? "",
     instances: entry?.database.instances,
     storage: entry?.database.storage ?? "",
     cpu: entry?.database.cpu ?? "",
     memory: entry?.database.memory ?? "",
-    cadence: entry?.database.backup?.cadence ?? "",
-    retention: entry?.database.backup?.retention ?? "",
+    backup: backupChoice(backup),
+    cadence: backup?.cadence ?? "",
+    retention: backup?.retention ?? "",
     apps: Object.entries(entry?.apps ?? {}).map(([name, { client }]) => ({
       id: name,
       name,
@@ -55,9 +62,6 @@ function ProjectForm(props: {
       if (![input.storage, input.cpu, input.memory].every((quantity) => quantity.trim())) {
         return { form: "Enter storage, CPU, and memory." };
       }
-      if (!!input.cadence.trim() !== !!input.retention.trim()) {
-        return { form: "Enter both backup cadence and backup retention, or leave both blank." };
-      }
       const apps = input.apps.map(({ name }) => name.trim());
       if (!apps.every(Boolean) || apps.length !== new Set(apps).size) {
         return { form: "Enter a different name for each application." };
@@ -77,7 +81,24 @@ function ProjectForm(props: {
       return { rows: { apps: rows } };
     },
     onSubmit: async (input) => {
-      const cadence = input.cadence.trim();
+      const database = {
+        ...entry?.database,
+        instances: input.instances!,
+        storage: input.storage.trim(),
+        cpu: input.cpu.trim(),
+        memory: input.memory.trim(),
+      };
+      if (input.backup === "Default") {
+        delete database.backup;
+      } else {
+        const cadence = input.cadence.trim();
+        const retention = input.retention.trim();
+        database.backup = {
+          enabled: input.backup === "On",
+          ...(cadence && { cadence }),
+          ...(retention && { retention }),
+        };
+      }
       const apps = Object.fromEntries(
         input.apps.map((app) => {
           const name = app.name.trim();
@@ -89,19 +110,7 @@ function ProjectForm(props: {
           return [name, selection];
         }),
       );
-      props.onSave({
-        ...entry,
-        name: input.name,
-        database: {
-          instances: input.instances!,
-          storage: input.storage.trim(),
-          ...(entry?.database.storage_class ? { storage_class: entry.database.storage_class } : {}),
-          cpu: input.cpu.trim(),
-          memory: input.memory.trim(),
-          ...(cadence ? { backup: { cadence, retention: input.retention.trim() } } : {}),
-        },
-        apps,
-      });
+      props.onSave({ ...entry, name: input.name, database, apps });
       return { ok: true };
     },
   });
@@ -116,7 +125,7 @@ function ProjectForm(props: {
             layout: {
               fieldColumns: [
                 ["name", "instances", "storage", "cpu"],
-                ["memory", "cadence", "retention"],
+                ["memory", "backup", "cadence", "retention"],
               ],
             },
             fields: [
@@ -125,6 +134,12 @@ function ProjectForm(props: {
               { field: "storage", label: "Storage", control: "text" },
               { field: "cpu", label: "CPU", control: "text" },
               { field: "memory", label: "Memory", control: "text" },
+              {
+                field: "backup",
+                label: "Backups",
+                control: "select",
+                help: "By default, backups are on in production when the platform has a backup destination.",
+              },
               { field: "cadence", label: "Backup cadence", control: "text" },
               { field: "retention", label: "Backup retention", control: "text" },
               {
@@ -145,8 +160,13 @@ function ProjectForm(props: {
         messages={{ addRow: "Add application", removeRow: "Remove application" }}
         bindings={{
           form,
-          choices: { name: () => props.choices.map((name) => ({ value: name, label: name })) },
-          disabled: (field) => field === "name" && !!entry,
+          choices: {
+            name: () => props.choices.map((name) => ({ value: name, label: name })),
+            backup: () => (["Default", "On", "Off"] as const).map((value) => ({ value, label: value })),
+          },
+          disabled: (field) =>
+            (field === "name" && !!entry) ||
+            ((field === "cadence" || field === "retention") && values().backup === "Default"),
           repeated: {
             apps: {
               rowKey: (row) => row.id,
@@ -323,6 +343,12 @@ export function EnvironmentProjects(props: {
             { id: "storage", size: 85, header: "Storage", accessorFn: (entry) => entry.database.storage },
             { id: "cpu", size: 60, header: "CPU", accessorFn: (entry) => entry.database.cpu },
             { id: "memory", size: 80, header: "Memory", accessorFn: (entry) => entry.database.memory },
+            {
+              id: "backup",
+              size: 85,
+              header: "Backups",
+              accessorFn: (entry) => backupChoice(entry.database.backup),
+            },
             {
               id: "cadence",
               size: 130,

@@ -587,6 +587,7 @@ pub(super) async fn update_capture(
     let mut applied = env_sql_effects::require_project_applied(system, triple).await?;
     let apps = env_sql_effects::app_names(system, triple).await?;
     let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;
+    let paused = paused || applied.restoring.is_some();
     let deploying = publication.is_some();
     if let Some(selection) = publication {
         applied.schemas = selection.schemas;

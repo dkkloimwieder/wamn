@@ -129,12 +129,33 @@ pub struct Database {
 
 /// Base backup schedule and recovery window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Backup {
-    #[schemars(regex(pattern = r"\S"))]
+    pub enabled: bool,
+    #[schemars(regex(pattern = r"^\s*\S+(\s+\S+){5}\s*$"))]
     pub cadence: String,
     #[schemars(regex(pattern = r"^[1-9][0-9]*[dwm]$"))]
     pub retention: String,
+}
+
+impl Default for Backup {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cadence: "0 0 2 * * *".into(),
+            retention: "14d".into(),
+        }
+    }
+}
+
+impl Backup {
+    /// Settings for a project that omits database.backup.
+    pub fn for_environment(prod: bool, has_destination: bool) -> Self {
+        Self {
+            enabled: prod && has_destination,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -329,8 +350,8 @@ impl Database {
                             && number.iter().all(u8::is_ascii_digit)
                     });
             ensure!(
-                !backup.cadence.trim().is_empty() && valid_retention,
-                "project {project}: database backup requires a cadence and a positive retention in days, weeks, or months"
+                backup.cadence.split_whitespace().count() == 6 && valid_retention,
+                "project {project}: database backup requires a six-field cadence and a positive retention in days, weeks, or months"
             );
         }
         Ok(())

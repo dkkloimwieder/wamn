@@ -170,6 +170,7 @@ impl HostRouteDelivery {
             HostOperation::EnvConfigure
             | HostOperation::EnvDocument
             | HostOperation::ProjectEnvDeactivate
+            | HostOperation::ProjectEnvRestore
             | HostOperation::EnvOperationStatus
             | HostOperation::ServicePrincipalCreate
             | HostOperation::ServicePrincipalDisable

@@ -7209,6 +7209,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "url",
  "uuid",
  "wamn-digest",
  "wamn-kubernetes-client",

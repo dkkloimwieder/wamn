@@ -57,7 +57,7 @@ use crate::journey_cluster::registry_secret;
 use crate::journey_support::PLATFORM;
 use crate::kind::{self, OBJECT_STORE_IMAGE, REGISTRY_ADDRESS, RegistryEndpoint};
 
-const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
+pub(crate) const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
 const FIELD_MANAGER: &str = "helm";
 const CRD_MANAGER: &str = "wamn-preflight";
 const PREFLIGHT_ACCOUNT: &str = "wamn-preflight";
@@ -158,11 +158,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
             address: STAND_IN_REGISTRY_ADDRESS.into(),
             port: 5000,
         };
-        (
-            endpoint,
-            kind::object_store_values([172, 18, 0, 4].into()),
-            None,
-        )
+        (endpoint, kind::storage_values([172, 18, 0, 4].into()), None)
     } else {
         let (endpoint, object_store) = kind::cluster_resources(root).await?;
         let options = kube::config::KubeConfigOptions {
@@ -219,7 +215,7 @@ async fn render(
     root: &Path,
     chart: &SelectedChart,
     endpoint: &RegistryEndpoint,
-    object_store: Value,
+    storage: serde_json::Map<String, Value>,
     api_server: &[Value],
     directory: &Path,
     tally: &mut Tally,
@@ -236,7 +232,10 @@ async fn render(
     platform_values["registryEndpoint"] = json!({
         "addressType": "IPv4", "address": endpoint.address, "port": endpoint.port,
     });
-    platform_values["objectStore"] = object_store;
+    platform_values
+        .as_object_mut()
+        .context("kind values must be a mapping")?
+        .extend(storage);
     let platform_file = directory.join("platform-kind.yaml");
     std::fs::write(&platform_file, serde_saphyr::to_string(&platform_values)?)?;
     let chart_reference = std::fs::read_to_string(chart.directory().join("chart.ref"))
@@ -252,9 +251,9 @@ async fn render(
         std::fs::File::create(&resolved_file)?,
     )?;
     let infrastructure_file = directory.join("infrastructure-resolved.json");
-    platform_install::write_chart_values(
-        ChartPhase::Infrastructure(api_server),
+    serde_json::to_writer(
         std::fs::File::create(&infrastructure_file)?,
+        &wamn_platform_install::install::infrastructure_overrides(api_server, &platform_values)?,
     )?;
     let infrastructure = template(
         directory,
@@ -489,6 +488,10 @@ async fn render(
             .context("project database sizing is absent")?,
         &postgres,
         node_roles,
+    )?;
+    wamn_env::env::chart_values::set_backup_egress(
+        &mut project_values,
+        boundary["workerSettings"].get("object_store"),
     )?;
     wamn_env::env::chart_values::set_operation_values(
         &mut project_values,

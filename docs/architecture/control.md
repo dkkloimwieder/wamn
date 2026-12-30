@@ -142,7 +142,8 @@ The platform system schema seeds integration types. Only `wamn platform deploy` 
 Deploy, rollback, status, schema, workflow, and integration administration use authenticated routes.
 They require control credentials and have no direct database fallback.
 Build, dev and eject stay local.
-Use `wamn platform deploy <values> --chart <bundle> --only infrastructure` to install or upgrade only infrastructure.
+For a [first infrastructure install](../operations/deployment.md#deployment), run `wamn platform deploy <values> --chart <bundle> --only infrastructure --system-database new`.
+To upgrade only infrastructure, omit `--system-database new`.
 Use `--only platform` to select the platform chart alone.
 If you omit `--only`, the command installs or upgrades both charts.
 The service selects the worker image.
@@ -188,6 +189,13 @@ If an apply stopped, include the project and all its applications in the next ap
 If the environment has no active project deployments with applied configuration, the route returns `projects: []`.
 If `target_id` is `NULL`, the route uses the only active target. If zero or multiple targets are active, it returns `not_found` for `target`.
 If the environment does not exist, the route returns `env_not_found` for `env`.
+
+An org admin runs `wamn env restore ORG/ENV --project PROJECT [--to TIME] [--confirm PROJECT]`.
+Use an RFC 3339 time with an offset. Omit `--to` to restore to the end of the archive.
+To replace a live database, repeat the project name with `--confirm`.
+Control checks org authority again when it records the start of `project_env.restore`.
+The CLI waits for the environment Job and prints its result.
+The project can be inactive. The Cluster can be absent.
 
 To deactivate a project in an environment, Control sends `project_env.deactivate` to the env worker.
 Their Jobs call installer-owned role and database interfaces and then the environment lifecycle owner.

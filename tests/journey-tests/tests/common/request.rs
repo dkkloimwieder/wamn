@@ -111,6 +111,7 @@ pub async fn caller(
     env_file: &Path,
     name: &str,
     display_name: &str,
+    lifetime_seconds: u64,
 ) -> anyhow::Result<(PrincipalId, String)> {
     let scratch = tempfile::tempdir()?;
     let secret = scratch.path().join("caller.json");
@@ -121,7 +122,11 @@ pub async fn caller(
         .arg(env_file)
         .args(["--name", name])
         .args(["--display-name", display_name, "--role", CALLER_ROLE])
-        .args(["--lifetime-seconds", "900", "--emit-secret"])
+        .args([
+            "--lifetime-seconds",
+            &lifetime_seconds.to_string(),
+            "--emit-secret",
+        ])
         .arg(&secret);
     run(command).await?;
     let mut service: Value = serde_json::from_slice(&std::fs::read(&secret)?)?;

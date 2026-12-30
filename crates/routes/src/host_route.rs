@@ -28,11 +28,11 @@ use crate::host_wire::{
     PatRevokeRequest, PermissionGrantRequest, PermissionGrantResult, PermissionListRequest,
     PermissionListResult, PermissionMineResult, PermissionRevokeResult, ProjectAdminGrantRequest,
     ProjectAdminGrantResult, ProjectCreateRequest, ProjectCreated, ProjectEnvDeactivateRequest,
-    ProjectListResult, ProjectRequest, ProjectStatus, RoleActivateResult, RoleCreateResult,
-    RoleDeactivateResult, RoleListResult, SchemaDiffRequest, ServicePrincipalCreateRequest,
-    ServicePrincipalCreateResult, ServicePrincipalDisableResult, UserAccessRequest,
-    UserAccessResult, UserActivateResult, UserCreateRequest, UserCreateResult, UserInviteRequest,
-    UserInviteResult, UserListResult, UserRoleGrantRequest, UserRoleGrantResult,
+    ProjectEnvRestoreRequest, ProjectListResult, ProjectRequest, ProjectStatus, RoleActivateResult,
+    RoleCreateResult, RoleDeactivateResult, RoleListResult, SchemaDiffRequest,
+    ServicePrincipalCreateRequest, ServicePrincipalCreateResult, ServicePrincipalDisableResult,
+    UserAccessRequest, UserAccessResult, UserActivateResult, UserCreateRequest, UserCreateResult,
+    UserInviteRequest, UserInviteResult, UserListResult, UserRoleGrantRequest, UserRoleGrantResult,
     UserRoleListResult, UserRoleRevokeResult, WorkflowAuthorRequest, WorkflowAuthorResult,
     WorkflowDisableRequest, WorkflowRunRequest, WorkflowRunResult, env_file_components, schema,
     schemas,
@@ -366,6 +366,9 @@ host_routes! {
         ];
     ProjectEnvDeactivate(PROJECT_ENV_DEACTIVATE, ProjectEnvDeactivateRequest, AppDeployResult):
         Control, "project_env.deactivate", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    ProjectEnvRestore(PROJECT_ENV_RESTORE, ProjectEnvRestoreRequest, AppDeployResult):
+        Control, "project_env.restore", Command, "POST", OrgAdmin,
         JOB_REFUSALS;
     EnvOperationStatus(ENV_OPERATION_STATUS, EnvOperationStatusRequest, EnvOperationStatusResult):
         Control, "env.operation_status", Get, "GET", ProjectAdmin,

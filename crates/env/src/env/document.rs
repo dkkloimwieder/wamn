@@ -3,7 +3,7 @@
 mod file;
 pub(super) mod plan;
 
-pub use file::{Database, EnvFile, EventRetention, Project, schema_json};
+pub use file::{Backup, Database, EnvFile, EventRetention, Project, schema_json};
 
 use crate::env_sql_effects;
 use crate::registry::{
@@ -238,6 +238,28 @@ projects:
             assert!(project(&format!("event_retention: {{data_change: {invalid}}}")).is_err());
         }
         assert!(project("event_retention: {other: none}").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn backup_defaults_and_validation() -> anyhow::Result<()> {
+        let backup: Backup = serde_json::from_value(json!({}))?;
+        assert!(backup.enabled);
+        assert_eq!(backup.cadence, "0 0 2 * * *");
+        assert_eq!(backup.retention, "14d");
+        let project = "billing".parse()?;
+        for (cadence, retention, valid) in [
+            ("0 0 2 * * *", "1w", true),
+            ("0 2 * * *", "14d", false),
+            ("0 0 2 * * * *", "14d", false),
+            ("0 0 2 * * *", "0d", false),
+        ] {
+            let database: Database = serde_json::from_value(json!({
+                "instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi",
+                "backup": {"enabled": false, "cadence": cadence, "retention": retention}
+            }))?;
+            assert_eq!(database.require_valid(&project).is_ok(), valid);
+        }
         Ok(())
     }
 

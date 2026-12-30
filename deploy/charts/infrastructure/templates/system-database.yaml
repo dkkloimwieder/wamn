@@ -7,6 +7,16 @@
     (dict "name" "wamn_apply" "login" false "inherit" false)
     $system.identityRole }}
 {{- $cluster := $system.cluster }}
+{{- $account := "wamn-system-database" }}
+{{- $settings := .Values.systemDatabase }}
+{{- $archive := $settings.archive | default $cluster }}
+{{- $destination := .Values.postgres.backup }}
+{{- if and $settings.recovery (not $destination) }}
+{{- fail "System recovery requires postgres.backup." }}
+{{- end }}
+{{- if and $destination (not (.Values.objectStore | default dict).egress) }}
+{{- fail "postgres.backup requires objectStore.egress" }}
+{{- end }}
 {{- $serverTlsName := $system.serverTls }}
 {{- $replicationTlsName := printf "%s-replication-tls" $cluster }}
 apiVersion: cert-manager.io/v1
@@ -123,6 +133,14 @@ spec:
 {{- end }}
 {{- end }}
 {{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: {{ $account }}
+  namespace: {{ $namespace }}
+---
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -131,6 +149,7 @@ metadata:
   name: {{ $system.cluster }}
   namespace: {{ $namespace }}
 spec:
+  serviceAccountName: {{ $account }}
   instances: 1
   enablePDB: false
   imageName: {{ include "wamn-platform.postgresImage" . | quote }}
@@ -193,12 +212,82 @@ spec:
       pg_stat_statements.max: "10000"
       pg_stat_statements.track: top
       auto_explain.log_min_duration: "-1"
+  {{- if $destination }}
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: {{ $cluster }}-store
+        serverName: {{ $archive | quote }}
+  {{- end }}
   bootstrap:
+    {{- with $settings.recovery }}
+    {{- $source := required "Set systemDatabase.recovery.archive." .archive }}
+    {{- if eq $source $archive }}
+    {{- fail "Use different source and destination archives." }}
+    {{- end }}
+    recovery:
+      source: previous
+      database: {{ $database }}
+      owner: {{ $database }}
+      {{- with .targetTime }}
+      recoveryTarget:
+        targetTime: {{ . | quote }}
+      {{- end }}
+  externalClusters:
+    - name: previous
+      plugin:
+        name: barman-cloud.cloudnative-pg.io
+        parameters:
+          barmanObjectName: {{ $cluster }}-store
+          serverName: {{ $source | quote }}
+    {{- else }}
     initdb:
       database: {{ $database }}
       owner: {{ $database }}
       postInitSQL:
         - {{ printf "ALTER ROLE %s NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS" (quote $database) | quote }}
+    {{- end }}
+{{- with $destination }}
+{{- $bucket := required "Set systemDatabase.bucket." $settings.bucket }}
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: {{ $cluster }}-store
+  namespace: {{ $namespace }}
+spec:
+  retentionPolicy: {{ $settings.backup.retention | quote }}
+  configuration:
+    {{- if eq .provider "gcs" }}
+    destinationPath: {{ printf "gs://%s/%s" $bucket $cluster | quote }}
+    googleCredentials: {gkeEnvironment: true}
+    {{- else if eq .provider "s3" }}
+    destinationPath: {{ printf "s3://%s/%s" $bucket $cluster | quote }}
+    endpointURL: {{ required "Set postgres.backup.endpoint." .endpoint | quote }}
+    s3Credentials:
+      accessKeyId: {name: {{ required "Set postgres.backup.secret." .secret | quote }}, key: ACCESS_KEY_ID}
+      secretAccessKey: {name: {{ .secret | quote }}, key: ACCESS_SECRET_KEY}
+    {{- else }}
+    {{- fail "Set postgres.backup.provider to s3 or gcs." }}
+    {{- end }}
+    wal: {compression: gzip}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ $archive }}-backup
+  namespace: {{ $namespace }}
+spec:
+  schedule: {{ $settings.backup.cadence | quote }}
+  immediate: true
+  backupOwnerReference: self
+  cluster: {name: {{ $cluster }}}
+  method: plugin
+  pluginConfiguration: {name: barman-cloud.cloudnative-pg.io}
+{{- end }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate

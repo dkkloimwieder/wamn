@@ -169,7 +169,9 @@ Provisioning checks namespace and database name limits. The first SQL Job record
 The environment boundary chart uses those values for namespaces, access, quotas, network policies, and worker configuration. It prepares the shared NATS user Secrets before environment apply.
 The org Helm storage namespace holds the boundary release. The boundary chart creates the separate environment storage namespace for env and project releases. Both environment namespaces and the default-deny NetworkPolicy survive boundary removal.
 Helm serializes installation and upgrades of the boundary release.
-Cloud provisioning owns the repository read grants and the environment backup bucket.
+Cloud provisioning owns repository read grants.
+The operator creates a separate [backup bucket](operations/backup-and-recovery.md#buckets-and-access) for each environment and another for the system database.
+Each database service account has object access only in its own bucket.
 Helm creates the initial platform and org release namespaces. The infrastructure and org charts apply their labels.
 The platform chart supplies identity's envelope encryption settings.
 
@@ -199,14 +201,17 @@ Skip a separate `helm template` step in deployment. Render the full project valu
 Environment apply removes unlisted application releases by their labels and keeps data. Apply projects in file order. Commit the host pod count, the guest pool size and environment timing settings only after apply succeeds. A retry finishes projects left reserved. Keep the applied environment document in the registry. Save each project's database sizing, PostgreSQL settings, CDC public key, and publication tables in the registry before submitting its chart. Environment apply registers the project reader in `registry.event_reader`.
 In active environments, `wamn env apply`, `env.compute`, and `env.refresh` apply the PostgreSQL image from the environment's `wamn-platform` ConfigMap.
 `wamn env create` and `wamn platform rollout` use `env.refresh` for this update.
-Use `initdb` to initialize the project Cluster. When backup is enabled, the chart creates its ObjectStore and ScheduledBackup.
+The project chart uses `initdb` for a new database and an archive for recovery.
+When backup is enabled, the chart creates its ObjectStore and ScheduledBackup.
 By default, `project_env.deactivate` pauses the reader and keeps the Cluster, ObjectStore, both project streams, publication and replication slot.
 The next apply restarts the same reader Deployment at the retained position.
 It removes application access and retains access for the reader, worker and CloudNativePG operator.
 The next environment apply reuses the database.
 To remove project data and capture, use `wamn env deactivate-project ORG/ENV/PROJECT --data`.
 
-Restore a backup into a separate recovery Cluster. If the live Cluster still exists, copy the recovered rows into the live database at its existing endpoint. After total loss, create a new generation and load the recovered data at its new endpoint. [Backup and recovery](operations/backup-and-recovery.md#restore-to-a-separate-cluster)
+Use [`wamn env restore`](operations/backup-and-recovery.md#restore-one-project-database) for a lost project database or a confirmed replacement of a live database.
+Recovery keeps the project instance and database endpoint. It writes to a new archive.
+Use a [separate Cluster](operations/backup-and-recovery.md#restore-to-a-separate-cluster) only for manual row repairs.
 
 ## Application execution and connections
 

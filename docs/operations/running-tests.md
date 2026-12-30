@@ -312,6 +312,12 @@ cargo test -p wamn-journey-tests --test rollout -- --ignored
 After `rollout` passes, run each remaining journey target separately.
 For `host_handover`, use the [two-worker procedure](#host-handover) below.
 Use the file name without `.rs` from `tests/journey-tests/tests` as `<name>`.
+Give `backup_restore` and `system_restore` separate, fresh journey clusters. Run each alone.
+`backup_restore` checks the default backup settings and status. It deletes the project database and its volumes, restores the database, then restores it to a specific time.
+`system_restore` checks the system backup, then deletes the system database and its volumes.
+It makes sure that deploy requires a database choice, that restore ends old sessions and that a second deploy keeps the new session.
+It then deletes the project data and makes sure that the Cluster and ObjectStore are gone.
+Recreate the cluster after either test before you run another journey.
 Run `throttle` alone on a fresh journey cluster. It changes WAL retention in its project, stops and restarts the reader, and interrupts host sampling.
 It prints aggregate results and saves them to `$WAMN_RESULTS/throttle.json` when you set `WAMN_RESULTS`.
 

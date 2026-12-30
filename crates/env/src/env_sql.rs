@@ -8,11 +8,12 @@ pub fn upsert_event_reader_sql() -> &'static str {
      ON CONFLICT (org, env, project) DO NOTHING"
 }
 
-/// Read the active reader's registration time for time-based recovery.
+/// Read the registration time during normal operation or restore.
 pub(crate) fn select_event_reader_origin_sql() -> &'static str {
     "SELECT r.created_at \
      FROM registry.event_reader r JOIN registry.project_env p USING (org, env, project) \
-     WHERE r.org = $1 AND r.project = $2 AND r.env = $3 AND p.active"
+     WHERE r.org = $1 AND r.project = $2 AND r.env = $3 \
+       AND (p.active OR p.applied->>'restoring' IS NOT NULL)"
 }
 
 /// Record one capture gap before repair. Returns `created_at`.

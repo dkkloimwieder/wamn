@@ -149,7 +149,12 @@
         "port": {"$ref": "#/definitions/port"},
         "egress": {"$ref": "#/properties/registryEgress"}
       },
-      "required": ["addressType", "address", "port", "egress"]
+      "required": ["egress"],
+      "dependencies": {
+        "addressType": ["address", "port"],
+        "address": ["addressType", "port"],
+        "port": ["addressType", "address"]
+      }
     },
     "global": {
       "type": "object",
@@ -365,6 +370,30 @@
     "appChart": {
       "type": "string"
     },
+    "systemDatabase": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "archive": {"type": ["string", "null"], "minLength": 1},
+        "backup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "cadence": {"type": "string", "minLength": 1},
+            "retention": {"type": "string", "pattern": "^[1-9][0-9]*[dwm]$"}
+          }
+        },
+        "recovery": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["archive"],
+          "properties": {
+            "archive": {"type": "string", "minLength": 1},
+            "targetTime": {"type": ["string", "null"], "format": "date-time"}
+          }
+        }
+      }
+    },
     "postgres": {
       "type": "object",
       "additionalProperties": false,
@@ -376,10 +405,14 @@
         "backup": {
           "type": ["object", "null"],
           "additionalProperties": false,
-          "required": ["endpoint", "bucket", "secret"],
+          "required": ["provider", "bucketPrefix"],
+          "if": {"properties": {"provider": {"const": "s3"}}},
+          "then": {"required": ["endpoint", "secret"]},
+          "else": {"maxProperties": 2},
           "properties": {
-            "endpoint": {"type": "string", "minLength": 1},
-            "bucket": {"type": "string", "minLength": 1},
+            "provider": {"enum": ["s3", "gcs"]},
+            "endpoint": {"type": "string", "format": "uri", "pattern": "^https?://"},
+            "bucketPrefix": {"type": "string", "minLength": 1},
             "secret": {"type": "string", "minLength": 1}
           }
         },

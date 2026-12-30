@@ -90,6 +90,9 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
         .await?;
     }
     let applied = configuration::AppliedProjectSettings {
+        archive: wamn_registry::name::project_cluster("fixture"),
+        recovered_from: None,
+        restoring: None,
         event_retention: applied_project.event_retention,
         pending_capacity: None,
         database: applied_project.database.clone(),

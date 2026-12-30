@@ -1,13 +1,17 @@
 {{- with and (not .Values.deleteData) .Values.cluster }}
 {{- $namespace := include "project.namespace" $ }}
 {{- $database := $.Values.database }}
-{{- $recovery := $.Values.recovery }}
+{{- $manual := $.Values.recovery }}
+{{- $recovery := .recovery }}
+{{- $archive := .archive | default .name }}
 {{- $name := .name }}
-{{- if $recovery }}
+{{- if $manual }}
 {{- if $database }}
 {{- fail "Install recovery in a separate release with only the source cluster values." }}
 {{- end }}
 {{- $name = printf "%s-restore" .name }}
+{{- $recovery = dict "archive" ($manual.archive | default $archive) "targetTime" $manual.targetTime }}
+{{- $archive = $name }}
 {{- end }}
 {{- if not (regexMatch "^[a-z]([a-z0-9-]{0,48}[a-z0-9])?$" $name) }}
 {{- fail "The Cluster name must be a DNS label of at most 50 characters." }}
@@ -17,15 +21,17 @@ kind: Cluster
 metadata:
   name: {{ $name }}
   namespace: {{ $namespace }}
-  {{- if not $recovery }}
+  {{- if not $manual }}
   annotations:
     helm.sh/resource-policy: keep
+    wamn.dev/database: {{ $database.name | quote }}
   {{- end }}
 spec:
+  serviceAccountName: {{ required "Set cluster.serviceAccountName." .serviceAccountName }}
   instances: {{ .instances }}
   imageName: {{ required "cluster.image is required" .image | quote }}
   primaryUpdateStrategy: unsupervised
-  enableSuperuserAccess: {{ not (empty $recovery) }}
+  enableSuperuserAccess: {{ not (empty $manual) }}
   resources:
     requests:
       cpu: {{ .cpu | quote }}
@@ -38,7 +44,7 @@ spec:
     {{- with .storage_class }}
     storageClass: {{ . | quote }}
     {{- end }}
-  {{- if not $recovery }}
+  {{- if not $manual }}
   certificates:
     serverCASecret: {{ include "project.serverCertificate" $name }}
     serverTLSSecret: {{ include "project.serverCertificate" $name }}
@@ -53,7 +59,7 @@ spec:
   {{- end }}
   postgresql:
     pg_hba:
-      {{- if $recovery }}
+      {{- if $manual }}
       - hostssl all postgres all scram-sha-256
       {{- else }}
       {{- range .roles }}
@@ -93,20 +99,28 @@ spec:
   {{- if not .backup }}
   {{- fail "Recovery requires the source cluster's backup settings." }}
   {{- end }}
+  {{- $source := required "Set the recovery archive." $recovery.archive }}
+  {{- if eq $source $archive }}
+  {{- fail "Use different source and destination archives." }}
+  {{- end }}
   bootstrap:
     recovery:
-      source: {{ .name }}
+      source: previous
+      {{- if not $manual }}
+      database: {{ $database.name }}
+      owner: {{ $database.name }}
+      {{- end }}
       {{- with $recovery.targetTime }}
       recoveryTarget:
         targetTime: {{ . | quote }}
       {{- end }}
   externalClusters:
-    - name: {{ .name }}
+    - name: previous
       plugin:
         name: barman-cloud.cloudnative-pg.io
         parameters:
-          barmanObjectName: {{ .name }}-store
-          serverName: {{ .name }}
+          barmanObjectName: {{ include "project.objectStore" $name }}
+          serverName: {{ $source | quote }}
   {{- else }}
   bootstrap:
     initdb:
@@ -116,34 +130,51 @@ spec:
       postInitSQL:
         - {{ printf "ALTER ROLE %s NOLOGIN" (quote $database.name) | quote }}
         - {{ required "cluster.initializeRoles is required" .initializeRoles | quote }}
+      postInitApplicationSQL:
+        - {{ required "cluster.grantSwitchWal is required" .grantSwitchWal | quote }}
   {{- end }}
+  {{- $cluster := .name }}
   {{- with .backup }}
+  {{- if or .enabled $manual }}
   plugins:
     - name: barman-cloud.cloudnative-pg.io
       isWALArchiver: true
       parameters:
-        barmanObjectName: {{ $name }}-store
+        barmanObjectName: {{ include "project.objectStore" $name }}
+        serverName: {{ $archive | quote }}
+  {{- end }}
 ---
 apiVersion: barmancloud.cnpg.io/v1
 kind: ObjectStore
 metadata:
-  name: {{ $name }}-store
+  name: {{ include "project.objectStore" $name }}
   namespace: {{ $namespace }}
-  {{- if not $recovery }}
+  {{- if not $manual }}
   annotations:
     helm.sh/resource-policy: keep
   {{- end }}
 spec:
+  {{- if .enabled }}
   retentionPolicy: {{ required "cluster.backup.retention is required" .retention | quote }}
+  {{- end }}
   instanceSidecarConfiguration:
     resources: {{- toYaml $.Values.backupSidecarResources | nindent 6 }}
   configuration:
-    destinationPath: {{ printf "s3://%s/wal/%s" (required "cluster.backup.bucket is required" .bucket) $name | quote }}
+    {{- $bucket := required "cluster.backup.bucket is required" .bucket }}
+    {{- if eq .provider "gcs" }}
+    destinationPath: {{ printf "gs://%s/%s" $bucket $cluster | quote }}
+    googleCredentials: {gkeEnvironment: true}
+    {{- else if eq .provider "s3" }}
+    destinationPath: {{ printf "s3://%s/%s" $bucket $cluster | quote }}
     endpointURL: {{ required "cluster.backup.endpoint is required" .endpoint | quote }}
     s3Credentials:
       accessKeyId: {name: {{ required "cluster.backup.secret is required" .secret | quote }}, key: ACCESS_KEY_ID}
       secretAccessKey: {name: {{ .secret | quote }}, key: ACCESS_SECRET_KEY}
+    {{- else }}
+    {{- fail "Set cluster.backup.provider to s3 or gcs." }}
+    {{- end }}
     wal: {compression: gzip}
+  {{- if and .enabled (not $manual) }}
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: ScheduledBackup
@@ -157,5 +188,6 @@ spec:
   cluster: {name: {{ $name }}}
   method: plugin
   pluginConfiguration: {name: barman-cloud.cloudnative-pg.io}
+  {{- end }}
   {{- end }}
 {{- end }}

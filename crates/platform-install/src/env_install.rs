@@ -10,7 +10,8 @@ use std::{
 use wamn_digest::Digest;
 use wamn_identity_protocol::nats::ENV_USERS;
 use wamn_kubernetes::deployment_components::{
-    POSTGRES_SETTINGS_CONFIG_MAP, POSTGRES_SETTINGS_KEY, PostgresSettings,
+    POSTGRES_SETTINGS_CONFIG_MAP, POSTGRES_SETTINGS_KEY, PlatformBackup, PostgresBackupSettings,
+    PostgresSettings,
 };
 use wamn_kubernetes::{Target, env_resources, helm, job};
 use wamn_kubernetes_client::client::KubernetesApi;
@@ -252,8 +253,16 @@ pub fn chart_inputs(
         backup: inputs
             .get("postgresBackup")
             .map(|_| {
-                serde_json::from_str(field(inputs, "postgresBackup")?)
-                    .context("decode platform PostgreSQL backup settings")
+                let backup: PlatformBackup = serde_json::from_str(field(inputs, "postgresBackup")?)
+                    .map_err(|_| anyhow::anyhow!("invalid postgres.backup"))?;
+                Ok::<_, anyhow::Error>(PostgresBackupSettings {
+                    bucket: crate::install::resolve_bucket(
+                        &backup,
+                        &configuration["object_store"],
+                        &namespace,
+                    )?,
+                    storage: backup.storage,
+                })
             })
             .transpose()?,
     };
@@ -266,6 +275,7 @@ pub fn chart_inputs(
         "hostGroup": name::env_host_name(org, env),
         "natsUserSecrets": nats_user_secrets,
         "workerAccount": ENV_ACCOUNT,
+        "databaseAccount": name::DATABASE_ACCOUNT,
         "controlAccount": name::control_service_account(org),
         "oauthSecret": OAUTH_SECRET,
         "sqlRole": ENV_SQL_COMPONENT,

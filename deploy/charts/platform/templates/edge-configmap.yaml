@@ -1,6 +1,6 @@
 {{- $buckets := (.Values.gcp | default dict).buckets | default dict -}}
 {{- $bucket := "" -}}
-{{- if .Values.objectStore -}}
+{{- if (.Values.objectStore | default dict).address -}}
 {{- $bucket = "s3://wamn-web" -}}
 {{- else if $buckets.web -}}
 {{- $bucket = printf "gs://%s" $buckets.web -}}

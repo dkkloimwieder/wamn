@@ -137,9 +137,16 @@ common::journey! {
 async fn read_widget(app: &mut App, id: &str) -> Result<()> {
     // The original caller expires after 15 minutes.
     let env = &app.env;
-    app.routes.bearer = request::caller(&env.org, &env.triple, &env.file, "reader", "Reader")
-        .await?
-        .1;
+    app.routes.bearer = request::caller(
+        &env.org,
+        &env.triple,
+        &env.file,
+        "reader",
+        "Reader",
+        common::DEFAULT_CALLER_SECONDS,
+    )
+    .await?
+    .1;
     let (status, answer) =
         request::read(&app.routes, "/widget/list", &json!({"selector": {}})).await?;
     ensure!(

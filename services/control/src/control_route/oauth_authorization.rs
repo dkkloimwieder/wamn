@@ -1,6 +1,8 @@
 //! Authorization code exchange and encrypted, single-use PKCE state.
 
-use std::{fmt, sync::Arc, time::Duration};
+#[cfg(test)]
+use std::sync::Arc;
+use std::{fmt, time::Duration};
 
 use sqlx::{Connection as _, PgConnection, postgres::PgConnectOptions};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
@@ -17,7 +19,7 @@ use wamn_connection::project_connections::{
     ConnectionEvent, EventOutcome, EventType, OAUTH_LEASE_POLL_INTERVAL, OAuthLease,
     lock_active_generation, oauth_token_context,
 };
-use wamn_envelope::encryption::{Encrypted, Envelope};
+use wamn_envelope::encryption::{Encrypted, Envelope, KmsLocation};
 use wamn_http::{oauth, transport::HttpTransport};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, ProjectId};
@@ -147,11 +149,11 @@ struct CallbackToken {
     received: Instant,
 }
 
-/// The control host's public callback address and shared envelope backend.
+/// The control host's public callback address and optional Cloud KMS location.
 #[derive(Debug)]
 pub struct Authorization {
     redirect_uri: String,
-    envelope: Option<Arc<Envelope>>,
+    pub(super) kms: Option<crate::project_login::EnvironmentKms>,
     transport: HttpTransport,
     pub(crate) state_key: StateKey,
 }
@@ -160,7 +162,7 @@ impl Authorization {
     /// Configure one public HTTP origin, without accepting request headers as authority.
     pub fn new(
         origin: &str,
-        envelope: Option<Arc<Envelope>>,
+        kms: Option<KmsLocation>,
         state_key: Zeroizing<[u8; 32]>,
     ) -> anyhow::Result<Self> {
         let url = Url::parse(origin)?;
@@ -176,7 +178,7 @@ impl Authorization {
         );
         Ok(Self {
             redirect_uri: format!("{}/oauth/callback", url.origin().ascii_serialization()),
-            envelope,
+            kms: kms.map(crate::project_login::EnvironmentKms::new),
             transport: HttpTransport::new()?,
             state_key: StateKey::new(state_key),
         })
@@ -185,10 +187,6 @@ impl Authorization {
     /// The address that the administrator registers with the provider.
     pub fn redirect_uri(&self) -> &str {
         &self.redirect_uri
-    }
-
-    pub(super) fn shared_envelope(&self) -> Option<&Arc<Envelope>> {
-        self.envelope.as_ref()
     }
 
     /// Encrypt the verifier after the read transaction ends.

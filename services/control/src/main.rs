@@ -28,6 +28,8 @@ enum Command {
     ProvisionSystem {
         #[arg(long)]
         platform_domain: wamn_registry::platform_domain::PlatformDomain,
+        #[arg(long)]
+        recovery_archive: Option<String>,
     },
     #[command(hide = true)]
     ProvisionOrg {
@@ -130,10 +132,14 @@ async fn run(command: Command) -> anyhow::Result<()> {
             println!("{result}");
             Ok(())
         }
-        Command::ProvisionSystem { platform_domain } => {
+        Command::ProvisionSystem {
+            platform_domain,
+            recovery_archive,
+        } => {
             let request = wamn_platform_install::provision_system::ProvisionSystemRequest {
                 database: wamn_postgres::read_connection_config(database_path).await?,
                 platform_domain,
+                recovery_archive,
             };
             wamn_platform_install::provision_system::provision_system(&request).await
         }
@@ -180,4 +186,31 @@ async fn run(command: Command) -> anyhow::Result<()> {
             wamn_control::first_owner::invite(&org, &owner).await
         }
     }
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn sql_job_passes_the_new_archive_only_for_recovery() -> anyhow::Result<()> {
+    use serde_json::json;
+    use wamn_test_infrastructure::containers::render_platform_with;
+
+    for (recovery, expected) in [
+        (json!(null), None),
+        (json!({"archive":"system"}), Some("system-r2")),
+    ] {
+        let values = json!({"systemDatabase":{"archive":"system-r2", "recovery": recovery}});
+        let mut objects = render_platform_with(values, &["templates/system-sql.yaml"])?;
+        let args: Vec<String> = serde_json::from_value(
+            objects[0]["spec"]["template"]["spec"]["containers"][0]["args"].take(),
+        )?;
+        let cli = Cli::try_parse_from(std::iter::once("wamn-control".to_owned()).chain(args))?;
+        let Command::ProvisionSystem {
+            recovery_archive, ..
+        } = cli.command
+        else {
+            anyhow::bail!("unexpected system SQL command");
+        };
+        assert_eq!(recovery_archive.as_deref(), expected);
+    }
+    Ok(())
 }

@@ -3,6 +3,11 @@ apiServer: []
 postgres: {}
 systemDatabase:
   enabled: true
+  archive: null
+  recovery: null
+  backup:
+    cadence: "0 0 2 * * *"
+    retention: 14d
 cert-manager:
   namespace: cert-manager
   enableCertificateOwnerRef: true

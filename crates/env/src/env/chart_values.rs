@@ -37,7 +37,7 @@ pub(super) fn project_values<'a>(
         .as_ref()
         .context("release chart is not selected")?
         .image("host")?;
-    render_project_values(
+    let mut values = render_project_values(
         triple,
         instance,
         connection,
@@ -50,7 +50,24 @@ pub(super) fn project_values<'a>(
             registry_token_metadata: platform.packages.registry_token_metadata,
         },
         platform.node_roles,
-    )
+    )?;
+    set_backup_egress(&mut values, platform.object_store.as_ref())?;
+    Ok(values)
+}
+
+/// Allow the database to reach storage only for backup or recovery.
+///
+/// # Errors
+/// Returns an error when a destination has no egress rules.
+pub fn set_backup_egress(values: &mut Value, store: Option<&Value>) -> anyhow::Result<()> {
+    if !values["cluster"]["backup"].is_null() {
+        let rules = store
+            .and_then(|store| store["egress"].as_array())
+            .filter(|rules| !rules.is_empty())
+            .context("PostgreSQL backup requires objectStore.egress")?;
+        values["networkPolicy"]["objectStorage"] = json!(rules);
+    }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments, reason = "resolved inputs for one chart")]
@@ -71,6 +88,15 @@ fn render_project_values<'a>(
         &applied.postgres,
         node_roles,
     )?;
+    values["cluster"]["archive"] = applied.archive.as_str().into();
+    if let Some(source) = &applied.recovered_from {
+        let cluster = &mut values["cluster"];
+        cluster["recovery"] = json!({"archive":source.archive,"targetTime":source.target_time});
+        if cluster["backup"].is_null() {
+            cluster["backup"] = json!({"enabled":false});
+            crate::platform_env::add_destination(cluster, &applied.postgres)?;
+        }
+    }
     let cluster = name::project_cluster(&connection.database);
     let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
     set_operation_values(&mut values, triple, &cluster, &connection.database, apps)?;

@@ -405,3 +405,224 @@ async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Resu
     assert_eq!((active, has_roles), (true, false));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn recovery_restores_authority_and_allows_a_later_grant() -> anyhow::Result<()> {
+    use wamn_identity::identity::app::service;
+    use wamn_platform_install::provision_system::recover_system;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let mut system = wamn_postgres::connect(common::system(&postgres).await.as_str()).await?;
+    seed_org_project_env(&mut system).await?;
+    let project_url = common::project(&postgres, "restore_access").await;
+    let mut project = wamn_postgres::connect(project_url.as_str()).await?;
+    let mut observer =
+        wamn_test_infrastructure::database::observer(&postgres, "restore_access").await?;
+    let issuer = "https://identity.example.invalid";
+    let target = AppTarget {
+        org: &"fill".parse()?,
+        project: &"fixture".parse()?,
+        env: &"dev".parse()?,
+    };
+    let grants = MemberGrants {
+        org_admin: true,
+        ..MemberGrants::default()
+    };
+    let mut tx = provisioning_transaction(&mut system).await?;
+    let original = create_or_reuse_user(&mut tx, "ann@example.invalid", "Ann")
+        .await?
+        .principal_id;
+    let later = create_or_reuse_user(&mut tx, "bob@example.invalid", "Bob")
+        .await?
+        .principal_id;
+    org::invite_member(&mut tx, &original, target.org, &grants).await?;
+    let backup = read_project_authority(&mut tx, target, &original).await?;
+    assert_eq!(
+        read_project_authority(&mut tx, target, &later)
+            .await?
+            .version,
+        0
+    );
+    tx.commit().await?;
+    fill(&mut system, &mut project, issuer, target).await?;
+
+    // Keep the project snapshots of later changes. Roll back the system to backup time.
+    let mut tx = provisioning_transaction(&mut system).await?;
+    org::revoke_org_admin(&mut tx, &original, target.org).await?;
+    org::invite_member(&mut tx, &later, target.org, &grants).await?;
+    let revoked = read_project_authority(&mut tx, target, &original).await?;
+    let granted = read_project_authority(&mut tx, target, &later).await?;
+    tx.rollback().await?;
+    let mut tx = provisioning_transaction(&mut project).await?;
+    write_project_authority(&mut tx, &original, issuer, &revoked).await?;
+    write_project_authority(&mut tx, &later, issuer, &granted).await?;
+    let reports =
+        service::write_service(&mut tx, &"example.invalid".parse()?, "reports", "Reports").await?;
+    service::issue(
+        &mut tx,
+        &reports,
+        "reports",
+        std::time::Duration::from_hours(1),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let state = async |reader: &mut sqlx::PgConnection, id: PrincipalId| {
+        sqlx::query_as::<_, (bool, bool, i64)>(
+            r#"SELECT u.active, EXISTS(SELECT FROM platform.user_role WHERE user_id=u.id), v.version
+               FROM platform."user" u JOIN platform.user_authority_version v ON v.principal_id=u.id
+               WHERE u.id=$1"#,
+        )
+        .bind(sqlx::types::Uuid::from(id))
+        .fetch_one(reader)
+        .await
+    };
+    assert_eq!(
+        state(&mut observer, original).await?,
+        (false, false, revoked.version)
+    );
+    assert_eq!(
+        state(&mut observer, later).await?,
+        (true, true, granted.version)
+    );
+    recover_system(&mut system, "system-r20261229t195000000000").await?;
+    fill(&mut system, &mut project, issuer, target).await?;
+    // The later user had no grant at backup time, so its version is the recovery base.
+    let (active, admin, base) = state(&mut observer, later).await?;
+    assert!(!active && !admin);
+    assert!(base > granted.version);
+    assert_eq!(
+        state(&mut observer, original).await?,
+        (true, true, base + backup.version)
+    );
+    let usable: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NULL AND expires_at > now() FROM platform.pat WHERE user_id=$1",
+    )
+    .bind(sqlx::types::Uuid::from(reports))
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(usable);
+
+    let mut tx = provisioning_transaction(&mut system).await?;
+    org::invite_member(&mut tx, &later, target.org, &grants).await?;
+    tx.commit().await?;
+    fill(&mut system, &mut project, issuer, target).await?;
+    assert_eq!(
+        state(&mut observer, later).await?,
+        (true, true, base + granted.version)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn recovery_keeps_history_when_an_email_is_invited_again() -> anyhow::Result<()> {
+    use uuid::Uuid;
+    use wamn_authentication::identity_error::IdentityErrorType;
+    use wamn_platform_install::provision_system::recover_system;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let mut system = wamn_postgres::connect(common::system(&postgres).await.as_str()).await?;
+    seed_org_project_env(&mut system).await?;
+    let project_url = common::project(&postgres, "restore_email").await;
+    let mut project = wamn_postgres::connect(project_url.as_str()).await?;
+    let mut observer =
+        wamn_test_infrastructure::database::observer(&postgres, "restore_email").await?;
+    let issuer = "https://identity.example.invalid";
+    let target = AppTarget {
+        org: &"fill".parse()?,
+        project: &"fixture".parse()?,
+        env: &"dev".parse()?,
+    };
+    let grants = MemberGrants {
+        org_admin: true,
+        ..MemberGrants::default()
+    };
+    let state = async |reader: &mut sqlx::PgConnection, id: Uuid| {
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                chrono::DateTime<chrono::Utc>,
+                Uuid,
+                String,
+                bool,
+                bool,
+            ),
+        >(
+            r#"SELECT u.email, u.created_at, u.created_by, r.name, u.active,
+                      EXISTS(SELECT FROM platform.user_role WHERE user_id = u.id)
+               FROM platform."user" u JOIN platform.role r ON r.created_by = u.id
+               WHERE u.id = $1"#,
+        )
+        .bind(id)
+        .fetch_one(reader)
+        .await
+    };
+
+    // Give the retained project copies IDs on either side of the new UUIDv7s.
+    let mut retained = Vec::new();
+    for (old, email, role) in [
+        (Uuid::from_u128(1), "ann@example.invalid", "editor"),
+        (Uuid::max(), "bob@example.invalid", "reader"),
+    ] {
+        let mut tx = provisioning_transaction(&mut system).await?;
+        let user = create_or_reuse_user(&mut tx, email, "Original")
+            .await?
+            .principal_id;
+        org::invite_member(&mut tx, &user, target.org, &grants).await?;
+        let snapshot = read_project_authority(&mut tx, target, &user).await?;
+        tx.rollback().await?;
+
+        let principal = PrincipalId::from(old);
+        let mut tx = provisioning_transaction(&mut project).await?;
+        write_project_authority(&mut tx, &principal, issuer, &snapshot).await?;
+        tx.commit().await?;
+        let mut tx = common::transaction(&mut project, &principal, "admin:create-role").await?;
+        create_role(&mut tx, role).await?;
+        tx.commit().await?;
+        let (address, created_at, created_by, name, active, has_roles) =
+            state(&mut observer, old).await?;
+        assert_eq!(address, email);
+        assert_eq!(name, role);
+        assert!(active && has_roles);
+        retained.push((old, address, created_at, created_by, name));
+    }
+
+    recover_system(&mut system, "system-r20261229t195000000000").await?;
+    let mut invited = Vec::new();
+    for (_, email, ..) in &retained {
+        let mut tx = provisioning_transaction(&mut system).await?;
+        let new = create_or_reuse_user(&mut tx, email, "New")
+            .await?
+            .principal_id;
+        org::invite_member(&mut tx, &new, target.org, &grants).await?;
+        let snapshot = read_project_authority(&mut tx, target, &new).await?;
+        tx.commit().await?;
+
+        // Control can project just the invitation before the first fill.
+        let mut tx = provisioning_transaction(&mut project).await?;
+        let error = write_project_authority(&mut tx, &new, issuer, &snapshot)
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_type(), IdentityErrorType::Conflict);
+        tx.rollback().await?;
+        invited.push(new);
+    }
+
+    fill(&mut system, &mut project, issuer, target).await?;
+    let users = app_users(&mut observer).await?;
+    for ((old, email, created_at, created_by, role), new) in retained.into_iter().zip(invited) {
+        assert!(users.iter().any(|user| user.id == new
+            && user.email == email
+            && user.roles.iter().any(|role| role == "admin")));
+        assert_eq!(
+            state(&mut observer, old).await?,
+            (email, created_at, created_by, role, false, false)
+        );
+    }
+    Ok(())
+}

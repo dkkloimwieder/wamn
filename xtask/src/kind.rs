@@ -26,6 +26,7 @@ const REGISTRY_NAME: &str = "wamn-registry";
 pub(crate) const OBJECT_STORE_NAME: &str = "wamn-object-store";
 pub(crate) const OBJECT_STORE_IMAGE: &str =
     include_str!("../../deploy/kind/object-store-image").trim_ascii();
+const BACKUPS: &str = "wamn-backups";
 const OBJECT_STORE_PORT: u16 = 9000;
 const OBJECT_STORE_LOCAL_PORT: u16 = 9100;
 /// The loopback address that local tools use for S3.
@@ -45,7 +46,7 @@ pub(crate) struct RegistryEndpoint {
 }
 
 pub(crate) struct ObjectStore {
-    pub(crate) values: Value,
+    pub(crate) values: serde_json::Map<String, Value>,
     pub(crate) access_key: String,
     pub(crate) secret_key: String,
 }
@@ -62,7 +63,7 @@ pub async fn create_cluster(root: &Path) -> anyhow::Result<(RegistryEndpoint, Ob
     )
     .await?;
     let client = kube::Client::try_from(config)?;
-    provision_logs(
+    provision_platform_stores(
         root,
         &client,
         &root.join("deploy/charts/logs/files/retention"),
@@ -147,10 +148,7 @@ pub(crate) async fn cluster_resources(
         "registryEndpoint:\n  addressType: IPv4\n  address: {}\n  port: {}",
         endpoint.address, endpoint.port
     );
-    print!(
-        "{}",
-        serde_saphyr::to_string(&json!({"objectStore": &object_store.values}))?
-    );
+    print!("{}", serde_saphyr::to_string(&object_store.values)?);
     Ok((endpoint, object_store))
 }
 
@@ -224,7 +222,22 @@ async fn ensure_registry(root: &Path) -> anyhow::Result<String> {
     Ok(REGISTRY_NAME.into())
 }
 
-pub(crate) fn object_store_values(address: Ipv4Addr) -> Value {
+pub(crate) fn storage_values(address: Ipv4Addr) -> serde_json::Map<String, Value> {
+    let backup = json!({
+        "bucketPrefix": BACKUPS,
+        "provider": "s3",
+        "endpoint": format!("http://{address}:{OBJECT_STORE_PORT}"),
+        "secret": BACKUPS,
+    });
+    [
+        ("objectStore".into(), object_store_values(address)),
+        ("postgres".into(), json!({"backup": backup})),
+    ]
+    .into_iter()
+    .collect()
+}
+
+fn object_store_values(address: Ipv4Addr) -> Value {
     json!({
         "addressType": "IPv4",
         "address": address.to_string(),
@@ -349,7 +362,7 @@ async fn ensure_object_store(root: &Path) -> anyhow::Result<ObjectStore> {
     )
     .await?;
     Ok(ObjectStore {
-        values: object_store_values(address),
+        values: storage_values(address),
         access_key,
         secret_key,
     })
@@ -363,11 +376,19 @@ fn retention_periods(retention: &Path) -> anyhow::Result<std::collections::BTree
     Ok(days.into_values().collect())
 }
 
-pub(crate) async fn provision_logs(
+pub(crate) async fn provision_platform_stores(
     root: &Path,
     client: &kube::Client,
     retention: &Path,
 ) -> anyhow::Result<()> {
+    ensure_release_namespace(
+        client,
+        PLATFORM,
+        crate::preflight::INFRASTRUCTURE_RELEASE,
+        PLATFORM,
+    )
+    .await?;
+    provision_backup(root, client, PLATFORM).await?;
     ensure_release_namespace(client, LOGS, PLATFORM_RELEASE, PLATFORM).await?;
     let rules: Vec<_> = retention_periods(retention)?
         .into_iter()
@@ -385,7 +406,8 @@ pub(crate) async fn provision_logs(
         "Effect":"Allow", "Action":["s3:PutObject"], "Resource":[format!("arn:aws:s3:::{LOGS}/logs/*")]
     }]});
     let prefix = "wamnlog-";
-    let (account, secret) = log_account(root, prefix, LOGS_WRITER, &policy, Some(&rules)).await?;
+    let (account, secret) =
+        store_account(root, prefix, LOGS_WRITER, Some(LOGS), &policy, Some(&rules)).await?;
     // Include the original fixed account and any writers left by interrupted runs.
     let original = URL_SAFE_NO_PAD.encode(&wamn_digest::sha256(LOGS_WRITER.as_bytes())[..15]);
     let keep = format!("{account}\n{original}\n");
@@ -425,10 +447,11 @@ pub(crate) async fn provision_log_reader(
         "r{}",
         URL_SAFE_NO_PAD.encode(&wamn_digest::sha256(org.as_str().as_bytes())[..8])
     );
-    let (account, secret) = log_account(
+    let (account, secret) = store_account(
         root,
         &prefix,
         &format!("{LOGS_READER}-{org}"),
+        None,
         &policy,
         None,
     )
@@ -438,10 +461,67 @@ pub(crate) async fn provision_log_reader(
     remove_old_accounts(root, &prefix, &format!("{account}\n\n")).await
 }
 
-async fn log_account(
+/// Return the kind backup bucket and its RustFS policy statements.
+pub fn backup_access(namespace: &str) -> (String, Value) {
+    let bucket = wamn_registry::name::backup_bucket(BACKUPS, namespace);
+    let arn = format!("arn:aws:s3:::{bucket}");
+    let statements = json!([
+        {"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation","s3:ListBucketMultipartUploads"],
+         "Resource":[arn]},
+        {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject",
+            "s3:AbortMultipartUpload","s3:ListMultipartUploadParts"],"Resource":[format!("{arn}/*")]}
+    ]);
+    (bucket, statements)
+}
+
+pub(crate) async fn empty_platform_backup_bucket(root: &Path) -> anyhow::Result<()> {
+    let (bucket, _) = backup_access(PLATFORM);
+    store_admin(
+        root,
+        r#"
+            export RC_HOST_local="http://${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}@127.0.0.1:$1"
+            rc object remove "local/$2/" --recursive --force --versions
+        "#,
+        &[&bucket],
+        "",
+    )
+    .await
+    .context("empty the platform backup bucket")
+}
+
+pub(crate) async fn provision_backup(
+    root: &Path,
+    client: &kube::Client,
+    namespace: &str,
+) -> anyhow::Result<()> {
+    let (bucket, statements) = backup_access(namespace);
+    ensure!(
+        bucket.len() <= 63,
+        "PostgreSQL backup bucket exceeds 63 bytes"
+    );
+    let policy = json!({"Version":"2012-10-17","Statement":statements});
+    let prefix = format!(
+        "b{}",
+        URL_SAFE_NO_PAD.encode(&wamn_digest::sha256(bucket.as_bytes())[..8])
+    );
+    let (account, secret) =
+        store_account(root, &prefix, &bucket, Some(&bucket), &policy, None).await?;
+    let keep = format!("{account}\n\n");
+    reconcile_object_store_secret(
+        client,
+        namespace,
+        BACKUPS,
+        [("ACCESS_KEY_ID", account), ("ACCESS_SECRET_KEY", secret)],
+    )
+    .await?;
+    remove_old_accounts(root, &prefix, &keep).await
+}
+
+async fn store_account(
     root: &Path,
     prefix: &str,
     name: &str,
+    bucket: Option<&str>,
     policy: &Value,
     lifecycle: Option<&Value>,
 ) -> anyhow::Result<(String, String)> {
@@ -450,7 +530,7 @@ async fn log_account(
     let mut account = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(&bytes[..9]));
     account.truncate(20);
     let secret = URL_SAFE_NO_PAD.encode(&bytes[9..]);
-    logs_admin(
+    store_admin(
         root,
         r#"
             read -r account
@@ -458,8 +538,10 @@ async fn log_account(
             export RC_HOST_local="http://${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}@127.0.0.1:$1"
             dir=$(mktemp -d)
             trap 'rm -rf "$dir"' EXIT
-            if [ -n "$3" ]; then
+            if [ -n "$2" ]; then
                 rc bucket create --ignore-existing "local/$2"
+            fi
+            if [ -n "$3" ]; then
                 printf '%s' "$3" > "$dir/rules.json"
                 rc ilm rule import "local/$2" "$dir/rules.json"
             fi
@@ -469,7 +551,7 @@ async fn log_account(
             rc admin policy attach local/ "$5" --user "$account"
         "#,
         &[
-            LOGS,
+            bucket.unwrap_or_default(),
             &lifecycle.map_or_else(String::new, Value::to_string),
             &policy.to_string(),
             name,
@@ -477,12 +559,12 @@ async fn log_account(
         &format!("{account}\n{secret}\n"),
     )
     .await
-    .context("configure RustFS log account")?;
+    .context("configure RustFS account")?;
     Ok((account, secret))
 }
 
 async fn remove_old_accounts(root: &Path, prefix: &str, input: &str) -> anyhow::Result<()> {
-    logs_admin(
+    store_admin(
         root,
         r#"
         read -r current
@@ -502,10 +584,10 @@ async fn remove_old_accounts(root: &Path, prefix: &str, input: &str) -> anyhow::
         input,
     )
     .await
-    .context("remove previous RustFS log accounts")
+    .context("remove previous RustFS accounts")
 }
 
-async fn logs_admin(root: &Path, script: &str, args: &[&str], input: &str) -> anyhow::Result<()> {
+async fn store_admin(root: &Path, script: &str, args: &[&str], input: &str) -> anyhow::Result<()> {
     let mut child = Command::new("docker")
         .current_dir(root)
         .args([
@@ -532,7 +614,7 @@ async fn logs_admin(root: &Path, script: &str, args: &[&str], input: &str) -> an
         .await?;
     ensure!(
         child.wait().await?.success(),
-        "RustFS log administration failed"
+        "RustFS administration failed"
     );
     Ok(())
 }

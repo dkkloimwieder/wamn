@@ -1,7 +1,7 @@
 //! Configure selected active projects and pause inactive projects after the host upgrade.
 use super::{
     Platform,
-    document::{EnvDocument, EnvFile},
+    document::{Backup, EnvDocument, EnvFile},
     refresh::{self, HostSizing, ProjectApply},
 };
 use crate::registry::{
@@ -32,25 +32,32 @@ pub(super) async fn configure(
     let prod = document.prod;
     let disposable = document.disposable;
     let settings = platform.cluster.postgres_settings().await?;
-    let projects: Vec<_> = match app {
+    let mut projects: Vec<_> = match app {
         Some(app) => vec![document.into_app(app)?],
         None => document.into_projects().collect(),
     };
+    for project in &mut projects {
+        let database = project
+            .database
+            .as_mut()
+            .context("project database sizing is absent")?;
+        resolve_backup(&mut database.backup, prod, &settings)?;
+    }
     let first = projects
         .first()
         .context("environment has no selected projects")?;
     let (org, env) = (&first.settings.org, &first.settings.env);
+    let selected: Vec<_> = projects
+        .iter()
+        .map(|p| p.settings.project.as_str())
+        .collect();
+    super::restore::check_clusters(lock, org, env, &selected, async |cluster| {
+        platform.cluster.database_cluster_exists(cluster).await
+    })
+    .await?;
     let affected =
         reserve_projects(lock, &projects, &settings, requested, app, prod, disposable).await?;
     refresh::configure_broker(platform, lock, org, env).await?;
-    if projects.iter().any(|project| {
-        project
-            .database
-            .as_ref()
-            .is_some_and(|database| database.backup.is_some())
-    }) {
-        crate::platform_env::backup_fields(&settings)?;
-    }
     let stopped = refresh::apply(
         platform,
         lock,
@@ -90,6 +97,19 @@ pub(super) async fn configure(
         .commit()
         .await
         .context("commit the environment configuration")
+}
+
+fn resolve_backup(
+    backup: &mut Option<Backup>,
+    prod: bool,
+    settings: &PostgresSettings,
+) -> anyhow::Result<()> {
+    let effective =
+        backup.get_or_insert_with(|| Backup::for_environment(prod, settings.backup.is_some()));
+    if effective.enabled {
+        crate::platform_env::backup_fields(settings)?;
+    }
+    Ok(())
 }
 
 pub(super) async fn reserve_projects<'a>(
@@ -188,13 +208,39 @@ pub(super) async fn read_project<'a>(
     settings: &'a PostgresSettings,
     sizing: HostSizing,
 ) -> anyhow::Result<ProjectApply<'a>> {
-    let (schemas, tables, pending_capacity) = env_sql_effects::read_project_applied(lock, triple)
-        .await?
-        .filter(|(recorded, _)| recorded == instance)
-        .map_or((Vec::new(), Some(Vec::new()), None), |(_, applied)| {
-            (applied.schemas, applied.tables, applied.pending_capacity)
-        });
+    let (schemas, tables, pending_capacity, archive, recovered_from) =
+        env_sql_effects::read_project_applied(lock, triple)
+            .await?
+            .filter(|(recorded, _)| recorded == instance)
+            .map_or_else(
+                || {
+                    let database = name::project_env_database_name(
+                        &triple.org,
+                        &triple.project,
+                        &triple.env,
+                        instance,
+                    );
+                    (
+                        Vec::new(),
+                        Some(Vec::new()),
+                        None,
+                        name::project_cluster(&database),
+                        None,
+                    )
+                },
+                |(_, applied)| {
+                    (
+                        applied.schemas,
+                        applied.tables,
+                        applied.pending_capacity,
+                        applied.archive,
+                        applied.recovered_from,
+                    )
+                },
+            );
     Ok(ProjectApply {
+        archive,
+        recovered_from,
         event_retention: document.event_retention,
         pending_capacity,
         database: document
@@ -260,4 +306,56 @@ pub fn reader_values(
         "database": capture,
         "natsUrl": nats_url,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Backup, PostgresSettings, resolve_backup};
+    use wamn_kubernetes::deployment_components::{BackupStorage, PostgresBackupSettings};
+
+    #[test]
+    fn project_backup_resolution() -> anyhow::Result<()> {
+        for (prod, destination, default_enabled) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let settings = PostgresSettings {
+                image: "example.invalid/postgres:test".into(),
+                backup: destination.then(|| PostgresBackupSettings {
+                    bucket: "example".into(),
+                    storage: BackupStorage::Gcs {},
+                }),
+            };
+            let mut omitted = None;
+            resolve_backup(&mut omitted, prod, &settings)?;
+            assert_eq!(
+                omitted,
+                Some(Backup {
+                    enabled: default_enabled,
+                    ..Backup::default()
+                })
+            );
+
+            for enabled in [false, true] {
+                let mut explicit = Some(Backup {
+                    enabled,
+                    cadence: "0 0 3 * * *".into(),
+                    retention: "2w".into(),
+                });
+                let result = resolve_backup(&mut explicit, prod, &settings);
+                if enabled && !destination {
+                    assert!(result.is_err());
+                } else {
+                    result?;
+                    let saved = explicit.unwrap();
+                    assert_eq!(saved.enabled, enabled);
+                    assert_eq!(saved.cadence, "0 0 3 * * *");
+                    assert_eq!(saved.retention, "2w");
+                }
+            }
+        }
+        Ok(())
+    }
 }

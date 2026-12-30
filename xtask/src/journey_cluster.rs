@@ -25,7 +25,7 @@ use std::os::unix::fs::{
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use wamn_kubernetes::{Target, helm::org_release_namespace};
-use wamn_kubernetes_client::client::status_matches;
+use wamn_kubernetes_client::client::{resource, status_matches};
 use wamn_oci::package_artifact::REGISTRY_AUTH_FILE_ENV;
 use wamn_platform_install::{
     env_install::boundary_release,
@@ -174,7 +174,8 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .await?;
         out
     };
-    kind::provision_logs(root, &client, &bundle.join("platform/logs/files/retention")).await?;
+    kind::provision_platform_stores(root, &client, &bundle.join("platform/logs/files/retention"))
+        .await?;
     let platform_values_file = private.join("platform-values.json");
     let (base_domain, oauth_secret) = platform_values(
         &bundle,
@@ -229,6 +230,22 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         ],
     )
     .await?;
+    // The kind object store survives cluster replacement. A new database needs an empty archive.
+    let clusters = resource(
+        client.clone(),
+        PLATFORM,
+        "postgresql.cnpg.io",
+        "v1",
+        "Cluster",
+        "clusters",
+    );
+    match clusters.get_metadata(SYSTEM_CLUSTER).await {
+        Ok(_) => {}
+        Err(kube::Error::Api(status)) if status.code == 404 => {
+            kind::empty_platform_backup_bucket(root).await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     for &chart in deploy_steps(platform_installed) {
         let mut command = tokio::process::Command::new(&wamn);
         command
@@ -240,8 +257,12 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
             .args(["--only", chart])
             .env("KUBECONFIG", &kubeconfig)
             .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
+        let infrastructure = chart == "infrastructure";
+        if infrastructure {
+            command.args(["--system-database", "new"]);
+        }
         process::execute(&mut command).await?;
-        if chart == "infrastructure" {
+        if infrastructure {
             ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
         }
     }
@@ -319,7 +340,7 @@ pub(super) fn create_private_directory(path: &Path) -> anyhow::Result<()> {
 fn platform_values(
     bundle: &Path,
     endpoint: &kind::RegistryEndpoint,
-    object_store: Value,
+    storage: serde_json::Map<String, Value>,
     path: &Path,
 ) -> anyhow::Result<(String, String)> {
     let charts = bundle.join("platform/platform");
@@ -339,7 +360,7 @@ fn platform_values(
             "port": endpoint.port,
         }),
     );
-    values.insert("objectStore".into(), object_store);
+    values.extend(storage);
     let defaults: Value = serde_saphyr::from_slice_with_options(
         &std::fs::read(charts.join("values.yaml"))?,
         serde_saphyr::options! { with_snippet: false },
@@ -417,6 +438,7 @@ pub async fn prepare_inputs(args: InputArgs) -> anyhow::Result<()> {
     )
     .await?;
     if env.is_some() {
+        kind::provision_backup(&crate::root(), &client, &namespace).await?;
         let encryption: Value = serde_json::from_str(field(&inputs, OAUTH_ENCRYPTION_INPUT)?)?;
         if encryption["provider"] == "local" {
             ensure_oauth_key(&client, &namespace, OAUTH_SECRET).await?;

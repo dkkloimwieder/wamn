@@ -3,7 +3,7 @@
 use anyhow::{Context as _, ensure};
 use k8s_openapi::api::{
     apps::v1::{Deployment, ReplicaSet},
-    core::v1::{ConfigMap, Pod, Secret},
+    core::v1::{ConfigMap, PersistentVolumeClaim, Pod, Secret},
 };
 use kube::{
     Api,
@@ -43,6 +43,14 @@ pub const POSTGRES_SETTINGS_CONFIG_MAP: &str = "wamn-platform";
 /// The ConfigMap data key for the installation PostgreSQL settings.
 pub const POSTGRES_SETTINGS_KEY: &str = "postgres.json";
 
+/// The existing project Cluster observed before restore.
+#[derive(Debug)]
+pub struct RestoreCluster {
+    pub uid: String,
+    pub deleting: bool,
+    pub data: Value,
+}
+
 /// Installation settings for project databases in an environment.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PostgresSettings {
@@ -53,15 +61,108 @@ pub struct PostgresSettings {
     pub backup: Option<PostgresBackupSettings>,
 }
 
-/// The object storage destination and Secret reference for project backups.
+/// Platform storage settings before an environment selects its bucket.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformBackup {
+    pub bucket_prefix: String,
+    #[serde(flatten)]
+    pub storage: BackupStorage,
+}
+
+/// The resolved destination for project backups.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PostgresBackupSettings {
-    /// The object storage service URL.
-    pub endpoint: String,
-    /// The object storage bucket name.
     pub bucket: String,
-    /// The name of the credentials Secret in the environment namespace.
-    pub secret: String,
+    #[serde(flatten)]
+    pub storage: BackupStorage,
+}
+
+/// S3 uses a local Secret. GCS uses the pod identity.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "provider", rename_all = "lowercase", deny_unknown_fields)]
+pub enum BackupStorage {
+    S3 {
+        #[serde(deserialize_with = "s3_endpoint")]
+        endpoint: String,
+        secret: String,
+    },
+    Gcs {},
+}
+
+fn s3_endpoint<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let endpoint = String::deserialize(input)?;
+    if url::Url::parse(&endpoint).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    }) {
+        return Ok(endpoint);
+    }
+    Err(serde::de::Error::custom("invalid S3 endpoint"))
+}
+
+#[test]
+fn backup_storage_rejects_fields_from_another_provider() {
+    let storage = |endpoint: &str| {
+        serde_json::from_value::<PlatformBackup>(serde_json::json!({
+            "bucketPrefix":"example", "provider":"s3", "secret":"backup", "endpoint":endpoint
+        }))
+    };
+    for endpoint in ["http://store:9000", "https://example.invalid/path"] {
+        assert!(storage(endpoint).is_ok());
+    }
+    for endpoint in [
+        "https://",
+        "ftp://example.invalid",
+        "https://user@example.invalid",
+        "https://example.invalid?x",
+        "https://example.invalid#x",
+    ] {
+        assert!(storage(endpoint).is_err());
+    }
+    for value in [
+        serde_json::json!({"bucketPrefix":"example","provider":"gcs","endpoint":"https://example.invalid"}),
+        serde_json::json!({"bucketPrefix":"example","provider":"s3","endpoint":"https://example.invalid"}),
+        serde_json::json!({"bucketPrefix":"example","provider":"gcs","bucket":"example"}),
+    ] {
+        assert!(serde_json::from_value::<PlatformBackup>(value).is_err());
+    }
+}
+
+/// Read the project database for either bootstrap method.
+///
+/// # Errors
+/// Returns an error if the annotation is absent or identifies another Cluster.
+pub fn project_database(cluster: &DynamicObject) -> anyhow::Result<&str> {
+    let database = cluster
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get("wamn.dev/database"))
+        .context("project Cluster has no database annotation")?;
+    ensure!(
+        cluster.metadata.name.as_deref() == Some(name::project_cluster(database).as_str()),
+        "project Cluster database mismatch"
+    );
+    Ok(database)
+}
+
+/// Check whether Helm can resolve an ObjectStore before installing the system database.
+///
+/// # Errors
+/// Returns an error if Kubernetes cannot read the resource definition.
+pub async fn object_store_defined(target: &Target) -> anyhow::Result<bool> {
+    use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+    let definitions = Api::<CustomResourceDefinition>::all(target.client.client());
+    Ok(
+        request(definitions.get_opt("objectstores.barmancloud.cnpg.io"))
+            .await?
+            .is_some(),
+    )
 }
 
 async fn request<T>(
@@ -272,18 +373,46 @@ fn cluster_ready(object: &DynamicObject) -> bool {
     })
 }
 
-impl Target {
-    fn database_clusters(&self) -> Api<DynamicObject> {
-        resource(
-            self.client.client(),
-            &self.namespace,
-            "postgresql.cnpg.io",
-            "v1",
-            "Cluster",
-            "clusters",
-        )
-    }
+fn database_clusters(api: &KubernetesApi, namespace: &str) -> Api<DynamicObject> {
+    resource(
+        api.client(),
+        namespace,
+        "postgresql.cnpg.io",
+        "v1",
+        "Cluster",
+        "clusters",
+    )
+}
 
+/// Read the named database Cluster. A missing Cluster has no data.
+pub async fn database_cluster(
+    api: &KubernetesApi,
+    namespace: &str,
+    cluster: &str,
+) -> Result<Option<Value>, kube::Error> {
+    Ok(request(database_clusters(api, namespace).get_opt(cluster))
+        .await?
+        .map(|object| object.data))
+}
+
+/// Read the backup store for the named database Cluster.
+pub async fn backup_store(
+    api: &KubernetesApi,
+    namespace: &str,
+    cluster: &str,
+) -> Result<Value, kube::Error> {
+    let stores = resource(
+        api.client(),
+        namespace,
+        "barmancloud.cnpg.io",
+        "v1",
+        "ObjectStore",
+        "objectstores",
+    );
+    Ok(request(stores.get(&format!("{cluster}-store"))).await?.data)
+}
+
+impl Target {
     pub async fn delete_unready_database_pods(&self, cluster: &str) -> anyhow::Result<Vec<String>> {
         let pods = Api::<Pod>::namespaced(self.client.client(), &self.namespace);
         let params = ListParams::default().labels(&format!(
@@ -308,7 +437,7 @@ impl Target {
         cluster: &str,
         timeout: Duration,
     ) -> anyhow::Result<()> {
-        let clusters = self.database_clusters();
+        let clusters = database_clusters(&self.client, &self.namespace);
         wait_named(&clusters, cluster, timeout, |object| {
             Ok(object.filter(cluster_ready).map(drop))
         })
@@ -717,14 +846,7 @@ impl Target {
         triple: &Triple,
         release: &str,
     ) -> anyhow::Result<Vec<(String, String)>> {
-        let clusters = resource(
-            self.client.client(),
-            &self.namespace,
-            "postgresql.cnpg.io",
-            "v1",
-            "Cluster",
-            "clusters",
-        );
+        let clusters = database_clusters(&self.client, &self.namespace);
         let coordinate = name::project_env_key(&triple.org, &triple.project, &triple.env);
         let list = request(clusters.list(&ListParams::default()))
             .await
@@ -734,14 +856,12 @@ impl Target {
             if !kept_by_release(&object, release) {
                 continue;
             }
-            let Some(database) = object.data["spec"]["bootstrap"]["initdb"]["database"].as_str()
-            else {
-                continue;
-            };
+            let database = project_database(&object)?;
             if name::project_database_key(database).as_ref() == Some(&coordinate) {
+                let database = database.to_owned();
                 pairs.push((
                     object.metadata.name.context("kept Cluster has no name")?,
-                    database.to_owned(),
+                    database,
                 ));
             }
         }
@@ -760,8 +880,109 @@ impl Target {
         Ok(request(databases.get_opt(database)).await?.is_some())
     }
 
+    /// Read the status if the backup store survived.
+    pub async fn recovery_status(&self, cluster: &str) -> anyhow::Result<Option<Value>> {
+        match backup_store(&self.client, &self.namespace, cluster).await {
+            Ok(mut store) => Ok(store
+                .get_mut("status")
+                .filter(|s| !s.is_null())
+                .map(Value::take)),
+            Err(error) if status_matches(&error, 404, "NotFound") => Ok(None),
+            Err(error) => Err(error).context("read the backup store"),
+        }
+    }
+
+    /// Check Helm ownership before a restore can remove a Cluster.
+    pub async fn restore_cluster(
+        &self,
+        cluster: &str,
+        release: &str,
+    ) -> anyhow::Result<Option<RestoreCluster>> {
+        let clusters = database_clusters(&self.client, &self.namespace);
+        let Some(object) = request(clusters.get_opt(cluster)).await? else {
+            return Ok(None);
+        };
+        ensure!(
+            kept_by_release(&object, release),
+            "Cluster {cluster} does not belong to {release}"
+        );
+        project_database(&object)?;
+        Ok(Some(RestoreCluster {
+            uid: object.metadata.uid.context("Cluster has no UID")?,
+            deleting: object.metadata.deletion_timestamp.is_some(),
+            data: object.data,
+        }))
+    }
+
+    /// Report failed database Jobs while the Cluster waits for recovery.
+    pub async fn wait_for_recovery(&self, cluster: &str, deadline: Instant) -> anyhow::Result<()> {
+        use k8s_openapi::api::batch::v1::Job;
+
+        let jobs = Api::<Job>::namespaced(self.client.client(), &self.namespace);
+        let params = ListParams::default().labels(&format!("cnpg.io/cluster={cluster}"));
+        let failed = async {
+            loop {
+                for job in request(jobs.list(&params)).await?.items {
+                    if job
+                        .status
+                        .and_then(|s| s.conditions)
+                        .is_some_and(|conditions| {
+                            conditions
+                                .iter()
+                                .any(|c| c.type_ == "Failed" && c.status == "True")
+                        })
+                    {
+                        anyhow::bail!(
+                            "Database recovery Job {} failed for Cluster {cluster}. Check the archive and target time.",
+                            job.metadata.name.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        };
+        tokio::select! {
+            result = self.wait_database_cluster(cluster, deadline.saturating_duration_since(Instant::now())) => result,
+            result = failed => result,
+        }
+    }
+
+    /// The replacement uses the same pod and volume names. The Job bounds this wait.
+    pub async fn remove_restore_cluster(
+        &self,
+        cluster: &str,
+        uid: Option<String>,
+    ) -> anyhow::Result<()> {
+        let clusters = database_clusters(&self.client, &self.namespace);
+        if let Some(uid) = uid {
+            let options = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: Some(uid),
+                    resource_version: None,
+                }),
+                ..DeleteParams::foreground()
+            };
+            match request(clusters.delete(cluster, &options)).await {
+                Ok(_) => {}
+                Err(error) if status_matches(&error, 404, "NotFound") => {}
+                Err(error) => return Err(error).context("delete the previous database Cluster"),
+            }
+        }
+        let pods = Api::<Pod>::namespaced(self.client.client(), &self.namespace);
+        let volumes =
+            Api::<PersistentVolumeClaim>::namespaced(self.client.client(), &self.namespace);
+        let params = ListParams::default().labels(&format!("cnpg.io/cluster={cluster}"));
+        while request(clusters.get_opt(cluster)).await?.is_some()
+            || !request(pods.list(&params)).await?.items.is_empty()
+            || !request(volumes.list(&params)).await?.items.is_empty()
+        {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Ok(())
+    }
+
     pub async fn database_cluster_exists(&self, name: &str) -> anyhow::Result<bool> {
-        let clusters = self.database_clusters();
+        let clusters = database_clusters(&self.client, &self.namespace);
         Ok(request(clusters.get_opt(name)).await?.is_some())
     }
 }

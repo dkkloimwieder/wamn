@@ -16,6 +16,7 @@ serde_json = { workspace = true }
 serde-saphyr.workspace = true
 tokio = { workspace = true, features = ["macros", "process", "sync", "time"] }
 tracing.workspace = true
+url.workspace = true
 uuid = { workspace = true }
 wamn-digest.workspace = true
 wamn-registry.workspace = true

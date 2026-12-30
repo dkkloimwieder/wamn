@@ -85,6 +85,14 @@ pub fn control_service_account(org: &crate::OrgId) -> String {
     format!("wamn-control-{org}")
 }
 
+/// The account that CloudNativePG uses for project database pods.
+pub const DATABASE_ACCOUNT: &str = "wamn-database";
+
+/// The environment namespace identifies its bucket. The system database uses platform.
+pub fn backup_bucket(prefix: &str, namespace: &str) -> String {
+    format!("{prefix}-{namespace}")
+}
+
 /// Coordinates of one shared environment, without a project database.
 pub fn env_key(org: &crate::OrgId, env: &crate::EnvName) -> String {
     format!("{org}--{env}")

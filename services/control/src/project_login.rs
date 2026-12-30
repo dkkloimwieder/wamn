@@ -2,11 +2,47 @@
 //! `registry.project_env`. Control reads the login certificate and server CA
 //! from one Secret and keeps the PEM bytes in memory only.
 
+use std::sync::Arc;
+
 use anyhow::Context as _;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use wamn_envelope::encryption::{Envelope, KmsLocation};
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix};
+
+/// Keep only the last environment's envelope and its bounded data key cache.
+#[derive(Debug)]
+pub(crate) struct EnvironmentKms {
+    location: KmsLocation,
+    last: tokio::sync::Mutex<Option<(String, Arc<Envelope>)>>,
+}
+
+impl EnvironmentKms {
+    pub(crate) fn new(location: KmsLocation) -> Self {
+        Self {
+            location,
+            last: tokio::sync::Mutex::default(),
+        }
+    }
+
+    async fn envelope(&self, org: &OrgId, env: &EnvName) -> anyhow::Result<Arc<Envelope>> {
+        let key = wamn_registry::name::env_key(org, env);
+        let mut last = self.last.lock().await;
+        if let Some((name, envelope)) = last.as_ref()
+            && name == &key
+        {
+            return Ok(Arc::clone(envelope));
+        }
+        let envelope = Arc::new(wamn_key::from_kms(
+            &self.location.project,
+            &self.location.region,
+            &key,
+        )?);
+        *last = Some((key, Arc::clone(&envelope)));
+        Ok(envelope)
+    }
+}
 
 /// Control's reads of its project logins in its org.
 #[derive(Debug)]
@@ -64,12 +100,17 @@ impl ProjectLogins {
 
     pub(crate) async fn oauth_key(
         &self,
-        namespace: &str,
-    ) -> anyhow::Result<wamn_envelope::encryption::Envelope> {
+        env: &EnvName,
+        kms: Option<&EnvironmentKms>,
+    ) -> anyhow::Result<Arc<Envelope>> {
+        if let Some(kms) = kms {
+            return kms.envelope(&self.org, env).await;
+        }
+        let namespace = self.namespace(env).await?;
         let secret = self
             .kubernetes
             .namespaced_secret(
-                namespace,
+                &namespace,
                 wamn_platform_install::provision_org::OAUTH_SECRET,
             )
             .await?;
@@ -78,7 +119,7 @@ impl ProjectLogins {
             .and_then(|mut data| data.remove("key"))
             .context("environment OAuth Secret has no key")?;
         let bytes = zeroize::Zeroizing::new(key.0);
-        Ok(wamn_key::from_secret(&bytes)?)
+        Ok(Arc::new(wamn_key::from_secret(&bytes)?))
     }
 
     pub(crate) async fn login_in(
@@ -115,4 +156,21 @@ impl ProjectLogins {
             .ssl_client_cert_from_pem(certificate)
             .ssl_client_key_from_pem(key))
     }
+}
+
+#[tokio::test]
+async fn control_selects_the_connection_environment_key() -> anyhow::Result<()> {
+    let kms = EnvironmentKms::new(KmsLocation {
+        project: "test".into(),
+        region: "us-central1".into(),
+    });
+    let org = "acme".parse()?;
+    let dev = "dev".parse()?;
+    let first = kms.envelope(&org, &dev).await?;
+    assert_eq!(kms.last.lock().await.as_ref().unwrap().0, "acme--dev");
+    assert!(Arc::ptr_eq(&first, &kms.envelope(&org, &dev).await?));
+    let second = kms.envelope(&org, &"prod".parse()?).await?;
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(kms.last.lock().await.as_ref().unwrap().0, "acme--prod");
+    Ok(())
 }

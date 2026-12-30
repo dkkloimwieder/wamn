@@ -1,4 +1,4 @@
-import { createEffect, createSignal, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { AlertDialog } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
@@ -22,7 +22,7 @@ import { RecordPage, MissingPage, Page, RecordLink } from "./page";
 import { AccessTable, GrantMembership } from "./membership";
 import { errorMessage, value } from "./outcome";
 import { outcomeMessage } from "./host-client";
-import { ControlHome } from "./control-home";
+import { ControlHome, EnvironmentStatus } from "./control-home";
 import { Roles, Role } from "./roles";
 import { createToggleJobs, type EnvironmentJob } from "./job-status";
 import { Environment } from "./env";
@@ -261,14 +261,20 @@ function jobNotStarted(envelope: unknown) {
 }
 
 function ProjectPage(props: ScreenProps): JSX.Element {
+  const [envs, setEnvs] = createSignal<readonly EnvListResultEnvs[]>([]);
   const name = () => props.params.project!;
   const [confirming, setConfirming] = createSignal(false);
   const [writeError, setWriteError] = createSignal<string>();
   const jobs = createToggleJobs(() => load.run(load.refresh));
   const load = createProjectLoad(
     props,
-    async (current) => (await listProjectMembers(props, current)) !== undefined,
+    async (current) => {
+      const listed = await listProjectMembers(props, current);
+      if (listed) setEnvs(listed.envs);
+      return listed !== undefined;
+    },
     () => {
+      setEnvs([]);
       jobs.start([]);
       setConfirming(false);
       setWriteError(undefined);
@@ -325,6 +331,9 @@ function ProjectPage(props: ScreenProps): JSX.Element {
       >
         <jobs.Jobs transport={props.transport} project={name()} />
       </RecordPage>
+      <Show when={state() !== "inactive"}>
+        <For each={envs()}>{(entry) => <EnvironmentStatus screen={props} project={name()} env={entry.name} />}</For>
+      </Show>
       <AlertDialog open={confirming()} onOpenChange={setConfirming}>
         <AlertDialog.Portal>
           <AlertDialog.Overlay />

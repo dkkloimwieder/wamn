@@ -78,7 +78,7 @@ pub(super) async fn run(
         env,
         deadline,
         matches!(mode, Mode::Compute { .. }),
-        async |platform, lock| {
+        async |platform, lock, _| {
             let terminal = {
                 let mut client = lock.client().await;
                 let mut transaction = provisioning_transaction(&mut client).await?;
@@ -122,6 +122,10 @@ pub(super) async fn run(
                 stop_compute(platform, lock, org, env).await?;
                 None
             } else {
+                super::restore::check_clusters(lock, org, env, &[], async |cluster| {
+                    platform.cluster.database_cluster_exists(cluster).await
+                })
+                .await?;
                 super::runtime::resolve_platform(platform).await?;
                 let digests = match mode {
                     Mode::Refresh { inputs_digest } => Some((
@@ -258,6 +262,16 @@ async fn pause_reader(
     capacity: HostCapacity,
 ) -> anyhow::Result<()> {
     let connection = connection_for(triple, instance, &platform.cluster.namespace);
+    let target = &platform.cluster;
+    if !target
+        .database_cluster_exists(&name::project_cluster(&connection.database))
+        .await?
+    {
+        let reader = target
+            .require_ownership(triple, &connection.database)
+            .await?;
+        return target.stop_reader(triple, reader).await;
+    }
     super::operation::publication_selection(
         platform,
         &connection,
@@ -365,6 +379,8 @@ pub(super) async fn read_projects<'a>(
             apply: ProjectApply {
                 event_retention: applied.event_retention,
                 pending_capacity: applied.pending_capacity,
+                archive: applied.archive,
+                recovered_from: applied.recovered_from,
                 database: applied.database,
                 postgres: settings,
                 schemas: applied.schemas,
@@ -401,7 +417,7 @@ pub(super) async fn apply(
         let release = ProjectRelease::new(platform, &triple, &connection, capacity)?;
         match source {
             Source::Selected(document, app) => {
-                apply_project(
+                prepare_project(
                     &release,
                     lock,
                     &instance,
@@ -418,7 +434,7 @@ pub(super) async fn apply(
                 })?;
             }
             Source::Saved(apps) => {
-                apply_project(&release, lock, &instance, apply, apps.iter(), None)
+                prepare_project(&release, lock, &instance, apply, apps.iter(), None)
                     .await
                     .with_context(|| format!("refresh project {triple}"))?;
             }
@@ -501,6 +517,8 @@ pub(super) struct ProjectApply<'a> {
     pub event_retention: super::document::EventRetention,
     pub pending_capacity: Option<HostCapacity>,
     pub database: Database,
+    pub archive: String,
+    pub recovered_from: Option<configuration::Recovery>,
     pub postgres: &'a PostgresSettings,
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
     pub tables: Option<Vec<wamn_package::package_schema::PublicationTable>>,
@@ -512,6 +530,9 @@ impl ProjectApply<'_> {
         AppliedProjectSettings {
             event_retention: self.event_retention,
             pending_capacity: Some(self.sizing.requested),
+            archive: self.archive,
+            recovered_from: self.recovered_from,
+            restoring: None,
             database: self.database,
             postgres: self.postgres.clone(),
             nats_public_key,
@@ -521,7 +542,7 @@ impl ProjectApply<'_> {
     }
 }
 
-async fn apply_project<'a>(
+async fn prepare_project<'a>(
     release: &ProjectRelease<'_>,
     lock: &LifecycleLock,
     instance: &InstanceSuffix,
@@ -532,7 +553,6 @@ async fn apply_project<'a>(
     let platform = release.platform;
     let triple = release.triple;
     let connection = release.connection;
-    let owner = connection.to_json()?;
     let registered = env_sql_effects::capture_registration(lock, triple)
         .await?
         .is_some();
@@ -567,26 +587,79 @@ async fn apply_project<'a>(
     release.recover(selected).await?;
     release.require_current_runs_finished(selected).await?;
     let applied = project.with_reader_key(broker::configure_project(platform, triple).await?);
-    let paused = env_sql_effects::capture_gap_open(lock, triple).await?;
-    let mut values = chart_values::project_values(
-        platform,
-        triple,
+    apply_project(
+        release,
+        lock,
         instance,
-        connection,
-        &applied,
-        sizing.requested,
+        applied,
         apps,
+        ProjectMode::Normal {
+            configure,
+            capacity: sizing.requested,
+            wait_for_limits,
+            registered,
+        },
+    )
+    .await
+}
+
+pub(super) enum ProjectMode<'a> {
+    Normal {
+        configure: Option<(&'a EnvDocument, Option<&'a AppName>)>,
+        capacity: HostCapacity,
+        wait_for_limits: bool,
+        registered: bool,
+    },
+    Restore {
+        capacity: HostCapacity,
+        deadline: tokio::time::Instant,
+    },
+}
+
+pub(super) async fn apply_project<'a>(
+    release: &ProjectRelease<'_>,
+    lock: &LifecycleLock,
+    instance: &InstanceSuffix,
+    applied: AppliedProjectSettings,
+    apps: impl Iterator<Item = &'a AppName>,
+    mode: ProjectMode<'_>,
+) -> anyhow::Result<()> {
+    let platform = release.platform;
+    let triple = release.triple;
+    let connection = release.connection;
+    let owner = connection.to_json()?;
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    let (capacity, registered, wait_for_limits, configure, restore) = match mode {
+        ProjectMode::Normal {
+            capacity,
+            registered,
+            wait_for_limits,
+            configure,
+        } => (capacity, registered, wait_for_limits, configure, None),
+        ProjectMode::Restore { capacity, deadline } => (capacity, true, true, None, Some(deadline)),
+    };
+    let paused = restore.is_some() || env_sql_effects::capture_gap_open(lock, triple).await?;
+    let mut values = chart_values::project_values(
+        platform, triple, instance, connection, &applied, capacity, apps,
     )?;
     values["cdcReader"]["pause"] = paused.into();
-    release.require_current_runs_finished(None).await?;
-    super::release::reconcile_publication(platform, triple, instance, connection, &applied).await?;
-    let previous = release
-        .before_submit(lock, &applied, sizing.requested)
-        .await?;
-    env_sql_effects::save_project_applied(lock, triple, &applied).await?;
-    release.submit(&values).await?;
+    let deadline = if let Some(deadline) = restore {
+        release.submit(&values).await?;
+        platform
+            .cluster
+            .wait_for_recovery(&name::project_cluster(&connection.database), deadline)
+            .await?;
+        deadline
+    } else {
+        release.require_current_runs_finished(None).await?;
+        super::release::reconcile_publication(platform, triple, instance, connection, &applied)
+            .await?;
+        let previous = release.before_submit(lock, &applied, capacity).await?;
+        env_sql_effects::save_project_applied(lock, triple, &applied).await?;
+        release.submit(&values).await?;
+        release.wait_cluster(lock, previous).await?
+    };
     let capture = capture_configuration(connection.clone())?;
-    let deadline = release.wait_cluster(lock, previous).await?;
     super::release::wait_database(platform, connection, &capture, deadline).await?;
     // A restart can close the probe connection while waiting for the new limits.
     if wait_for_limits {
@@ -604,6 +677,18 @@ async fn apply_project<'a>(
         triple,
         async |project_lock| {
             database::configure_database(&mut *project_lock.client().await, connection).await?;
+            if restore.is_some() {
+                return super::restore::initialize(
+                    platform,
+                    lock,
+                    triple,
+                    instance,
+                    connection,
+                    &owner,
+                    applied.event_retention,
+                )
+                .await;
+            }
             env_sql_effects::fill(
                 &platform.system_transaction_url,
                 &owner,

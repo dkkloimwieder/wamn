@@ -117,14 +117,24 @@ Decisions 8 and 24.4 cover deliverables 1 to 4 in the action list under "Connect
 
 ### E. Cloud and production (carried in: Epic 7, `wamn-der5n`)
 
+**Owner decision, 2026-12-29** (`wamn-rjxc3`). [T6 and T7](review-restructure.md#t6-system-database-and-key-custody) replace the open grant options and the earlier kind restriction.
+
+- Start databases from archives after database or Kubernetes cluster loss. Recovery excludes loss of a Google region.
+- Each environment has one bucket and one database service account for all its project databases.
+- The system database has a separate bucket and account. Its restore ends all sign-in sessions.
+- Each environment has its own encryption key. Identity has a separate key.
+- No WAMN account can change bucket settings. Environment accounts have no bucket administration rights.
+- Keep deleted objects recoverable for 30 days.
+- With a destination, production defaults to daily backups with 14 days of retention. Elsewhere, enable backups explicitly.
+
 This is the repository plan's Epic 7. It was the open epic when the benchmarks began. 15 of its 26 beads are closed; 11 are open (bead export). Entries marked "no cluster" can be built and checked on kind.
 
 | Work | Source | State |
 | --- | --- | --- |
 | A new GKE cluster, created with Dataplane V2 so it enforces NetworkPolicy from the start | T16 | No cluster exists. Needs authorization. |
-| System database backup and a written recovery procedure | T6; this audit's Action list | Open. One instance, no backup (F, `deploy/charts/infrastructure/templates/system-database.yaml`). Whether it can be tested on the kind object store is NV. |
+| System database backup and recovery | T6 | See [backup and recovery](../operations/backup-and-recovery.md) and `wamn-rjxc3`. |
 | The key table encrypted under a cloud KMS key that outlives the cluster | T6 | Open. |
-| A backup bucket per environment; database pods reach it by Workload Identity; one backup and one restore on GKE; the backup sidecar under the `restricted` policy | T7; `wamn-der5n.16`, `wamn-rpneb` | Open. The grant scope has three options in T7 and is decided with the GKE check. |
+| Environment backup access through Workload Identity | T7, `wamn-der5n.16`, `wamn-rpneb` | Verify backup, restore and the restricted pod policy on GKE. |
 | An Artifact Registry repository per org, its publish identity and the 15-minute push token | T8; `wamn-der5n.15` | Open. |
 | Immutable tags on the registry, and a read of each repository's retention policy | Decision 9; Action list | Ruled. Needs the owner's authorization for the GCP change. |
 | A certificate and DNS records per org | T16; `wamn-der5n.17` | Open. |
@@ -248,7 +258,7 @@ Each step has its own deadline inside the drain bound.
 | PC-02 | The application is a `WorkloadDaemonSet` with one instance on each host; `host_pods` defaults to 1. A sole host has no alternative during failure or replacement. Graceful shutdown serves/drains requests within its bound; it does not invariably cut them. | `deploy/charts/app/templates/workloads.yaml`, `services/host/src/host.rs`, env schema (F) | High availability risk with one host | Decision 1; rollout interruption remains unmeasured. |
 | PC-04 | Done on main. The commit and rollback batches end the transaction and reset the session with no transaction id test. An early guest `COMMIT` on a write is still refused: the commit batch calls `platform.require_caller()`, and the caller settings end with the transaction. | `operation_sql/identity.rs::finish_guest_transaction`, `operation_sql/write_log.rs`, `deploy/sql/project/0002_write_log_functions.sql` (F) | None | None. Built. |
 | AC-02 | A `drain_bound_seconds` of 1 to 17 passes the schema, the Rust check and the SQL check, then fails the env chart render during apply. The chart needs the drain delay plus 13. | `crates/env/env.schema.json`, `crates/env/src/env/document/plan.rs::require_settings`, `deploy/charts/env/templates/host.yaml` (F) | Low | None. Known issue, ruled 2026-12-10: no minimum is added. The chart refuses the value during apply with a clear message. |
-| K8s-Prod | The system database chart configures one instance and no backup. Permanent database/storage loss has no configured recovery backup in this deployment; a pod restart alone is not such a loss. Independent live/manual backups were not inspected. | `deploy/charts/infrastructure/templates/system-database.yaml`, project-only backup configuration (F) | High | System backup and recovery qualification. Wanted since 2026-11-20. Not built in the chart. |
+| K8s-Prod | System database recovery requires a configured destination and a usable archive. | `deploy/charts/infrastructure/templates/system-database.yaml` | High | Verify recovery under group E. |
 | NEW-1 | Mostly fixed on main. What remains: connects are refused from the end of the drain delay (5 s by default) until the stopped host's address is removed, about 30 s later (I; the operator's side is NV). | `host.rs::stop_combined_after`, `deploy/charts/env/values.yaml` (F) | Medium with two hosts | Decision 1's cluster test. |
 | V-1 | Bounded on main. A client that holds a connection delays the later steps until the HTTP deadline, and the host then exits with an error. | `host.rs::drain_ingress` (F) | Low | None. |
 | V-2 | A draining host refuses new starts while the operator may still choose it (the operator's side is NV). A placement is delayed during a drain when there are two or more hosts (I). | `commands.rs::WorkloadDrain::start` (F) | Low | None. An earlier version said this goes away. It does not. |
@@ -1282,7 +1292,7 @@ This is the implementation plan, not authorization to deploy or run a cluster ex
 
 | Item | Required sequencing / completion |
 | --- | --- |
-| System database backup | Configure the existing backup mechanism for the system database and establish its recovery procedure before relying on retained platform data. Project backups do not cover it. This is ready work, not waiting on logging. After a system database restore, both project copies are reset before control starts: the user authority versions and the environment status version (`wamn-3r37t.9`, external audit R7). The operator then compares the copied status with the restored system database before traffic reopens ([backup and recovery](../operations/backup-and-recovery.md), `deploy/sql/restore-*.sql`). After the reset, a user who still has access keeps the authored roles, because no earlier version is stored. A user without access is disabled and loses all roles, as always. Control copies the user authority of active and inactive environments at startup and every minute. Env apply is for active environments only. The backup itself is not configured. |
+| System database backup | See [group E](#e-cloud-and-production-carried-in-epic-7-wamn-der5n). System setup advances both versions. Check project status and disabled users before traffic resumes. |
 | PG19 and Part A/DEP-01 acceptance | Source fixes and PG19 image preparation are in the combined acceptance candidate. Qualify the exact head; complete the retained journey/throttle obligations and record actual outcomes. PG19 must pass before new publication work. [E1] |
 | Capture for the project's life, DEP-02 | Run the capture window test, then build the rest of 27.3 (Plan of work, steps A5 and A6); keep map and grant ownership. No exclusion list. |
 | Consumer retention boundary, RET-01 | Align delivery language with the configured byte/age limits and qualify a lagging consumer. No workflow implementation change or new replay service is authorized by this finding. [E4] |

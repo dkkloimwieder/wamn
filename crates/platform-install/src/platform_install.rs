@@ -90,15 +90,11 @@ pub(crate) async fn install_infrastructure(
     charts: &Path,
     values: &Path,
     api_server: &[Value],
+    overrides: &Value,
 ) -> anyhow::Result<()> {
     let infrastructure = charts.join("infra");
     let chart_values =
         tempfile::NamedTempFile::new().context("create resolved infrastructure values")?;
-    let write_values = |phase| {
-        let file = std::fs::File::create(chart_values.path())
-            .context("open resolved infrastructure values")?;
-        write_chart_values(phase, file)
-    };
     let values = &[values, chart_values.path()];
     let (cert_manager_configured, cnpg_configured) = tokio::try_join!(
         org_resources::webhook_configured(target, CERT_MANAGER_WEBHOOK),
@@ -107,14 +103,26 @@ pub(crate) async fn install_infrastructure(
     // Helm resolves resource types before it applies the release. Install the
     // Certificate and Cluster definitions and their webhooks in the first pass.
     if !cert_manager_configured || !cnpg_configured {
-        write_values(ChartPhase::InfrastructureOperators(api_server))?;
+        write_chart_values(
+            ChartPhase::InfrastructureOperators(api_server),
+            chart_values.as_file(),
+        )?;
         upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
         tokio::try_join!(
             org_resources::wait_for_webhook_ca(target, CERT_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT),
             org_resources::wait_for_webhook_ca(target, CNPG_WEBHOOK, ROLLOUT_TIMEOUT),
         )?;
     }
-    write_values(ChartPhase::Infrastructure(api_server))?;
+    if !overrides["systemDatabase"]["bucket"].is_null()
+        && !wamn_kubernetes::deployment_components::object_store_defined(target).await?
+    {
+        // The plugin templates install the ObjectStore CRD after cert-manager starts.
+        let mut plugin = infrastructure_values(api_server, true);
+        plugin["systemDatabase"]["enabled"] = false.into();
+        serde_json::to_writer(std::fs::File::create(chart_values.path())?, &plugin)?;
+        upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
+    }
+    serde_json::to_writer(std::fs::File::create(chart_values.path())?, overrides)?;
     upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
     org_resources::wait_for_webhook_ca(target, TRUST_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await
 }

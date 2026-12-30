@@ -25,7 +25,7 @@ data:
   podRegistry: {{ .Values.podRegistry | default "wamn-registry.platform.svc.cluster.local:5000" | quote }}
   {{- end }}
   registryEgress: {{ .Values.registryEgress | toJson | quote }}
-  {{- $collect := and .Values.logs.enabled (not (empty .Values.objectStore)) }}
+  {{- $collect := and .Values.logs.enabled (not (empty (.Values.objectStore | default dict).address)) }}
   logsEnabled: {{ $collect | quote }}
   {{- if $collect }}
   {{- $defaults := .Files.Get "logs-values.yaml" | fromYaml }}
@@ -34,7 +34,11 @@ data:
   logRegion: {{ required "Set the collector region." $defaults.objectStore.region | quote }}
   {{- end }}
   {{- with .Values.objectStore }}
-  objectStore: {{ dict "origin" (include "wamn-platform.objectStoreOrigin" $) "egress" .egress | toJson | quote }}
+  {{- $store := pick . "egress" }}
+  {{- if .address }}
+  {{- $_ := set $store "origin" (include "wamn-platform.objectStoreOrigin" $) }}
+  {{- end }}
+  objectStore: {{ $store | toJson | quote }}
   {{- end }}
   workloadNetwork: {{ .Values.workloadNetwork | toJson | quote }}
   {{- if .Values.nodeRoles }}
@@ -51,6 +55,9 @@ data:
   {{- end }}
   postgresImage: {{ include "wamn-platform.postgresImage" . | quote }}
   {{- with .Values.postgres.backup }}
+  {{- if not ($.Values.objectStore | default dict).egress }}
+  {{- fail "postgres.backup requires objectStore.egress" }}
+  {{- end }}
   postgresBackup: {{ . | toJson | quote }}
   {{- end }}
   {{- range $family, $name := $poolers.names }}

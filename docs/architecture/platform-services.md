@@ -93,6 +93,14 @@ Each [authority class](../../crates/identity-protocol/src/authority_class.rs) se
 CloudNativePG manages the [certificate logins](../../deploy/charts/project/templates/cluster.yaml), and cert-manager writes their client certificates and keys into [Secrets](../../deploy/charts/project/templates/login-certificates.yaml).
 The cluster, its consumers, and its Secrets share the org namespace. The shared SQLx constructor verifies the server certificate with the cluster CA.
 
+## Database backups
+
+CloudNativePG uses the Barman Cloud plugin for base backups and write-ahead logs.
+Project databases share the database service account and bucket of their environment.
+The system database has a separate account and bucket.
+Each Cluster writes to its own path. [Recovery](../operations/backup-and-recovery.md) reads a source archive and starts a new archive there.
+The registry keeps the project recovery source and target time for later applies.
+
 ## Local devices
 
 Only the edge serves [`wamn:device/bytes@0.1.0`](../../wit/wamn-device/package.wit).
@@ -172,6 +180,11 @@ The [REST connector](../../packages/integrations/rest_connector/README.md) carri
 It calls the registered command of the separate consumer application, then advances its checkpoint after success.
 
 The integration selects its authentication scheme with `auth_type`.
+Control and the environment host use the same environment key for connection credentials and OAuth tokens.
+Control also uses this key for the OAuth verifier. It signs and verifies callback state with a separate org key.
+In Cloud KMS, the environment key is `<org>--<env>` in the `wamn` key ring.
+Identity alone uses the `platform` key in that ring for session and NATS signing keys.
+
 `platform.credential_value` holds encrypted secret fields. The connection generation holds public authentication fields under `parameters.auth`.
 Connection administration accepts only the `parameters.auth` fields that the selected auth type declares.
 The host reads both objects and applies the selected scheme.

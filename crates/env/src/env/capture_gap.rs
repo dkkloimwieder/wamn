@@ -30,8 +30,9 @@ pub(super) async fn recover(
     system: &LifecycleLock,
     triple: &Triple,
 ) -> anyhow::Result<RecoveredCaptureGap> {
-    env_sql_effects::require_project_applied(system, triple).await?;
-    let instance = env_sql_effects::instance(system, triple).await?;
+    let (instance, _) = env_sql_effects::read_project_applied(system, triple)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("project {triple} has no applied chart settings"))?;
     let owner =
         wamn_postgres::database::connection_for(triple, &instance, &platform.cluster.namespace);
     let capture = wamn_postgres::database::capture_configuration(owner)?;

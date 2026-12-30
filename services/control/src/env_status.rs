@@ -17,9 +17,7 @@ use wamn_routes::host_wire::EnvStatusResult;
 pub(crate) async fn read(
     api: &KubernetesApi,
     namespace: &str,
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-    env: &wamn_registry::EnvName,
+    triple: &wamn_registry::Triple,
 ) -> anyhow::Result<EnvStatusResult> {
     let params = ListParams::default();
     let deployments = Api::<Deployment>::namespaced(api.client(), namespace);
@@ -53,9 +51,9 @@ pub(crate) async fn read(
         }
     });
     status::runtime_status(
-        org,
-        project,
-        env,
+        &triple.org,
+        &triple.project,
+        &triple.env,
         deployments,
         workload_list.iter().map(workload_data),
     )

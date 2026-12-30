@@ -92,7 +92,7 @@ Each library has one concern.
 | `test-support/fixture-package` | Platform fixture application paths and inputs |
 | `tests/journey-tests` | Tests across services through product commands and routes |
 | `xtask` | Repository tasks, build orchestration, and test selection |
-| `deploy/charts/infrastructure` | Cluster operators and system PostgreSQL |
+| `deploy/charts/infrastructure` | Cluster operators, system PostgreSQL and its backups |
 | `deploy/charts/platform` | Shared identity, edge, NATS, database Poolers, and runtime operator |
 | `deploy/charts/org` | Org resources |
 | `deploy/charts/env-boundary` | Environment namespaces, access, quotas, worker configuration, and NATS user Secrets |
@@ -123,7 +123,9 @@ Only overlays compose with their pinned bases.
 ## Environment lifecycle
 
 One YAML file declares the projects, applications, and connection pins of an environment.
-Each project sets its database size and can enable backups.
+Each project sets its database size and backup policy.
+With a platform destination, production defaults to daily [backups](../operations/backup-and-recovery.md) with 14 days of retention.
+Other environments default to backups off.
 The registry stores the applied settings and one version per connection name in the environment.
 Helm stores the org release in `wamn-helm-<org>`.
 Helm stores host, project, and application releases in `wamn-helm-<org>--<env>`. The environment and project workers can read and write the records in their environment. Projects in the same environment share that access.

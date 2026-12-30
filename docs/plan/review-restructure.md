@@ -44,8 +44,8 @@ See [Isolation and access](../structure.md#isolation-and-access) for the current
 
 | # | Severity | Finding | Target | In code |
 | --- | --- | --- | --- | --- |
-| 5 | High | The system database is one instance with no backup, and holds the NATS operator root and every account key. | T6 | Open. |
-| 6 | High | One backup credential for all orgs (`project/templates/cluster.yaml` ObjectStore). | T7 | Open. |
+| 5 | High | System database loss puts the NATS operator root and all account keys at risk. | T6 | Open. |
+| 6 | High | Shared backup credentials would expose other organizations to data loss. | T7 | Open. |
 | 14 | Medium | Guest SQL could replace the caller in `platform.tx_identity` after ending the host transaction. | See the current trust decision in T14. | Closed by C1-01 (`aae9e16ec`). The owner changed the transaction rule on 2026-12-09. |
 | 15 | Low | Single-instance project clusters block node drain. | `enablePDB: false` when `instances` is 1. | Open. |
 
@@ -53,27 +53,37 @@ Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is s
 
 ### T6. System database and key custody
 
-- The system database gets a backup. Production runs more than one instance. During development it runs one.
+**Owner decision, 2026-12-29** (`wamn-rjxc3`).
+
+- Recover from database loss or loss of the whole Kubernetes cluster. Loss of a Google region is outside this scope.
+- The system database has its own backup bucket and database service account in `platform`.
+- A database can start from an archive. A system database restore ends all sign-in sessions.
+- If the system Cluster is absent, [infrastructure deployment](../operations/deployment.md#deployment) requires `--system-database new` or `--system-database restore`.
+- After Identity stops, [keep traffic blocked](../operations/backup-and-recovery.md#restore-the-system-database) for at least 15 minutes.
+- Only active [project users](../architecture/data-access.md#actors) need unique email addresses. Invitations never reuse old rows.
+- Identity and each environment have separate encryption keys. Keep the keys outside the cluster.
+- Production requires multiple system database instances. Development uses one.
 - Direct NATS signing. Closed in A1 (`1fb3eb34e`). The operator root key stays in the system database and signs the operator JWT and every account JWT. Each account key signs its own user JWTs. Revocation entries never clear (`wamn-der5n.1`).
-- Identity is trusted with every key. The key table is encrypted under a cloud KMS key on GCP, and that key outlives the cluster so a restore works.
+- On GCP, Cloud KMS protects the Identity key table.
 - System connection budget. Closed in E5.6 (`c3eb6fb6c`) and kept by audit item M-07 (`b9b4c9474`). `deploy/charts/infrastructure/templates/system-database.yaml::spec.postgresql.parameters.max_connections` fixes the limit at 320. `deploy/charts/platform/templates/system-database-poolers.yaml::spec.pgbouncer.parameters` takes the Pooler totals from chart values for reload.
 
 ### T7. Backups and files
 
-- No org may read or delete another org's backups, and dev may not reach prod's.
-- Target. Postgres pods use GKE Workload Identity Federation to reach the backup bucket without a stored key.
-- One backup bucket per environment, with uniform bucket-level access. Each database cluster writes under `<cluster>/wal/`. No managed folders. Each project database is its own cluster, so each prefix belongs to one project in one environment. Managed folders can be added later on the same prefixes with no data move.
-- The environment provisioning command creates the environment's bucket. Org and environment separation rest on the bucket boundary, not on IAM conditions inside a shared bucket. The system database backup uses the same mechanism under `platform`. Whether env apply makes any cloud IAM change depends on the grant scope below.
-- During provisioning, grant the environment account admin access to its own backup bucket. Decide database pod access separately under the grant scope below.
-- Project backup configuration. V2-01 (`e7cd051af`) closed the configuration work. `crates/platform-install/src/env_install.rs::chart_inputs` passes the installation configuration to the environment. `crates/env/src/platform_env.rs::database_values` gives the project chart the endpoint, bucket and Secret name. `crates/env/src/env/chart_values.rs::project_values` leaves `networkPolicy.objectStorage` at its empty default. The operator must allow database pods to reach the backup endpoint. Backup activation stays open for Epic 7 (`wamn-rpneb`, owner ruling 2026-12-01).
-- A restore runs as a new cluster `<name>-restore` in the same environment and reads the source prefix in the same bucket. Its access follows the grant scope below.
+**Owner decision, 2026-12-29** (`wamn-rjxc3`). [T6](#t6-system-database-and-key-custody) defines the recovery scope and key ownership.
+
+- Give each environment a separate bucket with uniform bucket-level access. Keep development and production separate.
+- All project databases in one environment share its database service account. Only database pods use it, including recovery pods.
+- Grant object access only to the database account for that bucket. On GKE, use Workload Identity Federation.
+- No WAMN account can change bucket settings. The environment account has no bucket administration rights.
+- Keep deleted objects recoverable for 30 days.
+- With a destination, production enables daily backups by default and keeps them for 14 days.
+- Other environments require explicit activation. On kind, use the local S3 endpoint.
+- Each Cluster has its own path. Recovery reads an existing archive and writes a new one.
+- See [backup and recovery](../operations/backup-and-recovery.md) for configuration, network access and recovery procedures.
+- V2-01 (`e7cd051af`) added project backup configuration. The 2026-12-29 decision sets the activation defaults.
 - R2-01 Helm watcher fix (`1b2b2fa4e`). `crates/kubernetes/src/helm.rs::mutation_arguments` selects `--wait=watcher` for `Wait::DeleteUntil` within the operation Job deadline.
-- The pods need an egress rule to the metadata server.
-- Run one backup and one restore on GKE. If the plugin path fails, the fallback is a cloud service account and key per environment. On kind, `tests/journey-tests/tests/lifecycle.rs::data_delete_removes_resources_kept_by_plain_delete` observes deletion of the Cluster and certificates.
-- With a backup on, a project data delete removes the Cluster and the ObjectStore (R2-01, proven on kind only with a hand-made ObjectStore).
-- On GKE, make sure that the CloudNativePG backup sidecar passes the `restricted` pod security policy. The kind run covered the instance, init, join, and Pooler pods. It ran without backups.
-- Grant scope (open, Epic 7). The host calls the metadata server at run time for its KMS key (`services/host/src/host.rs`, `wamn_key::from_kms`) (F), so one grant to every service account of the environment namespace would let host pods, which run tenant code, read and write backups. Options: one bucket grant per database cluster account (env apply then makes one binding per project); a separate namespace for the environment's database clusters, with one grant made by the provisioning command; or one shared CloudNativePG service account, if CloudNativePG allows it (Not verified). Decided with the GKE check.
-- On kind, backups stay off.
+- Verify backup and restore on GKE. Check the backup sidecar under the `restricted` pod security policy.
+- Project data deletion removes the Cluster and ObjectStore. The operator removes the archived objects separately.
 
 **Files.** Application files go through a blobstore connection, an integration of type `gcs` or `s3` (`crates/connection-type/src/lib.rs::blobstore_v1`) (F).
 
@@ -425,7 +435,6 @@ Do not build a fault-injection framework, a crash-point matrix, a WIT-wide prope
 
 ## 9. Not decided
 
-- The restore cluster's backup grant is open in T7.
 - Measure the authority copy period. Control currently uses 60 seconds.
 - Measure the NATS limits before changing the provisional defaults.
 - Translated field labels remain undesigned.

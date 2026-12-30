@@ -9,6 +9,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use tokio::signal::unix::{SignalKind, signal};
 use wamn_kubernetes::Target;
 use wamn_platform_install::{
+    install::{Releases, SystemDatabase},
     platform_install::{app_chart_reference, registry_egress},
     release_chart::bundle,
 };
@@ -20,6 +21,8 @@ pub enum ProductPlatformCommand {
     Deploy(DeployArgs),
     /// Apply the installed platform bundle to all active environments.
     Rollout,
+    /// Show system database backup and WAL archiving status.
+    Status,
 }
 
 #[derive(Debug, Args)]
@@ -32,6 +35,15 @@ pub struct DeployArgs {
     /// Select the deploy step. The platform step includes enabled log collection.
     #[arg(long, value_enum)]
     only: Option<DeployChart>,
+    /// Required when infrastructure creates the system Cluster. Restore uses systemDatabase.recovery.
+    #[arg(long, value_enum)]
+    system_database: Option<DatabaseChoice>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum DatabaseChoice {
+    New,
+    Restore,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -48,6 +60,18 @@ pub async fn run_product(
     match command {
         ProductPlatformCommand::Deploy(args) => {
             interruptible(pin!(deploy(&args, registry_auth_file)), None).await
+        }
+        ProductPlatformCommand::Status => {
+            let target = Target::developer("platform")
+                .await
+                .map_err(|_| anyhow::anyhow!("cannot open the Kubernetes context"))?;
+            let backup = wamn_env::status::system_backup_status(&target).await;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"backup": backup}))?
+            );
+            anyhow::ensure!(backup.problem.is_none(), "system database backup problem");
+            Ok(())
         }
         ProductPlatformCommand::Rollout => {
             let ca_paths = crate::package_verbs::registry_ca_paths();
@@ -73,10 +97,15 @@ async fn deploy(args: &DeployArgs, registry_auth_file: Option<&Path>) -> anyhow:
         &target,
         &chart.directory().join("platform"),
         &values,
-        infrastructure,
+        Releases {
+            infrastructure,
+            registry_egress,
+        },
         &app_chart,
-        registry_egress,
-        !matches!(args.only, Some(DeployChart::Infrastructure)),
+        args.system_database.map(|choice| match choice {
+            DatabaseChoice::New => SystemDatabase::New,
+            DatabaseChoice::Restore => SystemDatabase::Restore,
+        }),
     )
     .await
 }

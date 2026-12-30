@@ -2,7 +2,7 @@
 
 use schemars::JsonSchema;
 use schemars::r#gen::{SchemaGenerator, SchemaSettings};
-use schemars::schema::Schema;
+use schemars::schema::{Schema, SchemaObject, SubschemaValidation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wamn_registry::{EnvName, ProjectId};
@@ -131,6 +131,19 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 
 fn nullable<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
     Option::<T>::json_schema(generator)
+}
+
+/// The TypeScript generator drops a null that is listed beside enum values.
+fn nullable_enum<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
+    let any_of = vec![T::json_schema(generator), <()>::json_schema(generator)];
+    SchemaObject {
+        subschemas: Some(Box::new(SubschemaValidation {
+            any_of: Some(any_of),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+    .into()
 }
 
 fn openapi_schema(schema: &mut Value) {

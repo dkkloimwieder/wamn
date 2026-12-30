@@ -82,12 +82,14 @@ rules:
   {{- with .backup }}
   - apiGroups: [barmancloud.cnpg.io]
     resources: [objectstores]
-    resourceNames: [{{ printf "%s-store" $.Values.cluster.name | quote }}]
+    resourceNames: [{{ include "project.objectStore" $.Values.cluster.name | quote }}]
     verbs: [get, patch]
+  {{- if .enabled }}
   - apiGroups: [postgresql.cnpg.io]
     resources: [scheduledbackups]
     resourceNames: [{{ printf "%s-backup" $.Values.cluster.name | quote }}]
     verbs: [get, patch]
+  {{- end }}
   {{- end }}
   {{- end }}
   {{- with $.Values.database }}
