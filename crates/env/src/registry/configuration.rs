@@ -60,7 +60,7 @@ pub struct Recovery {
 pub struct Restoring {
     pub source: Recovery,
     pub archive: String,
-    /// Archives starting with this attempt are unfinished and cannot be sources.
+    /// While recovering or awaiting deploy, exclude this and later archives as sources.
     pub first_unfinished_archive: String,
     pub phase: RestorePhase,
     pub writes_at_risk: bool,

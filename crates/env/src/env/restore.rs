@@ -172,13 +172,16 @@ fn recovery_windows(mut status: Value) -> anyhow::Result<BTreeMap<String, Window
     }
 }
 
-fn past_live(state: &Restoring) -> bool {
-    state.phase != RestorePhase::Live
+fn unfinished(state: &Restoring) -> bool {
+    matches!(
+        state.phase,
+        RestorePhase::Recovering | RestorePhase::AwaitingDeploy
+    )
 }
 
 fn require_status(previous: Option<&Restoring>, status: Option<&Value>) -> anyhow::Result<()> {
     ensure!(
-        status.is_some() || previous.is_some_and(past_live),
+        status.is_some() || previous.is_some_and(unfinished),
         "The existing Cluster has no backup status."
     );
     Ok(())
@@ -194,7 +197,8 @@ fn check_source(state: &Restoring, status: Option<Value>) -> anyhow::Result<()> 
     ensure!(
         windows
             .get(&source.archive)
-            .map_or(past_live(state), |window| window.covers(source.target_time)),
+            .map_or(unfinished(state), |window| window
+                .covers(source.target_time)),
         "The saved archive has no usable base backup."
     );
     Ok(())
@@ -202,6 +206,15 @@ fn check_source(state: &Restoring, status: Option<Value>) -> anyhow::Result<()> 
 
 // The 40-byte Cluster name leaves 23 bytes for "-r" and the UTC start time.
 const ARCHIVE_TIME: &str = "%Y%m%dt%H%M%S%6f";
+
+fn new_archive(cluster: &str, last: &str, now: DateTime<Utc>) -> anyhow::Result<String> {
+    let archive = format!("{cluster}-r{}", now.format(ARCHIVE_TIME));
+    ensure!(
+        archive.as_str() > last,
+        "The clock is behind the start of the last archive. Repeat the command later."
+    );
+    Ok(archive)
+}
 
 fn archive_start(cluster: &str, archive: &str) -> Option<NaiveDateTime> {
     if archive == cluster {
@@ -223,7 +236,9 @@ fn plan(
         to.is_none_or(|time| time <= now),
         "The recovery target is in the future. Current time is {now}."
     );
-    let retry = previous.filter(|state| past_live(state));
+    let last = previous.map_or(current, |state| state.archive.as_str());
+    let previous = previous.filter(|state| state.phase != RestorePhase::Finishing);
+    let retry = previous.filter(|state| unfinished(state));
     let current = retry.map_or(current, |state| state.source.archive.as_str());
     let current_start = archive_start(cluster, current).context("invalid project archive name")?;
     let windows = status.map(recovery_windows).transpose()?;
@@ -264,7 +279,7 @@ fn plan(
             anyhow::bail!("{description} No base backup exists yet.");
         }
     }
-    let archive = format!("{cluster}-r{}", now.format(ARCHIVE_TIME));
+    let archive = new_archive(cluster, last, now)?;
     Ok(Restoring {
         source: Recovery {
             archive: source.to_owned(),
@@ -301,6 +316,21 @@ fn action(previous: Option<&Restoring>, to: Option<DateTime<Utc>>, live: Option<
             RestorePhase::Live | RestorePhase::Recovering => Action::Wait,
         },
     }
+}
+
+fn archive_live(action: &Action, present: bool, previous: Option<&Restoring>) -> bool {
+    present
+        && matches!(action, Action::Start | Action::Replace)
+        && !previous.is_some_and(unfinished)
+}
+
+fn replace(cluster: &str, state: &mut Restoring, now: DateTime<Utc>) -> anyhow::Result<()> {
+    state.archive = new_archive(cluster, &state.archive, now)?;
+    // Do not allow a deploy while rebuilding a lost recovery.
+    if state.phase != RestorePhase::Live {
+        state.phase = RestorePhase::Recovering;
+    }
+    Ok(())
 }
 
 // Allow the archiver to retry before refusing replacement.
@@ -379,7 +409,7 @@ async fn cancel_restore(
         applied
             .restoring
             .as_ref()
-            .is_some_and(|state| !past_live(state)),
+            .is_some_and(|state| state.phase == RestorePhase::Live),
         "Cannot cancel recovery after database replacement."
     );
     applied.restoring = None;
@@ -425,7 +455,7 @@ pub(super) async fn run(
         .cluster
         .restore_cluster(&cluster, &release_name)
         .await?;
-    // Save the new archive only after the old Cluster and its volumes are gone.
+    // applied.archive changes only after the old Cluster and its volumes are gone.
     let live = existing.as_ref().map(|_| applied.archive.as_str());
     let previous = applied.restoring.as_ref();
     let action = action(previous, request.to, live);
@@ -433,7 +463,7 @@ pub(super) async fn run(
         action != Action::Start || existing.is_none() || request.confirmed,
         "To replace the existing database Cluster, add --confirm {project}."
     );
-    let archive_live = existing.is_some() && !previous.is_some_and(past_live);
+    let archive_live = archive_live(&action, existing.is_some(), previous);
     if archive_live {
         let plugins = existing
             .as_ref()
@@ -473,10 +503,7 @@ pub(super) async fn run(
         if existing.is_some() {
             check_source(state, platform.cluster.recovery_status(&cluster).await?)?;
         }
-        // Do not allow a deploy while rebuilding a lost recovery.
-        if past_live(state) {
-            state.phase = RestorePhase::Recovering;
-        }
+        replace(&cluster, state, Utc::now())?;
     }
     let missing = other_missing_projects(platform, lock, triple).await?;
     let excluded: Vec<_> = missing.iter().map(String::as_str).collect();
@@ -985,6 +1012,89 @@ mod tests {
             action(Some(&next), Some(now), Some(&state.archive)),
             Action::Replace
         );
+        Ok(())
+    }
+
+    #[test]
+    fn changing_target_protects_the_finishing_database() -> anyhow::Result<()> {
+        use RestorePhase::{AwaitingDeploy, Finishing, Live, Recovering};
+
+        let mut state = plan("db", "db", None, None, None, at(10))?;
+        state.writes_at_risk = true;
+        for phase in [Recovering, AwaitingDeploy, Finishing] {
+            state.phase = phase;
+            let previous = Some(&state);
+            let live = Some(state.archive.as_str());
+            let same = action(previous, None, live);
+            assert!(!archive_live(&same, true, previous));
+            let to = Some(at(20));
+            let change = action(previous, to, live);
+            assert_eq!(change, Action::Start);
+            assert_eq!(archive_live(&change, true, previous), phase == Finishing);
+            assert_eq!(require_status(previous, None).is_err(), phase == Finishing);
+            let status = json!({"serverRecoveryWindow": {
+                (state.archive.as_str()): {"firstRecoverabilityPoint": at(15)}
+            }});
+            let next = plan("db", &state.archive, previous, to, Some(status), at(30))?;
+            if phase == Finishing {
+                assert_eq!(next.source.archive, state.archive);
+                assert_eq!(next.phase, Live);
+                assert_eq!(next.first_unfinished_archive, next.archive);
+                assert!(!next.writes_at_risk);
+            } else {
+                assert_eq!(next.source.archive, "db");
+                assert_eq!(next.phase, Recovering);
+                assert_eq!(
+                    next.first_unfinished_archive,
+                    state.first_unfinished_archive
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_resumes_with_a_fresh_archive() -> anyhow::Result<()> {
+        use RestorePhase::{AwaitingDeploy, Finishing, Live, Recovering};
+
+        for to in [None, Some(at(5))] {
+            for phase in [Live, Recovering, AwaitingDeploy, Finishing] {
+                let mut state = plan("db", "db", None, to, None, at(10))?;
+                state.phase = phase;
+                let lost = action(Some(&state), to, None);
+                assert_eq!(lost, Action::Replace);
+                assert!(!archive_live(&lost, false, Some(&state)));
+                assert!(replace("db", &mut state, at(10)).is_err());
+                replace("db", &mut state, at(20))?;
+                assert_eq!(state.phase, if phase == Live { Live } else { Recovering });
+                assert_eq!(
+                    archive_start("db", &state.archive),
+                    Some(at(20).naive_utc())
+                );
+
+                // Restart after saving the destination, before creating the Cluster.
+                let old = (phase == Live).then_some("db");
+                let resume = action(Some(&state), to, old);
+                assert_eq!(resume, Action::Replace);
+                assert_eq!(
+                    archive_live(&resume, old.is_some(), Some(&state)),
+                    phase == Live
+                );
+                replace("db", &mut state, at(30))?;
+                assert_eq!(
+                    archive_start("db", &state.archive),
+                    Some(at(30).naive_utc())
+                );
+                assert_eq!(
+                    archive_start("db", &state.first_unfinished_archive),
+                    Some(at(10).naive_utc())
+                );
+                assert_eq!(state.source.archive, "db");
+                assert_eq!(state.source.target_time, to);
+                state.phase = Recovering;
+                assert_eq!(action(Some(&state), to, Some(&state.archive)), Action::Wait);
+            }
+        }
         Ok(())
     }
 
