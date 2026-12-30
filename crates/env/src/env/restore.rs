@@ -405,7 +405,7 @@ async fn cancel_restore(
     instance: &InstanceSuffix,
     mut applied: AppliedProjectSettings,
     capacity: crate::platform_env::HostCapacity,
-    apps: &std::collections::BTreeSet<wamn_registry::AppName>,
+    apps: &BTreeMap<wamn_registry::AppName, Option<document::Client>>,
     excluded: &[&str],
 ) -> anyhow::Result<()> {
     let (platform, triple) = (release.platform, release.triple);
@@ -522,7 +522,7 @@ pub(super) async fn run(
         let reader = target
             .require_ownership(triple, &connection.database)
             .await?;
-        let apps = sql::app_names(lock, triple).await?;
+        let apps = sql::active_apps(lock, triple).await?;
         let release = release::ProjectRelease::new(platform, triple, &connection, capacity)?;
         if action != Action::Wait {
             sql::save_project_applied(lock, triple, &applied).await?;

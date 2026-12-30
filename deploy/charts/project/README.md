@@ -38,6 +38,13 @@ The project NetworkPolicies allow its host group, control, the worker Jobs, and 
 The worker copies `objectStore.egress` into `networkPolicy.objectStorage` for backup and recovery.
 Pass these rules to the manual repair release too.
 
+The Service in `webClients.name` publishes the web client versions of the project in its `wamn.dev/web-clients` annotation.
+`webClients.apps` holds the client package and web digest of each active app that has a client.
+The Service is headless and has no ports and no selector, so it carries no traffic. It exists only because web can read Services.
+Every render uses the saved client versions. `env apply` changes them. An app deploy, stop or rollback does not.
+To go back to an older client, apply its web digest again.
+The operation Role can read and patch this Service by name.
+
 Project upgrades omit the Helm wait flag. The worker reads the Database, certificates, and CDC reader Deployment by name.
 The worker creates an empty SQL publication before it creates the replication slot.
 The chart declares a CloudNativePG Publication only when the project captures tables.

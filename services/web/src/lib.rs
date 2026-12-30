@@ -123,7 +123,7 @@ fn web_root(row: &LiveRelease) -> Option<String> {
     if let Some(platform_ui) = &row.release.platform_ui {
         return Some(format!("platform-ui/sha256-{}", platform_ui.hex()));
     }
-    let client = row.release.client.as_ref()?;
+    let client = row.client.as_ref()?;
     Some(format!("clients/{}/{}", client.package, client.web.hex()))
 }
 
@@ -180,7 +180,7 @@ impl Web {
             row.release.platform_ui.is_some() && matches!(file.rsplit_once('.'), Some((_, "html")));
         let file = if config {
             let target = if let Some(project) = &row.release.project {
-                let Some(client) = &row.release.client else {
+                let Some(client) = &row.client else {
                     return Ok(empty(StatusCode::NOT_FOUND));
                 };
                 serde_json::json!({
@@ -1051,11 +1051,11 @@ mod tests {
                 project: Some(project),
                 app: Some(app),
                 digest: wamn_digest::bytes_sha256(b"release"),
-                client: Some(wamn_registry::configuration::Client {
-                    package: "app".parse().unwrap(),
-                    web: wamn_digest::bytes_sha256(digit.to_string().as_bytes()),
-                }),
                 platform_ui: None,
+            }),
+            client: Some(wamn_registry::configuration::Client {
+                package: "app".parse().unwrap(),
+                web: wamn_digest::bytes_sha256(digit.to_string().as_bytes()),
             }),
         }
     }
@@ -1433,7 +1433,7 @@ mod tests {
             assert_eq!(config["release"], serde_json::json!(first.release.digest));
             assert_eq!(
                 config["web"],
-                serde_json::json!(row.release.client.as_ref().unwrap().web)
+                serde_json::json!(row.client.as_ref().unwrap().web)
             );
         }
     }
@@ -1692,11 +1692,11 @@ mod tests {
             upstream_host: "c-acme-http.acme.svc.cluster.local".into(),
             org: "acme".parse().unwrap(),
             mount: None,
+            client: None,
             release: Arc::new(wamn_kubernetes::web_release::ReleaseAnnotation {
                 digest: wamn_digest::bytes_sha256(b"control"),
                 project: None,
                 app: None,
-                client: None,
                 platform_ui: Some(wamn_digest::bytes_sha256(pin)),
             }),
         };

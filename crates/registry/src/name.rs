@@ -399,6 +399,15 @@ pub fn project_env_resource_name(
     format!("e-{slug}-{}", &hash[..HASH_LEN])
 }
 
+/// The Service publishing a project deployment's web clients.
+pub fn web_clients_service(
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+) -> String {
+    resource_suffix(&project_env_resource_name(org, project, env), "web-clients")
+}
+
 /// The Helm release and host group shared by an org and environment.
 pub fn env_host_name(org: &crate::OrgId, env: &crate::EnvName) -> String {
     let hash = hex::encode(sha256(format!("{org}/{env}").as_bytes()));

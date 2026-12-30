@@ -10,7 +10,7 @@ metadata:
     wamn.dev/web-release: "true"
   annotations:
     {{- include "app.annotations" . | nindent 4 }}
-    wamn.dev/web-release: {{ dict "digest" .Values.release.manifestDigest "project" (required "project is required" .Values.project) "app" (required "app is required" (keys .Values.apps | first)) "client" .Values.client | toJson | quote }}
+    wamn.dev/web-release: {{ dict "digest" .Values.release.manifestDigest "project" (required "project is required" .Values.project) "app" (required "app is required" (keys .Values.apps | first)) | toJson | quote }}
 spec:
   type: ClusterIP
   ports:

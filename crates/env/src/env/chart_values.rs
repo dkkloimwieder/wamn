@@ -1,5 +1,7 @@
 //! Project deployment chart values.
 
+use std::collections::BTreeMap;
+
 use crate::app_chart::plan::workload_name;
 use serde_json::{Value, json};
 use wamn_event::reader::CDC_PUBLISH;
@@ -11,7 +13,7 @@ use wamn_registry::{
 
 use anyhow::Context as _;
 
-use super::{Platform, lifecycle::reader_values};
+use super::{Platform, document::Client, lifecycle::reader_values};
 use crate::{
     platform_env::database_values, provision_project_env::workload,
     registry::configuration::AppliedProjectSettings,
@@ -30,7 +32,7 @@ pub(super) fn project_values<'a>(
     connection: &ConnectionConfig,
     applied: &AppliedProjectSettings,
     capacity: crate::platform_env::HostCapacity,
-    apps: impl Iterator<Item = &'a AppName>,
+    apps: impl Iterator<Item = (&'a AppName, &'a Option<Client>)>,
 ) -> anyhow::Result<Value> {
     let image = platform
         .selected_chart
@@ -77,7 +79,7 @@ fn render_project_values<'a>(
     connection: &ConnectionConfig,
     applied: &AppliedProjectSettings,
     capacity: crate::platform_env::HostCapacity,
-    apps: impl Iterator<Item = &'a AppName>,
+    apps: impl Iterator<Item = (&'a AppName, &'a Option<Client>)>,
     reader: &ReaderChart<'_>,
     node_roles: bool,
 ) -> anyhow::Result<Value> {
@@ -139,7 +141,7 @@ pub fn set_operation_values<'a>(
     triple: &Triple,
     cluster: &str,
     database: &str,
-    apps: impl Iterator<Item = &'a wamn_registry::AppName>,
+    apps: impl Iterator<Item = (&'a AppName, &'a Option<Client>)>,
 ) -> anyhow::Result<()> {
     let name = {
         wamn_registry::name::validate_project_env(&triple.org, &triple.project, &triple.env)?;
@@ -148,11 +150,20 @@ pub fn set_operation_values<'a>(
     let capture = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
     let mut workloads = Vec::new();
     let mut policies = Vec::new();
-    for app in apps {
+    let mut clients = BTreeMap::new();
+    for (app, client) in apps {
+        if let Some(client) = client {
+            clients.insert(app, client);
+        }
         let release = app_release_name(&triple.org, &triple.project, &triple.env, app);
         workloads.push(workload_name(&release));
         policies.push(format!("{release}-allow-public-integration-ports"));
     }
+    values["webClients"] = json!({
+        "name": name::web_clients_service(&triple.org, &triple.project, &triple.env),
+        "project": triple.project,
+        "apps": clients,
+    });
     let login_secrets = [
         APPLY_SECRET.into(),
         name::project_login_certificate(database, wamn_role::MIGRATION_ROLE),

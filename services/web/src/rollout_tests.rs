@@ -496,6 +496,7 @@ async fn host_replacement_reuses_then_renews_the_connection() {
             upstream_host: upstream.to_string(),
             org: "acme".parse().unwrap(),
             mount: release.app_mount(),
+            client: None,
             release,
         };
         let selected = Arc::new(AtomicUsize::new(0));

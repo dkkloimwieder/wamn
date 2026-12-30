@@ -10,13 +10,19 @@ use super::{Binding, EnvDocument, release_values, workload_images};
 #[test]
 #[ignore = "requires: bin:helm"]
 fn workload_selects_host_group_and_project() -> anyhow::Result<()> {
+    use wamn_kubernetes::web_release::{ReleaseAnnotation, WEB_RELEASE_ANNOTATION};
     use wamn_registry::name;
 
     let chart = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/app");
-    let document = EnvDocument::from_json(
+    let mut document = EnvDocument::from_json(
         br#"{"org":"acme","project":"orders","env":"dev","target":"cloud",
              "revocation_seconds":30,"apps":{"shop":{}}}"#,
     )?;
+    document.apps.values_mut().next().unwrap().client =
+        Some(wamn_registry::configuration::Client {
+            package: "shop".parse()?,
+            web: bytes_sha256(b"shop web"),
+        });
     let app = document.apps.first_key_value().unwrap().0;
     let mut values = release_values(
         &document,
@@ -28,6 +34,8 @@ fn workload_selects_host_group_and_project() -> anyhow::Result<()> {
         &wamn_registry::integration_artifact_base("platform.example/shared"),
         &wamn_registry::org_artifact_bases("org.example/artifacts").1,
     )?;
+    // Rollback reuses these app release values.
+    assert!(values.get("client").is_none());
     values["platform"]["roles"]["ingress"]["image"] = json!("registry.example/ingress");
     values["platform"]["workflow"]["image"] = json!("registry.example/workflow");
     values["workloadNetwork"]["hostHttpPort"] = json!(wamn_registry::configuration::HOST_HTTP_PORT);
@@ -40,10 +48,21 @@ fn workload_selects_host_group_and_project() -> anyhow::Result<()> {
             ),
             "namespace": values["namespace"], "values": values,
         }),
-        &["templates/workloads.yaml"],
+        &["templates/workloads.yaml", "templates/services.yaml"],
     )?;
+    let service = objects.iter().find(|o| o["kind"] == "Service").unwrap();
+    let release: ReleaseAnnotation = serde_json::from_str(
+        service["metadata"]["annotations"][WEB_RELEASE_ANNOTATION]
+            .as_str()
+            .unwrap(),
+    )?;
+    assert_eq!(release.app.as_ref(), Some(app));
+    let workload = objects
+        .iter()
+        .find(|o| o["kind"] == "WorkloadDaemonSet")
+        .unwrap();
     assert_eq!(
-        objects[0]["spec"]["template"]["spec"]["hostSelector"],
+        workload["spec"]["template"]["spec"]["hostSelector"],
         json!({
             "hostgroup": name::env_host_name(&settings.org, &settings.env),
             (name::project_host_label(&settings.project)): name::PROJECT_HOST_LABEL_VALUE,

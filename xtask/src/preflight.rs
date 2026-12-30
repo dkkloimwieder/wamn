@@ -498,7 +498,7 @@ async fn render(
         &triple,
         &cluster,
         &connection.database,
-        document.apps.keys(),
+        document.app_clients(),
     )?;
     project_values["publication"] = wamn_env::env::chart_values::publication_values(
         &triple,

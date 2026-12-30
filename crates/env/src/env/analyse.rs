@@ -61,7 +61,10 @@ pub(crate) async fn app_releases(
     system: &LifecycleLock,
     triple: &wamn_registry::Triple,
 ) -> anyhow::Result<BTreeMap<wamn_registry::AppName, String>> {
-    let mut apps = env_sql_effects::app_names(system, triple).await?;
+    let mut apps: std::collections::BTreeSet<_> = env_sql_effects::active_apps(system, triple)
+        .await?
+        .into_keys()
+        .collect();
     apps.extend(platform.cluster.apps(triple).await?);
     if !apps.is_empty() {
         wamn_registry::name::validate_project_env(&triple.org, &triple.project, &triple.env)?;

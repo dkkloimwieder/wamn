@@ -38,6 +38,11 @@ impl EnvDocument {
         Ok(document)
     }
 
+    /// All project applications with their configured web clients.
+    pub fn app_clients(&self) -> impl Iterator<Item = (&wamn_registry::AppName, &Option<Client>)> {
+        self.apps.iter().map(|(name, app)| (name, &app.client))
+    }
+
     /// Applied settings exclude package membership, which comes from the selected release.
     pub fn configuration(&self) -> EnvConfiguration {
         EnvConfiguration {

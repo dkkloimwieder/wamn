@@ -72,23 +72,24 @@ pub(crate) async fn connect_project(url: &str) -> anyhow::Result<Client> {
     Ok(client)
 }
 
-pub(crate) async fn app_names(
+pub(crate) async fn active_apps(
     system: &LifecycleLock,
     triple: &Triple,
-) -> anyhow::Result<BTreeSet<AppName>> {
+) -> anyhow::Result<BTreeMap<AppName, Option<wamn_registry::configuration::Client>>> {
     let mut client = system.client().await;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut client).await?;
-    let apps: BTreeSet<wamn_registry::AppName> = sqlx::query_scalar::<_, String>(
-        "SELECT app FROM registry.env_app WHERE org=$1 AND env=$2 AND project=$3 AND active",
+    let apps = sqlx::query(
+        "SELECT app AS name, client_package, client_web FROM registry.env_app
+         WHERE org=$1 AND env=$2 AND project=$3 AND active",
     )
     .bind(triple.org.as_str())
     .bind(triple.env.as_str())
     .bind(triple.project.as_str())
     .fetch_all(&mut *tx)
     .await?
-    .into_iter()
-    .map(|name| wamn_postgres::decode_text(name, 0))
+    .iter()
+    .map(crate::registry::configuration::decode_app)
     .collect::<Result<_, _>>()?;
     tx.commit().await?;
     drop(client);

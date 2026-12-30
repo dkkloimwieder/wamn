@@ -45,6 +45,12 @@ rules:
     resources: [roles, rolebindings]
     resourceNames: [{{ $name | quote }}]
     verbs: [get, patch]
+  {{- with $.Values.webClients }}
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [{{ .name | quote }}]
+    verbs: [get, patch]
+  {{- end }}
   {{- with $.Values.controlLogin }}
   - apiGroups: [""]
     resources: [secrets]

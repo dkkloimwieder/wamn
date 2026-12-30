@@ -912,7 +912,9 @@ Each start response returns `job`, the Kubernetes Job name.
 It returns `state` and a log tail of at most 100 lines and 32 KiB.
 States are `pending`, `running`, `succeeded`, and `failed`.
 Every read repeats project authorization and compares the Job's target with the request.
-Jobs stop after 15 minutes. The CLI polls for up to 16 minutes.
+Jobs stop after 15 minutes. The CLI and the console poll for up to 16 minutes.
+If a status read gets no clear answer, both read again until that limit. A refusal ends the wait at once.
+Neither of them sends the command that started the Job again.
 Kubernetes removes completed Jobs after one hour.
 The system database keeps an append-only journal for environment apply and project deactivation, deploy, rollback, schema apply and reset, and capture-gap repair.
 Control records the authenticated caller and command start.
@@ -961,7 +963,7 @@ Control selects the installed database, chart, registry and broker configuration
 The CLI sends database operations to the control service.
 See [Native control](../architecture/control.md) for the service and worker configuration.
 
-The registry stores applied project settings, client pins, and connection aliases.
+The registry stores applied project settings, web client versions, and connection aliases.
 The shared environment owns its target, readiness budget, drain bound, project fact cache lifetime, and connection versions.
 The top package pins its base packages by OCI digest.
 Helm records the release history. A WorkloadDaemonSet exposes the applied package digest and Helm revision.
@@ -1267,7 +1269,7 @@ Each application owns its Helm history, workloads, and Services.
 The environment chart owns one host for each org and environment. All projects share it.
 Application workloads and file Services select that host. Database credentials and event bindings remain separate for each project.
 Status reports application release state.
-The application HTTP Service carries its route and browser pins in the `wamn.dev/web-release` annotation.
+The application HTTP Service carries its route and release digest in the `wamn.dev/web-release` annotation.
 A source deploy builds and publishes once. A digest deploy starts with the published package.
 Both forms submit one operation. The operation Job resolves the package dependencies and environment bindings. It updates the project chart under its lifecycle lock.
 Before deployment, the worker opens the packages and refuses a handler that was built with another [`wamn:event` version](../architecture/platform-services.md#data-change-handlers). It also refuses a package whose SQL needs more than one [runtime schema](../architecture/data-access.md#schema-ownership). Rollback does not make these checks.
@@ -1607,7 +1609,8 @@ The optional `client` field pins an application web artifact: `client = {package
 The web digest is `sha256:` and 64 lowercase hexadecimal digits, as `wamn web push` prints it.
 Without `client`, the host serves no application web client, even when the release contains one client package.
 `wamn web upload --web` pulls the artifact by digest from `<org-origin>/wamn/packages` and writes its files to the bucket.
-The app Service annotation carries the client package and web digest from the revision values.
+The client version belongs to the environment configuration, not to the app release.
+`wamn env apply` [makes it live](#web-client-files) without a deploy.
 
 On the development machine, use the local RustFS port to upload a web client for kind.
 Set `access_key` and `secret_key` to the keys from the RustFS container.
@@ -1693,12 +1696,30 @@ It sends identity requests to the host root.
 The upstream Host is the app Service DNS name.
 
 The Rust edge reads the live release and serves its bucket files.
-For an application, it selects `clients/<package>/<web digest hex>/` from the Service's pinned package and web digest.
+For an application, it selects `clients/<package>/<web digest hex>/` from the client version of the project.
 The digest uses `sha256:` and 64 lowercase hex digits. A missing or invalid web digest refuses.
 
 The Rust web front generates [the application configuration](web-upload.md#package-clients) from the live release.
 The `release` and `web` fields contain full `sha256:` digests. The edge serves this file with `no-cache`.
-A web-only apply changes the bundle and `web`, while `release` stays the same.
+An apply that changes only the client version changes the bundle and `web`, while `release` stays the same.
+
+The project chart keeps the client versions in one Service for each project, `e-<env>-<hash>-web-clients`.
+The Service has no ports and no selector, so it carries no traffic.
+Its `wamn.dev/web-clients` annotation gives the project, and the client package and web digest of each active app that has a client.
+Web watches this Service and joins it to the app routes by namespace, project and app.
+Web ignores a record that is malformed or that names another project than its Service. Other projects keep their routes.
+
+To change the client version of an app:
+
+1. [Upload the new web artifact](web-upload.md#package-clients) to the bucket.
+2. Set `client` for the app in the environment document.
+3. Run `wamn env apply --env env.yaml`.
+
+`wamn deploy`, `wamn rollback` and an app stop keep the client version.
+After an app rollback, make sure that the client works with the older release.
+To go back to an older client, set `client.web` to the older digest and run `wamn env apply --env env.yaml` again.
+The files of the older client stay in the bucket.
+To serve no client, remove `client` from the app and apply.
 
 - An application never learns a deployment fact at build time. The same static files serve every environment.
 
@@ -1964,6 +1985,7 @@ It reads the target package digest from the saved workload manifest, checks enab
 The worker uses the same readiness check as deploy, with the package digest and content revision from the saved manifest.
 The time available for rollback covers Helm and this check. The Helm process deadline also allows time for Helm to start and exit.
 Rollback keeps installed SQL migrations.
+It also keeps the web client. To go back to an older client, [apply its web digest](#web-client-files).
 Choose a revision that works with the installed schema.
 
 The WorkloadDaemonSet annotation `wamn.release-revision` names the revision whose content is live.

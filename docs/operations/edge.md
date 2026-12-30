@@ -413,7 +413,7 @@ TLS for browser traffic terminates at ingress.
 wamn-web --settings <path>
 ```
 
-Web watches Services with the `wamn.dev/web-release=true` label and Namespaces with the `wamn.dev/org-name` label.
+Web watches Services with the `wamn.dev/web-release=true` or `wamn.dev/web-clients=true` label and Namespaces with the `wamn.dev/org-name` label.
 It keeps its route table in memory.
 Web returns HTTP 503 for routed requests and `/healthz` until it receives the initial Service and Namespace lists. Then `/healthz` returns HTTP 200, even for an empty route table.
 If a route watch ends, web keeps its routes while it requests a fresh list.
