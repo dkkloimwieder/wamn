@@ -1,9 +1,11 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Transport } from "@wamn/web-runtime";
 import appOpenApi from "../../../packages/target/wamn/platform_ui/app.openapi.json";
 import controlOpenApi from "../../../packages/target/wamn/platform_ui/control.openapi.json";
 import { Shell } from "../src/shell";
 import type { EnvironmentDocument } from "../src/control-client";
+import { JobStatus } from "../src/job-status";
 // Load the layout before the first render.
 import "../src/layout";
 import { controlSections } from "../src/projects";
@@ -833,6 +835,71 @@ async function openOperation(action: string, withTarget = true) {
   if (revision && withTarget) input(revision, "2");
   fireEvent.click(screen.getByRole("button", { name: /^Start / }));
 }
+
+describe("Job status", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    return () => {
+      vi.useRealTimers();
+    };
+  });
+
+  const uncertain = { status: "uncertain", reason: "Disconnected" } as const;
+  function watchJob(invoke: Transport["invoke"]) {
+    const onDone = vi.fn();
+    render(() => (
+      <JobStatus transport={{ invoke }} target={{ project: "widgets", env: "dev" }} job="op-job" onDone={onDone} />
+    ));
+    return onDone;
+  }
+
+  it("keeps the last state and log until an uncertain read recovers", async () => {
+    const running = { job: "op-job", state: "running", log: "Applying changes" };
+    const invoke = vi
+      .fn<Transport["invoke"]>()
+      .mockResolvedValueOnce({ status: "completed", value: running })
+      .mockResolvedValueOnce(uncertain)
+      .mockResolvedValueOnce({ status: "completed", value: { ...running, state: "succeeded" } });
+    const onDone = watchJob(invoke);
+    const region = within(screen.getByRole("region", { name: "Operation status" }));
+    const status = region.getByRole("status");
+    const message = "The connection was lost. Trying again.";
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(status.textContent).toContain(running.state);
+    expect(region.getByLabelText("Log tail").textContent).toBe(running.log);
+    expect(status.textContent).toContain(message);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(onDone).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(status.textContent).not.toContain(message);
+    expect(onDone).toHaveBeenCalledWith(undefined, "succeeded");
+  });
+
+  it("ends immediately after one refused status read", async () => {
+    const text = "Access denied.";
+    const invoke = vi
+      .fn<Transport["invoke"]>()
+      .mockResolvedValue({ status: "refused", code: null, detail: null, text });
+    const onDone = watchJob(invoke);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onDone).toHaveBeenCalledWith(text, undefined);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops after 16 minutes of uncertain status reads", async () => {
+    const invoke = vi.fn<Transport["invoke"]>().mockResolvedValue(uncertain);
+    const onDone = watchJob(invoke);
+    await vi.advanceTimersByTimeAsync(16 * 60_000 - 1);
+    expect(invoke.mock.calls.length).toBeGreaterThan(1);
+    expect(onDone).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onDone).toHaveBeenCalledWith(expect.any(String), undefined);
+    const reads = invoke.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(invoke).toHaveBeenCalledTimes(reads);
+  });
+});
 
 describe("environment operation controls", () => {
   for (const [path, operation] of Object.entries(paths)) {
