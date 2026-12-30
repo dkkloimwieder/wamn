@@ -30,15 +30,19 @@ struct Call {
 }
 
 async fn listen(
-    responses: Vec<Response<Full<Bytes>>>,
+    responses: Vec<impl Into<Option<Response<Full<Bytes>>>> + Send + 'static>,
 ) -> anyhow::Result<(Url, JoinHandle<anyhow::Result<Vec<Call>>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
     let server = tokio::spawn(async move {
         timeout(Duration::from_secs(10), async {
             let mut calls = Vec::new();
-            for mut response in responses {
+            for response in responses {
                 let (stream, _) = listener.accept().await?;
+                let Some(mut response) = response.into() else {
+                    // Drop the connection before sending a response.
+                    continue;
+                };
                 response.headers_mut().insert(CONNECTION, "close".parse()?);
                 let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
                 let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
@@ -161,6 +165,104 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
         .status(status)
         .body(Full::default())
         .unwrap()
+}
+
+fn started() -> Response<Full<Bytes>> {
+    Response::new(Full::new(Bytes::from_static(
+        br#"[{"value":{"job":"test-job"}}]"#,
+    )))
+}
+
+fn succeeded() -> Response<Full<Bytes>> {
+    Response::new(Full::new(Bytes::from_static(
+        br#"[{"value":{"state":"succeeded","log":""}}]"#,
+    )))
+}
+
+async fn deploy(url: &Url) -> anyhow::Result<()> {
+    ControlHost {
+        url: url.to_string(),
+        credentials: Credentials::Supplied(secrecy::SecretBox::default()),
+        audience: None,
+    }
+    .project("app.deploy", &"apps".parse()?, &"dev".parse()?, json!({}))
+    .await
+}
+
+#[tokio::test]
+async fn a_lost_status_read_recovers() -> anyhow::Result<()> {
+    let (url, server) = listen(vec![Some(started()), None, Some(succeeded())]).await?;
+    deploy(&url).await?;
+    let calls = server.await??;
+    assert_eq!(
+        calls[1].request.uri.path(),
+        component_verbs::route("operation.status")?.path().unwrap()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_status_responses_recover() -> anyhow::Result<()> {
+    for status in [
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        let (url, server) = listen(vec![started(), empty(status), succeeded()]).await?;
+        deploy(&url).await?;
+        let calls = server.await??;
+        assert_eq!(calls[1].request.uri, calls[2].request.uri);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refusal_or_http_500_ends_polling_after_one_read() -> anyhow::Result<()> {
+    for response in [
+        Response::new(Full::new(Bytes::from_static(
+            br#"[{"error":{"code":"forbidden"}}]"#,
+        ))),
+        empty(StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let (url, server) = listen(vec![started(), response]).await?;
+        assert!(timeout(Duration::from_secs(5), deploy(&url)).await?.is_err());
+        let calls = server.await??;
+        assert_eq!(calls.len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn polling_stops_at_the_limit_with_the_last_read_error() -> anyhow::Result<()> {
+    let (url, server) = listen(vec![started(), empty(StatusCode::BAD_GATEWAY)]).await?;
+    let start = tokio::time::Instant::now();
+    let limit = crate::operation_verbs::POLL_LIMIT;
+    let deployment = timeout(limit + Duration::from_secs(10), deploy(&url));
+    let (result, calls) = tokio::join!(deployment, async {
+        let calls = server.await;
+        // Once the listener closes, all remaining reads fail to connect.
+        tokio::time::pause();
+        calls
+    });
+    calls??;
+    assert!(start.elapsed() >= limit);
+    assert!(result?.unwrap_err().is::<wamn_http_client::HttpError>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_start_command_is_sent_once_on_http_503() -> anyhow::Result<()> {
+    let (url, server) = listen(vec![empty(StatusCode::SERVICE_UNAVAILABLE)]).await?;
+    let error = deploy(&url).await.unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<component_verbs::StatusError>()
+            .unwrap()
+            .status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(server.await??.len(), 1);
+    Ok(())
 }
 
 #[tokio::test]

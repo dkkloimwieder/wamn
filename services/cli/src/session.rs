@@ -313,8 +313,7 @@ async fn session_lock(directory: &Path) -> anyhow::Result<File> {
 async fn read_session(response: HttpResponse) -> anyhow::Result<Session> {
     ensure!(
         response.status() == StatusCode::OK,
-        "session answered HTTP {}",
-        response.status()
+        crate::component_verbs::StatusError::new("session", response.status(), None)
     );
     let mut access_token = None;
     let mut renewal_token = None;
