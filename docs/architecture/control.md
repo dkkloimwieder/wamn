@@ -136,6 +136,7 @@ The response carries the raw token once. The database stores only its hash.
 `service_principal.create` and `service_principal.disable` manage local service rows.
 `service_principal.disable` refuses device users even when the connection is inactive. Use `edge_device.revoke` for devices.
 `pat.issue` and `pat.list` use the given service principal ID.
+`pat.issue` refuses device users, also when the connection is inactive. Use `edge_device.create` to renew the login of a device that is not revoked.
 `pat.revoke` uses the token prefix and requires an org admin.
 Each route takes `project` and `env`. Control reads the project login Secret from the environment namespace.
 The system database supplies the platform domain for service email addresses.

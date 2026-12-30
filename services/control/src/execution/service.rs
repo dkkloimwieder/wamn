@@ -328,9 +328,8 @@ impl ProjectService<'_> {
             Request::DisablePrincipal(request) => {
                 let principal = request.principal_id;
                 service::disable(&mut transaction, &principal).await?;
-                // The UPDATE blocks device creation, and this query sees any creation that committed first.
                 Administration::new(&mut transaction)
-                    .check_principal_disable(principal)
+                    .reject_device_user(principal, "edge_device")
                     .await?;
                 routes::SERVICE_PRINCIPAL_DISABLE.answer(ServicePrincipalDisableResult {
                     principal_id: principal.to_string(),
@@ -343,6 +342,11 @@ impl ProjectService<'_> {
                 )?,
             })?,
             Request::IssuePat(request) => {
+                let mut database = Administration::new(&mut transaction);
+                database.lock_principal(request.principal_id).await?;
+                database
+                    .reject_device_user(request.principal_id, "edge_device_pat")
+                    .await?;
                 let token = service::issue(
                     &mut transaction,
                     &request.principal_id,

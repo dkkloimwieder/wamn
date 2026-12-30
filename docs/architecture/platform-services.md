@@ -771,6 +771,7 @@ The [execution page](execution.md#caller-authentication) owns the token profile 
 Control issues personal access tokens, or PATs, for active service principals in one project environment.
 Use `pat.issue` with `project`, `env`, `principal_id`, `label`, and `lifetime_seconds`.
 A trimmed label contains 1 through 200 bytes. The lifetime is one second through 365 days.
+Control refuses the service user of an edge device. If the device is not revoked, use `edge_device.create` to renew its login.
 
 The response contains `token`, `token_prefix`, `principal_id`, `created_at`, and `expires_at`.
 Times use UTC RFC 3339. Control sets `Cache-Control: no-store`.

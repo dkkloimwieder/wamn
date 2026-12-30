@@ -297,9 +297,24 @@ impl<'a, 'session> Administration<'a, 'session> {
         Ok(())
     }
 
-    pub(crate) async fn check_principal_disable(
+    pub(crate) async fn lock_principal(
         &mut self,
         principal: PrincipalId,
+    ) -> Result<(), ConnectionError> {
+        sqlx::query(r#"SELECT FROM platform."user" WHERE id=$1 FOR UPDATE"#)
+            .bind(Uuid::from(principal))
+            .execute(&mut **self.project)
+            .await
+            .map_err(database_error)?;
+        Ok(())
+    }
+
+    // Read after locking the user in a separate statement to see any device creation
+    // that committed while we waited for the lock.
+    pub(crate) async fn reject_device_user(
+        &mut self,
+        principal: PrincipalId,
+        code: &'static str,
     ) -> Result<(), ConnectionError> {
         let device: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM platform.connection
@@ -310,7 +325,7 @@ impl<'a, 'session> Administration<'a, 'session> {
         .await
         .map_err(database_error)?;
         if device {
-            return Err(refuse("edge_device", "principal_id"));
+            return Err(refuse(code, "principal_id"));
         }
         Ok(())
     }

@@ -231,6 +231,45 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
         .fetch_one(&mut observer)
         .await?
     );
+    let issue_pat = async |user: Uuid| {
+        ProjectService {
+            operation: operation(HostOperation::PatIssue)?,
+            ..disable
+        }
+        .commit(
+            Request::IssuePat(super::PatIssueRequest {
+                project: triple.project.to_string(),
+                env: triple.env.to_string(),
+                principal_id: user.into(),
+                label: "reports".into(),
+                lifetime_seconds: 3600,
+            }),
+            connect().await?,
+        )
+        .await
+    };
+    let pat_count = async |db: &mut sqlx::PgConnection, user: Uuid| {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM platform.pat WHERE user_id=$1")
+            .bind(user)
+            .fetch_one(db)
+            .await
+    };
+    let refuse_device_pat = async |db: &mut sqlx::PgConnection| -> Result<()> {
+        let before = pat_count(db, principal).await?;
+        let error = issue_pat(principal)
+            .await
+            .err()
+            .context("pat.issue accepted a device user")?;
+        ensure!(matches!(
+            crate::control_route::operation_refusal(error),
+            Refusal::Declared(error) if matches!(&*error,
+                DeclaredRefusal::InvalidInput { field, message: Some(message) }
+                if field == "principal_id" && message == "A device user cannot get a token here. Run wamn edge-device create to renew the login.")
+        ));
+        ensure!(pat_count(db, principal).await? == before);
+        Ok(())
+    };
+    refuse_device_pat(&mut observer).await?;
     let mut client = connect().await?;
     let device = || json!({"project":"billing","env":"dev","name":"printer"});
     command(
@@ -243,6 +282,7 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
     )
     .await
     .map_err(command_error)?;
+    refuse_device_pat(&mut observer).await?;
     let permission = async |name: &str, grant: bool| {
         let input = ConnectionAppRequest {
             project: triple.project.to_string(),
@@ -486,6 +526,14 @@ async fn edge_device_rotation_and_retry() -> Result<()> {
     .execute(&mut *seed)
     .await?;
     seed.commit().await?;
+    let server: Uuid = sqlx::query_scalar(
+        "SELECT service_principal_id FROM platform.connection WHERE name='server'",
+    )
+    .fetch_one(&mut stored)
+    .await?;
+    let before = pat_count(&mut stored, server).await?;
+    issue_pat(server).await?;
+    ensure!(pat_count(&mut stored, server).await? == before + 1);
     create
         .commit(request("tablet", key(), vec![]), connect().await?)
         .await?;
