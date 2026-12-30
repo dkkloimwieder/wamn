@@ -16,6 +16,7 @@ use std::{
 use anyhow::{Context as _, ensure};
 use common::{
     Org,
+    activity::fixture_release,
     failure::{check_saved_traces, new_span, send_trace_spans},
     host::{self, FIXTURE, FIXTURE_PACKAGE},
     request::OtherEnv,
@@ -93,12 +94,16 @@ common::journey! {
         env.org.create_env(&env.file).await?;
         env.apply().await?;
         // Kind serves the route metadata without an object store.
-        host::reapply(&env, |file| {
-            file["projects"][0]["apps"][FIXTURE]["client"] = json!({
-                "package": FIXTURE_PACKAGE,
-                "web": format!("sha256:{:064x}", 1),
-            });
-        }).await?;
+        let apply_client = async |web: &str| {
+            host::reapply(&env, |file| {
+                file["projects"][0]["apps"][FIXTURE]["client"] = json!({
+                    "package": FIXTURE_PACKAGE,
+                    "web": web,
+                });
+            }).await
+        };
+        let first = format!("sha256:{:064x}", 1);
+        apply_client(&first).await?;
         env.deploy(&source, FIXTURE).await?;
 
         let org = &env.org;
@@ -145,6 +150,30 @@ common::journey! {
         let preview_host = name::env_host(&org.name, &preview.triple.env, &outputs.base_domain.parse()?);
         let prod_mount = name::app_mount(&env.triple.project, &FIXTURE.parse()?);
         let preview_mount = name::app_mount(&preview.triple.project, &preview_app.parse()?);
+        let mut tls_address = outputs.web_address;
+        tls_address.set_port(443);
+        let client = common::https_client(&ca, tls_address)?;
+        let config_url = format!("https://{prod_host}{prod_mount}config.json");
+        let serves_client = async |expected: &str| {
+            let response = client.send(Request::get(&config_url).body(Bytes::new())?).await?;
+            ensure!(response.status == hyper::StatusCode::OK, "{config_url} answered {}", response.status);
+            let config: Value = serde_json::from_slice(&response.body().await?)?;
+            anyhow::Ok(config["web"].as_str().context("config.json has no web digest")? == expected)
+        };
+        ensure!(serves_client(&first).await?, "{config_url} did not serve the initial web digest");
+
+        let before = fixture_release(&env).await?;
+        let second = format!("sha256:{:064x}", 2);
+        apply_client(&second).await?;
+        common::request::until(Duration::from_secs(60), "config.json serves the updated web digest", async || {
+            Ok(serves_client(&second).await?.then_some(()))
+        }).await?;
+        let after = fixture_release(&env).await?;
+        assert_eq!(
+            (after.uid, after.digest, after.revision),
+            (before.uid, before.digest, before.revision)
+        );
+
         let (_, prod_token) = common::prepare_caller(org, &env.triple, &env.file, &source).await?;
         let (_, preview_token) = common::prepare_caller(
             org,
@@ -155,9 +184,6 @@ common::journey! {
         let widget_list = format!("{request_path}?selector=%7B%7D");
         let prod_path = format!("{prod_mount}api{widget_list}");
         let preview_path = format!("{preview_mount}api{widget_list}");
-        let mut tls_address = outputs.web_address;
-        tls_address.set_port(443);
-        let client = common::https_client(&ca, tls_address)?;
         let admin = host::control_route(HostOperation::ProjectList.name())?
             .path().context("project list path")?;
         let token = org.token().await?;
