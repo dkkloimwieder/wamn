@@ -283,6 +283,7 @@ async fn authorize_upgraded_caller(app: &mut App, source: &Path) -> anyhow::Resu
     }
     let (caller, bearer) = request::caller(
         &env.org, &env.triple, &env.file, "upgraded-reader", "Upgraded inventory reader",
+        common::DEFAULT_CALLER_SECONDS,
     ).await?;
     app.routes.bearer = bearer;
     Ok(caller.to_string())
@@ -2078,6 +2079,7 @@ async fn exercise_read_permissions(
         let reader = format!("inventory-reader-{index}");
         let (_, bearer) = request::caller(
             &app.env.org, &app.env.triple, &app.env.file, &reader, "Inventory reader",
+            common::DEFAULT_CALLER_SECONDS,
         ).await?;
         app.routes.bearer = bearer;
         for path in paths {

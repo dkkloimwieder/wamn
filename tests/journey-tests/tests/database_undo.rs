@@ -40,7 +40,9 @@ common::journey! {
             "Cluster still requests huge_pages=on");
         check_setting(env, &name, "try").await?;
         let start = Instant::now();
-        app.routes.bearer = request::caller(&env.org, &env.triple, &env.file, "reader", "Reader").await?.1;
+        app.routes.bearer = request::caller(
+            &env.org, &env.triple, &env.file, "reader", "Reader", common::DEFAULT_CALLER_SECONDS,
+        ).await?.1;
         timeout(Duration::from_secs(120), async {
             let mut poll = interval(Duration::from_secs(1));
             loop {

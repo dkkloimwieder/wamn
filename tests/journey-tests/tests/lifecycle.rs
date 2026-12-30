@@ -986,6 +986,7 @@ common::journey! {
         let org = &env.org;
         let (_, bearer) = common::request::caller(
             org, &env.triple, &env.file, "resumed", "Resumed fixture writer",
+            common::DEFAULT_CALLER_SECONDS,
         ).await?;
         let resumed = Routes::for_app(env, FIXTURE, bearer)?;
         within(
@@ -1034,6 +1035,7 @@ common::journey! {
             &env.file,
             "reactivated",
             "Reactivated fixture writer",
+            common::DEFAULT_CALLER_SECONDS,
         )
         .await
         .context("authorize a fixture writer in the reactivated project")?;

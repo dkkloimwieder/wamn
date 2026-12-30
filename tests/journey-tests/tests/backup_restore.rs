@@ -33,7 +33,7 @@ use wamn_storage::{client::s3, store::ObjectPath};
 common::journey! {
     async fn backup_restore() -> anyhow::Result<()> {
         let (org, email, password) = Org::create_with_password().await?;
-        let app = App::deploy(org.apply(FIXTURE).await?, &fixture(), FIXTURE).await?;
+        let app = App::deploy(org.apply(FIXTURE).await?, &fixture(), FIXTURE, 7_200).await?;
         let env = &app.env;
         let org = &env.org;
         let cluster = &org.cluster;

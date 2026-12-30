@@ -201,6 +201,7 @@ pub(super) use journey;
 const CAPACITY: usize = 4;
 pub(crate) const ENV: &str = "dev";
 const PROJECT: &str = "fixture";
+pub(super) const DEFAULT_CALLER_SECONDS: u64 = 900;
 /// The role of the API service that calls the fixture routes.
 pub(super) const CALLER_ROLE: &str = "route-caller";
 /// How long CloudNativePG takes to apply the observer's pg_hba line.
@@ -469,18 +470,30 @@ impl App {
     /// Create an org and environment, and deploy `source` as application `app`.
     pub async fn prepare(source: &Path, app: &str) -> anyhow::Result<Self> {
         let env = Org::create().await?.apply(app).await?;
-        Self::deploy(env, source, app).await
+        Self::deploy(env, source, app, DEFAULT_CALLER_SECONDS).await
     }
 
     /// Deploy a fixture with fresh grant reads for tests that change grants between calls.
     pub async fn prepare_without_grant_cache(source: &Path, app: &str) -> anyhow::Result<Self> {
         let env = Org::create().await?.apply_without_grant_cache(app).await?;
-        Self::deploy(env, source, app).await
+        Self::deploy(env, source, app, DEFAULT_CALLER_SECONDS).await
     }
 
-    pub(super) async fn deploy(env: Env, source: &Path, app: &str) -> anyhow::Result<Self> {
+    pub(super) async fn deploy(
+        env: Env,
+        source: &Path,
+        app: &str,
+        lifetime_seconds: u64,
+    ) -> anyhow::Result<Self> {
         env.deploy(source, app).await?;
-        let (caller, bearer) = prepare_caller(&env.org, &env.triple, &env.file, source).await?;
+        let (caller, bearer) = prepare_caller_with_lifetime(
+            &env.org,
+            &env.triple,
+            &env.file,
+            source,
+            lifetime_seconds,
+        )
+        .await?;
         let routes = Routes::for_app(&env, app, bearer)?;
         Ok(Self {
             routes,
@@ -521,8 +534,26 @@ pub(super) async fn prepare_caller(
     env_file: &Path,
     source: &Path,
 ) -> anyhow::Result<(PrincipalId, String)> {
+    prepare_caller_with_lifetime(org, triple, env_file, source, DEFAULT_CALLER_SECONDS).await
+}
+
+async fn prepare_caller_with_lifetime(
+    org: &Org,
+    triple: &Triple,
+    env_file: &Path,
+    source: &Path,
+    lifetime_seconds: u64,
+) -> anyhow::Result<(PrincipalId, String)> {
     prepare_caller_role(org, triple, env_file, source).await?;
-    request::caller(org, triple, env_file, triple.env.as_str(), "Route fixture").await
+    request::caller(
+        org,
+        triple,
+        env_file,
+        triple.env.as_str(),
+        "Route fixture",
+        lifetime_seconds,
+    )
+    .await
 }
 
 pub(super) async fn prepare_caller_role(
