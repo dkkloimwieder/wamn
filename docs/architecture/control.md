@@ -7,7 +7,7 @@ The org chart deploys the `control` image.
 
 Web serves all control routes at `https://mgmt.<org>.<domain>` for every environment in the org.
 Application hostnames serve only control routes with `Member` authority.
-Web returns HTTP 404 for administration routes and the OAuth callback on application hostnames.
+Web returns HTTP 404 for administration routes and `/oauth/callback` on application hostnames.
 
 Start the service with `wamn-control platform`. Control reads `/etc/wamn/control/settings.json`.
 The org chart renders the control settings and mounts the org control login and system database CA.

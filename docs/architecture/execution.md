@@ -163,6 +163,7 @@ All ten role routes require `ProjectAdmin` authority. Each request includes `pro
 | Other control route | Answer |
 | --- | --- |
 | `wamn-control:connection/authorize@0.10.0` | ProjectAdmin authority. Takes `project`, `env`, and `name`. Returns `authorization_url` for an authorization code connection. |
+| `wamn-control:connection/finish-authorization@0.10.0` | ProjectAdmin authority in the environment that `state` names. Takes `state` and either `code` or `error`. Only the user who started the authorization can finish it. Returns `project`, `env` and `name` of the connection. |
 | `wamn-control:control/mine@0.10.0` | Takes optional `limit` and `cursor`. Returns `org_admin` and `projects`. Each entry has `project` and `admin_envs`, the active environments that the caller administers. An org admin sees all active environments. Other callers see only projects with at least one such environment. |
 | `wamn-control:app/mine@0.10.0` | Lists browser apps the caller can open in every active environment and returns the current eligible default. |
 | `wamn-control:app/default@0.10.0` | Sets or clears the caller's default app. The choice must be in the caller's list. [HTTP contract](control.md) |
@@ -1130,40 +1131,42 @@ The dispatch keeps at most 1024 links, and it drops a link that no current fact 
 The `oauth2_authorization_code` connection stores `client_id`, `authorize_url`, `token_url`, and `scopes` in `parameters.auth`.
 Its credential contains `client_secret`.
 `connection.get` returns `redirect_uri` for registration with the provider.
-Calls return `unauthorized` until a callback stores the first token.
+Calls return `unauthorized` until a finished authorization stores the first token.
 Candidate `connection.test` returns `needs an authorized token` for this authentication type.
 
-The public control origin serves `GET /oauth/callback` without a session.
-Control appends `/oauth/callback` to the management origin from `public_origin`.
-Register `https://mgmt.<org>.<domain>/oauth/callback` with each provider. Update existing registrations.
-`connection.authorize` builds a payload from the project, environment, and 32 random bytes in base64url.
-It stores the payload and an encrypted PKCE verifier for ten minutes.
-The provider receives the payload plus an HMAC-SHA256 signature over the entire payload with the org key.
-The callback checks the signature once before any database, Kubernetes, or network work.
-Missing, duplicate, malformed, and incorrectly signed states all receive the same fixed response.
-Control uses the verified payload for routing, lookup, verifier decryption, and deletion.
-The pending row identifies the user who started authorization.
-Once the callback has a code, control checks that user in the system database.
-The user must administer the signed project and environment or the org.
+The provider returns the browser to `/oauth/callback` on the management host, where web serves the console.
+Control appends this path to the management origin from `public_origin`.
+Register `https://mgmt.<org>.<domain>/oauth/callback` with each provider.
+`connection.authorize` builds `state` from the project, environment, and 32 random bytes in base64url.
+It stores `state`, the user who started, and an encrypted PKCE verifier for ten minutes.
+The console keeps the returned values in memory and removes them from the address bar.
+After sign-in, the console calls `connection.finish_authorization` with the code when the user clicks.
+After sign-in, the console sends a provider error once. It needs no click because the error finishes nothing.
+Control reads the project and environment from `state` and applies the normal admission for that environment.
+A malformed `state` gets its refusal before any database, Kubernetes, or network work.
+Control finds the pending row by `state` and by the caller. Another caller gets the same answer as for an unknown `state`.
+This binds the authorization to its user. No cookie and no signature is necessary.
 PKCE binds the authorization code to the verifier through a SHA-256 challenge.
 The authorization URL preserves existing query parameters and adds the state, callback address, scopes, and S256 challenge.
 
-The callback and token refresh share a lease in the project's OAuth token row.
-The callback uses the project environment's platform login.
-The first admin check precedes the lease claim and the provider request.
+The finish request and token refresh share a lease in the project's OAuth token row.
+The request uses the project environment's platform login.
 A short transaction locks the connection before the pending state and claims the lease.
-The callback reads the encrypted credential after it commits the lease. It then closes the database connection.
+Control reads the encrypted credential after it commits the lease. It then closes the database connection.
 It decrypts the verifier and credential before it exchanges the code and encrypts the token.
-Control opens a new project connection and repeats the admin check just before the publish transaction.
-Neither check holds a project transaction. Control releases the system connection after each check.
+Control opens a new project connection and checks the admin right again just before the publish transaction.
+The check holds no project transaction. Control releases the system connection after it.
 The publish transaction checks the generation and lease and commits the token, state deletion, and success event together.
-Loss of admin rights returns `connection or authorization state unavailable` and records a refused callback.
-A system database error or timeout fails the callback. Control records a failed event if the project database accepts it.
+Loss of admin rights returns `permission_denied` and records a refused event.
+A system database error or timeout fails the request. Control records a failed event if the project database accepts it.
 Both outcomes release any claimed lease and leave the token and pending state unchanged.
-A refused callback leaves the pending state in place.
+The route returns `authorization_unknown` for an unknown, used or expired state.
+Control can also return `connection_changed`, `provider_refused` or `exchange_failed`.
+The route also declares `permission_denied`, `invalid_input`, `credential_key_unavailable` and `app_write_incomplete`.
+`provider_refused` names a known OAuth error code or `other`. No other provider text reaches the user or the log.
+A refusal leaves the pending state in place.
 Expired or stale states remain until a generation write or deactivation removes them.
-A generation write deletes pending states, so a later callback refuses the old state.
-The callback escapes all page values and returns no credential material.
+A generation write deletes pending states, so a later finish request is refused.
 
 One OAuth module uses `oauth2` with its default HTTP client disabled.
 It builds all grants and PKCE requests and validates bearer token characters.
@@ -1177,7 +1180,7 @@ This applies to token fetches, refreshes, candidate health, and authorization co
 The browser's `authorize_url` stays outside this token boundary.
 
 OAuth storage uses `platform.oauth_token` and `platform.oauth_authorization` in the project database.
-The callback attributes its event and token write to the principal that created the authorization state.
+The event and the token write name the user who started and finished the authorization.
 Only the host connection role and the control role receive table grants.
 Each row uses a fresh AES-256 data key and AES-256-GCM encryption.
 The encryption authenticates a JSON array as its context. Decryption requires the same context.

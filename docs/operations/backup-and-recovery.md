@@ -247,7 +247,7 @@ Surviving project databases and NATS streams can contain later changes. Check th
 - Bucket names, endpoints, access grants, Cluster names, archive names and recovery times.
 - Original local wrapping key files for Identity and each environment, or their Cloud KMS keys, versions and access grants.
 - Operator Secrets in secure storage. Include `wamn-registry-pull`, `wamn-logs-writer`, `wamn-logs-reader`, `wamn-object-store`, the S3 Secret, `identity.resendSecret` and external TLS inputs.
-- For local encryption, preserve each namespace's original `wamn-oauth` separately. Keep each organization's `wamn-oauth-state` separately.
+- For local encryption, preserve each namespace's original `wamn-oauth` separately.
 
 ### Rebuild in dependency order
 
