@@ -9,6 +9,7 @@ license.workspace = true
 hex.workspace = true
 postgres-protocol.workspace = true
 sqlx = { workspace = true, features = ["migrate", "macros", "postgres", "runtime-tokio", "tls-rustls", "uuid"] }
+wamn-key.workspace = true
 wamn-kubernetes.workspace = true
 wamn-kubernetes-client.workspace = true
 tempfile.workspace = true
@@ -19,7 +20,7 @@ ring.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde-saphyr.workspace = true
-tokio = { workspace = true, features = ["fs", "macros"] }
+tokio = { workspace = true, features = ["fs", "macros", "process", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 wamn-digest.workspace = true
 wamn-identity-client.workspace = true

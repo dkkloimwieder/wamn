@@ -27,6 +27,8 @@ enum Backend {
     Kms(Kms),
 }
 
+/// Cloud KMS ring shared by platform and environment keys.
+pub const KEY_RING: &str = "wamn";
 /// Identity protects session and NATS signing keys with this key.
 pub const PLATFORM_KEY: &str = "platform";
 
@@ -72,7 +74,7 @@ fn kms(project: &str, region: &str, key: &str) -> Result<Kms, Error> {
         client: HttpClient::shared().map_err(|_| Error::new("open", "KMS client unavailable"))?,
         metadata,
         endpoint: "https://cloudkms.googleapis.com/v1".into(),
-        name: format!("projects/{project}/locations/{region}/keyRings/wamn/cryptoKeys/{key}"),
+        name: format!("projects/{project}/locations/{region}/keyRings/{KEY_RING}/cryptoKeys/{key}"),
     })
 }
 

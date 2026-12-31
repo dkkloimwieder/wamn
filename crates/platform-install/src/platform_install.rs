@@ -86,6 +86,32 @@ pub fn write_chart_values(phase: ChartPhase<'_>, output: impl Write) -> anyhow::
     serde_json::to_writer(output, &values).context("write resolved Helm values")
 }
 
+/// Render the first infrastructure pass, so that Helm refuses wrong values before any change.
+pub(crate) async fn check_infrastructure(
+    charts: &Path,
+    values: &Path,
+    api_server: &[Value],
+) -> anyhow::Result<()> {
+    let chart_values =
+        tempfile::NamedTempFile::new().context("create resolved infrastructure values")?;
+    write_chart_values(
+        ChartPhase::InfrastructureOperators(api_server),
+        chart_values.as_file(),
+    )?;
+    helm::run(&[
+        "template".as_ref(),
+        INFRASTRUCTURE_RELEASE.as_ref(),
+        charts.join("infra").as_os_str(),
+        "--values".as_ref(),
+        values.as_os_str(),
+        "--values".as_ref(),
+        chart_values.path().as_os_str(),
+    ])
+    .await
+    .context("render the infrastructure chart")?;
+    Ok(())
+}
+
 pub(crate) async fn install_infrastructure(
     target: &Target,
     charts: &Path,

@@ -7343,6 +7343,7 @@ dependencies = [
  "wamn-digest",
  "wamn-identity-client",
  "wamn-identity-protocol",
+ "wamn-key",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
  "wamn-oci",

@@ -127,6 +127,9 @@ pub(crate) async fn create_in(
     let mut values = chart_inputs(org, env, inputs, database, api_server)?;
     let chart = bundle.directory().join("platform/env-boundary");
     let image = control_image(inputs)?;
+    crate::google::Gcloud::default()
+        .environment(inputs, &encryption, org, env)
+        .await?;
     let sql_job = env_provision_job(org, env, prod, image, database, EnvSqlStep::Record);
     let EnvSqlResult::Recorded(committed, login) = run_sql_job(target, &sql_job)
         .await

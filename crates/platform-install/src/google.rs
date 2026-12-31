@@ -1,0 +1,680 @@
+//! Create missing Google resources using the operator's login.
+
+use std::{io::ErrorKind, path::PathBuf, process::Stdio, time::Duration};
+
+use anyhow::{Context as _, ensure};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::{process::Command, time::timeout};
+use wamn_key::{KEY_RING, PLATFORM_KEY};
+use wamn_kubernetes::deployment_components::{BackupStorage, PlatformBackup};
+use wamn_registry::{EnvName, OrgId, name};
+
+use crate::{install::resolve_bucket, org::field, org_install::PLATFORM};
+
+pub(crate) struct Gcloud {
+    program: PathBuf,
+}
+
+impl Default for Gcloud {
+    fn default() -> Self {
+        Self {
+            program: "gcloud".into(),
+        }
+    }
+}
+
+struct Project<'a> {
+    id: &'a str,
+    number: &'a str,
+    region: &'a str,
+}
+
+impl<'a> Project<'a> {
+    fn new(gcp: &'a Value, region: &'a str) -> anyhow::Result<Self> {
+        let number = field(gcp, "projectNumber")?;
+        ensure!(
+            !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit()),
+            "invalid gcp.projectNumber"
+        );
+        Ok(Self {
+            id: field(gcp, "projectId")?,
+            number,
+            region,
+        })
+    }
+
+    fn member(&self, namespace: &str, account: &str) -> String {
+        format!(
+            "principal://iam.googleapis.com/projects/{}/locations/global/workloadIdentityPools/{}.svc.id.goog/subject/ns/{namespace}/sa/{account}",
+            self.number, self.id
+        )
+    }
+}
+
+impl Gcloud {
+    pub(crate) async fn platform(&self, inputs: &Value, overrides: &Value) -> anyhow::Result<()> {
+        if inputs["provider"] != "gcp" {
+            return Ok(());
+        }
+        let gcp = &inputs["gcp"];
+        let (region, _) = field(gcp, "zone")?
+            .rsplit_once('-')
+            .context("invalid gcp.zone")?;
+        let project = Project::new(gcp, region)?;
+        let encryption = &inputs["identity"]["oauthEncryption"];
+        if encryption["provider"] == "gcp" {
+            self.key(
+                encryption,
+                PLATFORM_KEY,
+                &[project.member(PLATFORM, "identity")],
+            )
+            .await?;
+        }
+        if inputs["postgres"]["backup"]["provider"] == "gcs" {
+            let bucket = field(&overrides["systemDatabase"], "bucket")?;
+            self.bucket(
+                &project,
+                bucket,
+                project.member(PLATFORM, "wamn-system-database"),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn environment(
+        &self,
+        inputs: &Value,
+        encryption: &Value,
+        org: &OrgId,
+        env: &EnvName,
+    ) -> anyhow::Result<()> {
+        if inputs["provider"] != "gcp" {
+            return Ok(());
+        }
+        let gcp: Value = serde_json::from_str(
+            field(inputs, "gcp")
+                .context("wamn-org-inputs lacks gcp, run wamn platform deploy first")?,
+        )
+        .context("decode gcp from wamn-org-inputs")?;
+        let project = Project::new(&gcp, field(&gcp, "region")?)?;
+        let namespace = name::env_key(org, env);
+        if encryption["provider"] == "gcp" {
+            self.key(
+                encryption,
+                &namespace,
+                &[
+                    project.member(org.as_str(), &name::control_service_account(org)),
+                    project.member(&namespace, &name::env_service_account(org, env)),
+                ],
+            )
+            .await?;
+        }
+        if let Some(value) = inputs.get("postgresBackup") {
+            let backup: PlatformBackup =
+                serde_json::from_str(value.as_str().context("expected postgresBackup JSON")?)
+                    .context("decode postgresBackup from wamn-org-inputs")?;
+            if matches!(backup.storage, BackupStorage::Gcs {}) {
+                let bucket = resolve_bucket(&backup, &Value::Null, &namespace)?;
+                self.bucket(
+                    &project,
+                    &bucket,
+                    project.member(&namespace, name::DATABASE_ACCOUNT),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn run(&self, project: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        let mut command = Command::new(&self.program);
+        command
+            .args(args)
+            .args(["--project", project, "--quiet", "--format=json"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = timeout(Duration::from_secs(120), command.output())
+            .await
+            .with_context(|| format!("gcloud {} timed out after two minutes", args.join(" ")))?
+            .map_err(|error| {
+                let message = match error.kind() {
+                    ErrorKind::NotFound => "gcloud is not installed or missing from PATH",
+                    _ => "run gcloud",
+                };
+                anyhow::Error::new(error).context(message)
+            })?;
+        ensure!(
+            output.status.success(),
+            "gcloud {} failed ({}): {}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(output.stdout)
+    }
+
+    async fn read<T: DeserializeOwned>(&self, project: &str, args: &[&str]) -> anyhow::Result<T> {
+        serde_json::from_slice(&self.run(project, args).await?)
+            .with_context(|| format!("decode JSON from gcloud {}", args.join(" ")))
+    }
+
+    async fn key(&self, encryption: &Value, key: &str, members: &[String]) -> anyhow::Result<()> {
+        let project = field(encryption, "project")?;
+        let region = field(encryption, "region")?;
+        let ring = format!("projects/{project}/locations/{region}/keyRings/{KEY_RING}");
+        let rings: Vec<Value> = self
+            .read(project, &["kms", "keyrings", "list", "--location", region])
+            .await?;
+        if !rings.iter().any(|r| r["name"] == ring) {
+            self.run(
+                project,
+                &["kms", "keyrings", "create", KEY_RING, "--location", region],
+            )
+            .await?;
+        }
+
+        let keys: Vec<Value> = self
+            .read(
+                project,
+                &[
+                    "kms",
+                    "keys",
+                    "list",
+                    "--keyring",
+                    KEY_RING,
+                    "--location",
+                    region,
+                ],
+            )
+            .await?;
+        let name = format!("{ring}/cryptoKeys/{key}");
+        if let Some(found) = keys.iter().find(|k| k["name"] == name) {
+            ensure!(
+                found["purpose"] == "ENCRYPT_DECRYPT" && found["primary"]["state"] == "ENABLED",
+                "{name} requires purpose ENCRYPT_DECRYPT and primary.state ENABLED, found {} and {}",
+                found["purpose"],
+                found["primary"]["state"]
+            );
+        } else {
+            self.run(
+                project,
+                &[
+                    "kms",
+                    "keys",
+                    "create",
+                    key,
+                    "--keyring",
+                    KEY_RING,
+                    "--location",
+                    region,
+                    "--purpose",
+                    "encryption",
+                ],
+            )
+            .await?;
+        }
+        self.access(
+            project,
+            ["kms", "keys"],
+            &[key, "--keyring", KEY_RING, "--location", region],
+            members,
+            &["roles/cloudkms.cryptoKeyEncrypterDecrypter"],
+        )
+        .await
+    }
+
+    async fn bucket(
+        &self,
+        project: &Project<'_>,
+        bucket: &str,
+        member: String,
+    ) -> anyhow::Result<()> {
+        let url = format!("gs://{bucket}");
+        let buckets: Vec<Value> = self
+            .read(project.id, &["storage", "buckets", "list", "--raw"])
+            .await?;
+        let found = if let Some(found) = buckets.into_iter().find(|b| b["name"] == bucket) {
+            found
+        } else {
+            let create = self
+                .run(
+                    project.id,
+                    &[
+                        "storage",
+                        "buckets",
+                        "create",
+                        &url,
+                        "--location",
+                        project.region,
+                        "--uniform-bucket-level-access",
+                        "--public-access-prevention",
+                        "--soft-delete-duration=30d",
+                    ],
+                )
+                .await;
+            match self
+                .read(
+                    project.id,
+                    &["storage", "buckets", "describe", &url, "--raw"],
+                )
+                .await
+            {
+                Ok(found) => found,
+                Err(error) => {
+                    create.with_context(|| {
+                        format!("{url} may belong to another project, describe failed: {error:#}")
+                    })?;
+                    return Err(error);
+                }
+            }
+        };
+        check_bucket(project, bucket, &found)?;
+        // Barman reads the bucket itself before it archives, which needs storage.buckets.get.
+        self.access(
+            project.id,
+            ["storage", "buckets"],
+            &[&url],
+            &[member],
+            &[
+                "roles/storage.objectUser",
+                "roles/storage.legacyBucketReader",
+            ],
+        )
+        .await
+    }
+
+    async fn access(
+        &self,
+        project: &str,
+        [service, resource]: [&str; 2],
+        target: &[&str],
+        members: &[String],
+        roles: &[&str],
+    ) -> anyhow::Result<()> {
+        let mut args = vec![service, resource, "get-iam-policy"];
+        args.extend_from_slice(target);
+        let policy: Value = self.read(project, &args).await?;
+        args[2] = "add-iam-policy-binding";
+        for member in members {
+            let member = member.as_str();
+            for &role in roles {
+                if policy["bindings"].as_array().is_some_and(|bindings| {
+                    bindings.iter().any(|b| {
+                        b["role"] == role
+                            && b.get("condition").is_none()
+                            && b["members"]
+                                .as_array()
+                                .is_some_and(|m| m.iter().any(|v| v == member))
+                    })
+                }) {
+                    continue;
+                }
+                args.truncate(3 + target.len());
+                args.extend(["--member", member, "--role", role, "--condition=None"]);
+                self.run(project, &args).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_bucket(project: &Project<'_>, bucket: &str, found: &Value) -> anyhow::Result<()> {
+    let iam = &found["iamConfiguration"];
+    let mut differences = Vec::new();
+    let mut compare = |setting: &str, value: &Value, expected: &str, matches: bool| {
+        if !matches {
+            differences.push(format!("{setting} found {value}, expected {expected}"));
+        }
+    };
+    let number = &found["projectNumber"];
+    compare(
+        "projectNumber (bucket belongs to another project or gcp.projectNumber is wrong)",
+        number,
+        project.number,
+        number == project.number
+            || number
+                .as_u64()
+                .is_some_and(|n| n.to_string() == project.number),
+    );
+    let location = &found["location"];
+    compare(
+        "location",
+        location,
+        project.region,
+        location
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(project.region)),
+    );
+    let uniform = &iam["uniformBucketLevelAccess"]["enabled"];
+    compare(
+        "uniformBucketLevelAccess.enabled",
+        uniform,
+        "true",
+        uniform == true,
+    );
+    let public = &iam["publicAccessPrevention"];
+    compare(
+        "publicAccessPrevention",
+        public,
+        "enforced",
+        public == "enforced",
+    );
+    let retention = &found["softDeletePolicy"]["retentionDurationSeconds"];
+    compare(
+        "softDeletePolicy.retentionDurationSeconds",
+        retention,
+        "2592000",
+        retention == "2592000" || retention == 2_592_000,
+    );
+    ensure!(
+        differences.is_empty(),
+        "bucket {bucket}: {}",
+        differences.join(", ")
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{fs, os::unix::fs::symlink};
+
+    const STAND_IN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/gcloud.sh");
+
+    struct Operator {
+        directory: tempfile::TempDir,
+        cli: Gcloud,
+    }
+
+    impl Operator {
+        fn new() -> anyhow::Result<Self> {
+            let directory = tempfile::tempdir()?;
+            let program = directory.path().join("operator");
+            symlink(STAND_IN, &program)?;
+            Ok(Self {
+                directory,
+                cli: Gcloud { program },
+            })
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.directory.path().join(name)
+        }
+
+        fn calls(&self) -> anyhow::Result<String> {
+            let path = self.file("calls");
+            let calls = fs::read_to_string(&path)?;
+            fs::write(path, "")?;
+            Ok(calls)
+        }
+
+        async fn environment(&self) -> anyhow::Result<()> {
+            let inputs = json!({
+                "provider":"gcp",
+                "gcp":json!({"projectId":"sample","projectNumber":"123","region":"west1"}).to_string(),
+                "postgresBackup":json!({"provider":"gcs","bucketPrefix":"example"}).to_string()
+            });
+            self.cli
+                .environment(&inputs, &encryption(), &"acme".parse()?, &"dev".parse()?)
+                .await
+        }
+
+        async fn platform(&self, backup: &Value) -> anyhow::Result<()> {
+            let inputs = json!({
+                "provider":"gcp",
+                "gcp":{"projectId":"sample","projectNumber":"123","zone":"west1-a"},
+                "identity":{"oauthEncryption":encryption()},
+                "postgres":{"backup":backup},
+                "objectStore":{"egress":[{"cidr":"192.0.2.1/32","port":443}]}
+            });
+            let overrides = crate::install::infrastructure_overrides(&[], &inputs)?;
+            self.cli.platform(&inputs, &overrides).await
+        }
+    }
+
+    fn encryption() -> Value {
+        json!({"provider":"gcp","project":"vault","region":"east1"})
+    }
+
+    fn writes(calls: &str) -> Vec<&str> {
+        calls
+            .lines()
+            .filter(|line| {
+                matches!(
+                    line.split_whitespace().nth(2),
+                    Some("create" | "add-iam-policy-binding")
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn creates_only_missing_resources_and_unconditional_access() -> anyhow::Result<()> {
+        let pool = "principal://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/sample.svc.id.goog/subject/ns";
+        let kms = "--project vault --quiet --format=json";
+        let storage = "--project sample --quiet --format=json";
+        let op = Operator::new()?;
+        op.environment().await?;
+        let calls = op.calls()?;
+        let key = "kms keys add-iam-policy-binding acme--dev --keyring wamn --location east1";
+        let bucket = "storage buckets add-iam-policy-binding gs://example-acme--dev";
+        let host = format!(
+            "{key} --member {pool}/acme--dev/sa/wamn-host-acme--dev --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None {kms}"
+        );
+        let reader = format!(
+            "{bucket} --member {pool}/acme--dev/sa/wamn-database --role roles/storage.legacyBucketReader --condition=None {storage}"
+        );
+        assert_eq!(
+            writes(&calls),
+            [
+                &format!("kms keyrings create wamn --location east1 {kms}"),
+                &format!(
+                    "kms keys create acme--dev --keyring wamn --location east1 --purpose encryption {kms}"
+                ),
+                &format!(
+                    "{key} --member {pool}/acme/sa/wamn-control-acme --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None {kms}"
+                ),
+                host.as_str(),
+                &format!(
+                    "storage buckets create gs://example-acme--dev --location west1 --uniform-bucket-level-access --public-access-prevention --soft-delete-duration=30d {storage}"
+                ),
+                &format!(
+                    "{bucket} --member {pool}/acme--dev/sa/wamn-database --role roles/storage.objectUser --condition=None {storage}"
+                ),
+                reader.as_str(),
+            ]
+        );
+        assert!(calls.contains(&format!(
+            "storage buckets describe gs://example-acme--dev --raw {storage}"
+        )));
+        op.environment().await?;
+        let calls = op.calls()?;
+        let commands: Vec<_> = calls
+            .lines()
+            .map(|line| line.splitn(4, ' ').take(3).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "kms keyrings list",
+                "kms keys list",
+                "kms keys get-iam-policy",
+                "storage buckets list",
+                "storage buckets get-iam-policy",
+            ]
+        );
+        for resource in ["keys.access", "buckets.access"] {
+            let path = op.file(resource);
+            let state = fs::read_to_string(&path)?;
+            let mut lines = state.lines();
+            let first = lines.next().unwrap();
+            let mut conditional: Value = serde_json::from_str(lines.next().unwrap())?;
+            conditional["condition"] = json!({"expression":"false"});
+            fs::write(path, format!("{first}\n{conditional}\n"))?;
+        }
+        op.environment().await?;
+        assert_eq!(writes(&op.calls()?), [host, reader]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn platform_access_is_specific_to_identity_and_the_system_database() -> anyhow::Result<()>
+    {
+        let op = Operator::new()?;
+        op.platform(&json!({"provider":"gcs","bucketPrefix":"example"}))
+            .await?;
+        let calls = op.calls()?;
+        let mut grants = calls
+            .lines()
+            .filter(|line| line.contains("add-iam-policy-binding"));
+        let key = grants.next().unwrap();
+        assert!(key.starts_with("kms keys add-iam-policy-binding platform "));
+        assert!(key.contains(
+            "/ns/platform/sa/identity --role roles/cloudkms.cryptoKeyEncrypterDecrypter "
+        ));
+        for role in ["objectUser", "legacyBucketReader"] {
+            let grant = grants.next().unwrap();
+            assert!(
+                grant.starts_with("storage buckets add-iam-policy-binding gs://example-platform ")
+            );
+            assert!(grant.contains(&format!(
+                "/ns/platform/sa/wamn-system-database --role roles/storage.{role} "
+            )));
+        }
+        assert!(grants.next().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_an_unusable_key_before_granting_access() -> anyhow::Result<()> {
+        let op = Operator::new()?;
+        for (purpose, state) in [
+            ("ASYMMETRIC_SIGN", "ENABLED"),
+            ("ENCRYPT_DECRYPT", "DISABLED"),
+        ] {
+            fs::write(
+                op.file("keys"),
+                json!({
+                    "name":"projects/vault/locations/east1/keyRings/wamn/cryptoKeys/acme--dev",
+                    "purpose":purpose,"primary":{"state":state}
+                })
+                .to_string(),
+            )?;
+            assert!(op.environment().await.is_err());
+            assert!(
+                op.calls()?
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .starts_with("kms keys list ")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reports_all_bucket_differences_before_access() -> anyhow::Result<()> {
+        let op = Operator::new()?;
+        fs::write(op.file("buckets"), json!({
+            "name":"example-acme--dev","projectNumber":123,"location":"NORTH1",
+            "iamConfiguration":{"uniformBucketLevelAccess":{"enabled":false},"publicAccessPrevention":"inherited"},
+            "softDeletePolicy":{"retentionDurationSeconds":"600"}
+        }).to_string())?;
+        let error = op.environment().await.unwrap_err().to_string();
+        for detail in [
+            "example-acme--dev",
+            "location",
+            "NORTH1",
+            "west1",
+            "uniformBucketLevelAccess",
+            "false",
+            "true",
+            "publicAccessPrevention",
+            "inherited",
+            "enforced",
+            "retentionDurationSeconds",
+            "600",
+            "2592000",
+        ] {
+            assert!(error.contains(detail), "{error}");
+        }
+        assert!(!error.contains("projectNumber"));
+        assert!(
+            op.calls()?
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("storage buckets list ")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_create_checks_the_bucket_owner() -> anyhow::Result<()> {
+        let op = Operator::new()?;
+        fs::write(
+            op.file("taken"),
+            r#"{"name":"example-acme--dev","projectNumber":456}"#,
+        )?;
+        let error = op.environment().await.unwrap_err().to_string();
+        assert!(
+            error.contains("456") && error.contains("123") && error.contains("another project")
+        );
+        assert!(
+            op.calls()?
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("storage buckets describe ")
+        );
+        fs::write(op.file("refuse"), "describe")?;
+        let error = format!("{:#}", op.environment().await.unwrap_err());
+        assert!(error.contains("unavailable") && error.contains("another project"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_read_stops_immediately() -> anyhow::Result<()> {
+        let op = Operator::new()?;
+        fs::write(op.file("refuse"), "list")?;
+        assert!(op.environment().await.is_err());
+        assert_eq!(
+            op.calls()?.trim(),
+            "kms keyrings list --location east1 --project vault --quiet --format=json"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_unselected_services() -> anyhow::Result<()> {
+        let op = Operator::new()?;
+        let mut inputs = json!({"provider":"kind","identity":{"oauthEncryption":encryption()}});
+        op.cli.platform(&inputs, &Value::Null).await?;
+        let org = "acme".parse()?;
+        let env = "dev".parse()?;
+        op.cli
+            .environment(&inputs, &encryption(), &org, &env)
+            .await?;
+        inputs["provider"] = "gcp".into();
+        let error = op
+            .cli
+            .environment(&inputs, &encryption(), &org, &env)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("wamn platform deploy"));
+        assert!(!op.file("calls").exists());
+        for backup in [
+            Value::Null,
+            json!({"provider":"s3","bucketPrefix":"example","endpoint":"https://example.org","secret":"example"}),
+        ] {
+            op.platform(&backup).await?;
+            let calls = op.calls()?;
+            assert!(calls.contains("kms keys get-iam-policy platform "));
+            assert!(!calls.contains("storage"));
+        }
+        Ok(())
+    }
+}

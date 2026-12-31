@@ -19,10 +19,9 @@ The chart passes the Service origin and egress list through `wamn-org-inputs` fo
 Create the credentials Secret outside Helm. [Local platform](../../../docs/operations/deployment.md#local-platform)
 
 The default and GCP values leave `objectStore` null.
-For backup access alone, set only `objectStore.egress`.
-List each storage CIDR and TCP port.
-For GKE pod identity, include the [metadata server addresses and ports](../../../docs/operations/backup-and-recovery.md#buckets-and-access) for your network.
-The chart adds no metadata rule for database pods.
+For S3 backups, set `objectStore.egress` to the storage CIDR blocks and TCP ports.
+For `gcs`, the default allows `199.36.153.4/30` on TCP port 443 and the GKE metadata server.
+An explicit list replaces these [backup egress rules](../../../docs/operations/backup-and-recovery.md#backup-egress).
 
 Set `postgres.backup.bucketPrefix` and `postgres.backup.provider` to enable storage.
 Use `gcs` for GKE pod identity.
@@ -30,9 +29,9 @@ For `s3`, also set `endpoint` to the service URL and `secret` to the Secret name
 Use an HTTP or HTTPS endpoint with a host. Omit user information, the query and the fragment.
 Create that Secret in each database namespace with entries `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY`.
 Keep credentials out of Helm values.
-Create the buckets `<bucketPrefix>-platform` and `<bucketPrefix>-<org>--<env>`.
-Each name has a limit of 63 bytes.
-Grant access to `wamn-system-database` in `platform` and to `wamn-database` in each environment for its own bucket.
+For S3, create the buckets and grant each database account access to its own bucket.
+For `gcs`, `wamn platform deploy` creates `<bucketPrefix>-platform` and `wamn env create` creates `<bucketPrefix>-<org>--<env>`.
+Both commands grant [database access](../../../docs/operations/backup-and-recovery.md#buckets-and-access). Each name has a limit of 63 bytes.
 The system database uses `systemDatabase.backup.cadence` and `systemDatabase.backup.retention`.
 The defaults are `0 0 2 * * *` and `14d`.
 Platform deploy supplies the resolved bucket in `systemDatabase.bucket` to the infrastructure chart.
@@ -43,6 +42,11 @@ For recovery, use the [system database restore procedure](../../../docs/operatio
 `wamn platform deploy` supplies the fixed workload HTTP port and IPv4 exclusions from Rust.
 The platform chart publishes both through `workloadNetwork` in `wamn-org-inputs`.
 
+Only provider `gcp` adds the `gcp` JSON entry to `wamn-org-inputs`.
+Set `gcp.projectId` and `gcp.projectNumber` together. The number must be a string that matches `^[1-9][0-9]*$`.
+The entry contains `projectId`, `projectNumber` and `region`. The chart derives the region from `gcp.zone` with the same helper as the collector.
+Use a [gcloud login with access to keys and buckets](../../../docs/operations/gcp.md#operator-permissions).
+
 Set `nodeRoles: true` to run project database instances and environment hosts on the nodes of their role.
 The chart then writes `nodeRoles` to `wamn-org-inputs`. The default `false` writes nothing and keeps the default placement. [Node roles](../../../docs/operations/deployment.md#node-roles)
 Set `hostCoreInstances` to the core instance limit of each environment host pod. The chart writes it to `wamn-org-inputs`. The default null writes nothing and keeps the host default. [Host core instances](../../../docs/operations/deployment.md#host-core-instances)
@@ -52,6 +56,11 @@ The chart runs three NATS members. Each member runs JetStream and has a 16 GiB f
 Each full resolver has a separate 1 GiB volume. Each NATS init container waits for identity to publish the operator JWT.
 
 The infrastructure chart owns the system database, its certificates, and the `wamn-system-sql` ConfigMap. The platform chart owns the Poolers.
+Both charts use the shared [system database template](../infrastructure/templates/_system-database.tpl) to check `systemDatabase.instances`.
+The default is 1 with one pod per Pooler and the `Recreate` strategy. Both charts reject 2.
+With 3 or more instances, the primary requires one synchronous standby. Database instances can check each other on TCP port 8000 if the Kubernetes API is unavailable.
+Each Pooler then runs two pods and replaces one at a time without adding a third. Both the database and each Pooler prefer separate nodes.
+The chart splits [endpoint connection limits](../../../docs/architecture/data-access.md#system-database) between pods.
 Before each platform install or upgrade, Helm runs a Job that calls `provision-system`. Platform artifact stamping pins its `wamn-control` image through `systemSql.image`.
 The Job initializes the database and records `platformDomain` for application hosts and platform principal email addresses.
 Helm deletes the previous Job before it starts a new one. Helm waits for the new Job to finish before it applies platform resources.
@@ -64,12 +73,14 @@ The `/readyz` probe succeeds when identity can read the public key set, includin
 Both identity replicas share a wrapping key. With local encryption, each environment has its own OAuth wrapping key.
 
 The infrastructure chart denies ingress in `platform` by default. The platform chart allows traffic to its shared services.
-`wamn platform deploy` discovers Kubernetes API destinations and sets `apiServer` in both charts. The infrastructure chart uses them for the CloudNativePG webhook. The platform chart uses them for kind edge egress.
+`wamn platform deploy` discovers Kubernetes API destinations and sets `apiServer` in both charts. The infrastructure chart uses them for the CloudNativePG webhook. The platform chart uses them for edge egress.
 Run `cargo xtask preflight --chart <bundle> --print-cluster-requests` to write the input files for an offline Helm render.
 Use `platform-kind.yaml` and the resolved values file for each chart from `target/preflight`.
-On kind, the edge can reach org and env host groups, org control, identity, DNS and the Kubernetes API. GCP leaves edge egress open for the web bucket.
+The edge can reach org and environment host groups, org control, identity, the collector, DNS and the Kubernetes API.
+On GCP, it can also reach NodeLocal DNSCache, the metadata server and Cloud Storage through the restricted range.
+Set up [private DNS](../../../docs/operations/gcp.md#private-dns-zones) before you apply the policies.
 
-For local encryption, supply the existing `identity.oauthSecret` with a 32-byte `key`. For Cloud KMS, supply the matching project and region under `identity.oauthEncryption` and configure the pod identity. Identity stores signing keys in encrypted form.
+For local encryption, supply the existing `identity.oauthSecret` with a 32-byte `key`. For Cloud KMS, supply the matching project and region under `identity.oauthEncryption`. The operator commands create missing keys and grant access through Workload Identity. Identity stores signing keys in encrypted form.
 
 For local mail, set `identity.localMail` to the outbox path.
 For Resend, set `identity.resendSecret` to a Secret in `platform` with an `api-key` entry.

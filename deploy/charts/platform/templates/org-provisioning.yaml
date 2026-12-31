@@ -20,6 +20,9 @@ data:
   traceSamplingRatio: {{ .Values.traceSamplingRatio | quote }}
   appChart: {{ .Values.appChart | quote }}
   provider: {{ .Values.provider | quote }}
+  {{- if eq .Values.provider "gcp" }}
+  gcp: {{ dict "projectId" .Values.gcp.projectId "projectNumber" .Values.gcp.projectNumber "region" (include "wamn-platform.gcpRegion" .) | toJson | quote }}
+  {{- end }}
   registry: {{ .Values.registry | quote }}
   {{- if and (eq .Values.provider "kind") (or .Values.podRegistry .Values.registryEndpoint) }}
   podRegistry: {{ .Values.podRegistry | default "wamn-registry.platform.svc.cluster.local:5000" | quote }}
