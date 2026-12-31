@@ -14,23 +14,23 @@ pub(super) fn verifier_context(state: &str) -> Vec<u8> {
 pub(super) async fn find(
     database: &mut PgConnection,
     state: &str,
-) -> sqlx::Result<Option<(Uuid, i64, Uuid)>> {
+    caller: PrincipalId,
+) -> sqlx::Result<Option<(Uuid, i64)>> {
     sqlx::query_as(
-        "SELECT connection_id,generation,created_by FROM platform.oauth_authorization
-         WHERE state=$1",
+        "SELECT connection_id,generation FROM platform.oauth_authorization
+         WHERE state=$1 AND created_by=$2",
     )
     .bind(state)
+    .bind(Uuid::from(caller))
     .fetch_optional(database)
     .await
 }
 
 /// Authorization state read under a row lock for a single callback.
-#[derive(Debug)]
 pub(super) struct LockedAuthorization {
     pub connection: Uuid,
     pub generation: i64,
     pub verifier: Encrypted,
-    pub principal: PrincipalId,
     pub unexpired: bool,
 }
 
@@ -42,7 +42,6 @@ struct AuthorizationRow {
     wrapped_key: Vec<u8>,
     nonce: Vec<u8>,
     key_id: String,
-    created_by: Uuid,
     unexpired: bool,
 }
 
@@ -73,12 +72,14 @@ pub(super) async fn insert(
 pub(super) async fn lock(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     state: &str,
+    caller: PrincipalId,
 ) -> Result<Option<LockedAuthorization>, sqlx::Error> {
     let row = sqlx::query_as::<_, AuthorizationRow>(
-        "SELECT connection_id,generation,code_verifier,wrapped_key,nonce,key_id,created_by,expires_at>clock_timestamp() AS unexpired \
-         FROM platform.oauth_authorization WHERE state=$1 FOR UPDATE",
+        "SELECT connection_id,generation,code_verifier,wrapped_key,nonce,key_id,expires_at>clock_timestamp() AS unexpired \
+         FROM platform.oauth_authorization WHERE state=$1 AND created_by=$2 FOR UPDATE",
     )
     .bind(state)
+    .bind(Uuid::from(caller))
     .fetch_optional(&mut **transaction)
     .await?;
     Ok(row.map(|row| LockedAuthorization {
@@ -90,13 +91,13 @@ pub(super) async fn lock(
             nonce: row.nonce,
             key_id: row.key_id,
         },
-        principal: PrincipalId::from(row.created_by),
         unexpired: row.unexpired,
     }))
 }
 
 #[derive(FromRow)]
 pub(super) struct CallbackConnection {
+    pub name: String,
     pub active_generation: i64,
     pub auth_type: String,
     pub parameters: Value,
@@ -110,15 +111,17 @@ pub(super) struct CallbackConnection {
 pub(super) async fn lock_connection(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     state: &str,
+    caller: PrincipalId,
 ) -> Result<Option<CallbackConnection>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT c.active_generation,c.auth_type,g.parameters,g.credential_id
+        "SELECT c.name,c.active_generation,c.auth_type,g.parameters,g.credential_id
          FROM platform.connection c
          JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation)
-         WHERE c.id=(SELECT connection_id FROM platform.oauth_authorization WHERE state=$1)
+         WHERE c.id=(SELECT connection_id FROM platform.oauth_authorization WHERE state=$1 AND created_by=$2)
            AND c.active FOR NO KEY UPDATE OF c",
     )
     .bind(state)
+    .bind(Uuid::from(caller))
     .fetch_optional(&mut **transaction)
     .await
 }
@@ -130,10 +133,15 @@ pub(super) async fn lock_connection(
 pub(super) async fn delete(
     connection: &mut PgConnection,
     state: &str,
+    caller: PrincipalId,
 ) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM platform.oauth_authorization WHERE state=$1")
-        .bind(state)
-        .execute(connection)
-        .await?;
+    let result = sqlx::query(
+        "DELETE FROM platform.oauth_authorization
+         WHERE state=$1 AND created_by=$2 AND expires_at>clock_timestamp()",
+    )
+    .bind(state)
+    .bind(Uuid::from(caller))
+    .execute(connection)
+    .await?;
     Ok(result.rows_affected() == 1)
 }

@@ -307,7 +307,7 @@ fn bearer_response(response: &oauth2::HttpResponse) -> Result<BasicTokenResponse
     Ok(token)
 }
 
-/// Build PKCE and the provider URL with the signed state.
+/// Build PKCE and the provider URL with the state.
 pub fn authorize(
     parameters: &serde_json::Value,
     redirect: &str,

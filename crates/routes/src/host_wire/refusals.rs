@@ -31,6 +31,12 @@ pub enum DeclaredRefusal {
         completed: Vec<super::EnvJob>,
     },
     ApplyInProgress {},
+    AuthorizationUnknown {},
+    ConnectionChanged {},
+    ExchangeFailed {},
+    ProviderRefused {
+        error: String,
+    },
     BindingRefused {
         field: Value,
     },
