@@ -191,6 +191,24 @@ struct ConfigurationHeader<'a> {
     revocation_seconds: i32,
 }
 
+pub(crate) fn decode_app(
+    row: &sqlx::postgres::PgRow,
+) -> Result<(AppName, Option<Client>), sqlx::Error> {
+    let name = wamn_postgres::decode_text(row.try_get("name")?, "name")?;
+    let Some(package) = row.try_get::<Option<String>, _>("client_package")? else {
+        return Ok((name, None));
+    };
+    let package = wamn_postgres::decode_text(package, "client_package")?;
+    let web = row
+        .try_get::<&str, _>("client_web")?
+        .parse()
+        .map_err(|source| sqlx::Error::ColumnDecode {
+            index: "client_web".into(),
+            source: Box::new(source),
+        })?;
+    Ok((name, Some(Client { package, web })))
+}
+
 /// Read applied settings, connection pins, and active apps with their aliases.
 /// Return none for an inactive or unconfigured deployment.
 pub async fn read(
@@ -261,25 +279,9 @@ pub async fn read(
     for row in rows {
         match row.try_get::<Option<i32>, _>("record_type")? {
             Some(1) => {
-                let package = row
-                    .try_get::<Option<String>, _>("client_package")?
-                    .map(|value| wamn_postgres::decode_text(value, "client_package"))
-                    .transpose()?;
-                let client = package
-                    .map(|package| {
-                        Ok::<_, sqlx::Error>(Client {
-                            package,
-                            web: row.try_get::<&str, _>("client_web")?.parse().map_err(
-                                |source| sqlx::Error::ColumnDecode {
-                                    index: "client_web".into(),
-                                    source: Box::new(source),
-                                },
-                            )?,
-                        })
-                    })
-                    .transpose()?;
+                let (name, client) = decode_app(&row)?;
                 configuration.apps.insert(
-                    wamn_postgres::decode_text(row.try_get("name")?, "name")?,
+                    name,
                     AppConfiguration {
                         client,
                         connections: BTreeMap::new(),

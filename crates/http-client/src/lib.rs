@@ -481,6 +481,33 @@ pub struct HttpError {
 }
 
 impl HttpError {
+    /// Whether the connection failed, broke or timed out.
+    ///
+    /// Input errors, malformed responses and size limits are not transport failures.
+    pub fn is_transport_failure(&self) -> bool {
+        match self.type_ {
+            ErrorType::Connect | ErrorType::Timeout(_) => true,
+            ErrorType::Transport => {
+                let mut source = std::error::Error::source(self);
+                while let Some(error) = source {
+                    if error
+                        .downcast_ref::<hyper::Error>()
+                        .is_some_and(hyper::Error::is_parse)
+                    {
+                        return false;
+                    }
+                    source = error.source();
+                }
+                true
+            }
+            ErrorType::Body => self
+                .source
+                .as_ref()
+                .is_some_and(|source| source.is::<hyper::Error>()),
+            ErrorType::Input => false,
+        }
+    }
+
     fn new(type_: ErrorType, source: impl Into<BoxError>) -> Self {
         Self {
             type_,

@@ -70,7 +70,6 @@ pub fn release_values(
         bindings,
         integration_repository,
     )?;
-    let selection = &document.apps[app];
     let apps = BTreeMap::from([(
         app.to_owned(),
         wamn_registry::AppDefinition {
@@ -84,7 +83,6 @@ pub fn release_values(
         project: document.settings.project.clone(),
         env: document.settings.env.clone(),
         manifest_digest: *package_digest,
-        client: selection.client.as_ref(),
         apps,
         route,
     })?;

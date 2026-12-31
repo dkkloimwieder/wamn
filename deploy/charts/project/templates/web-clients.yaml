@@ -1,0 +1,14 @@
+{{- with and (not .Values.deleteData) .Values.webClients }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .name | quote }}
+  namespace: {{ include "project.namespace" $ | quote }}
+  labels:
+    wamn.dev/web-clients: "true"
+  annotations:
+    wamn.dev/web-clients: {{ dict "project" .project "apps" .apps | toJson | quote }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+{{- end }}

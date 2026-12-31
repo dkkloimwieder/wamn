@@ -17,8 +17,6 @@ release:
 env: ""
 # Exactly one application name to its package membership.
 apps: {}
-# Optional client package and pinned web artifact digest.
-client: null
 # Project that owns the application.
 project: ""
 route:

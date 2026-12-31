@@ -3,7 +3,8 @@
 Set `namespace` to the environment namespace from the registry. Helm uses server-side apply and skips CRD installation for application installs and upgrades.
 
 Each application release has one route workload. Its ingress configuration comes from `route.config`.
-The HTTP Service publishes the app and project names, release digest, and optional browser pin in the `wamn.dev/web-release` annotation.
+The HTTP Service publishes the app and project names and the release digest in the `wamn.dev/web-release` annotation.
+The [project chart](../project/README.md) publishes the web client version, so a rollback of the app release keeps the web client.
 The workload uses the HTTP Service DNS name as its Host binding.
 
 Each application release records its top package OCI digest in the WorkloadDaemonSet annotation `wamn.package-digest`.

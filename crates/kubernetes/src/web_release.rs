@@ -26,10 +26,15 @@ use wamn_registry::{
 
 use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT};
 
-/// The chart-owned Service annotation with the route and its pinned browser assets.
+/// The chart-owned Service annotation with the route and its release.
 pub const WEB_RELEASE_ANNOTATION: &str = "wamn.dev/web-release";
 
-pub(crate) const WEB_RELEASE_LABEL: &str = "wamn.dev/web-release";
+pub(crate) const WEB_RELEASE_LABEL: &str = WEB_RELEASE_ANNOTATION;
+
+/// The project Service annotation with the environment's web clients.
+pub const WEB_CLIENTS_ANNOTATION: &str = "wamn.dev/web-clients";
+
+pub(crate) const WEB_CLIENTS_LABEL: &str = WEB_CLIENTS_ANNOTATION;
 
 /// The workload annotation with the application package digest.
 pub const PACKAGE_DIGEST_ANNOTATION: &str = "wamn.package-digest";
@@ -47,7 +52,6 @@ pub struct ReleaseAnnotation {
     pub digest: wamn_digest::Digest,
     pub project: Option<ProjectId>,
     pub app: Option<AppName>,
-    pub client: Option<Client>,
     pub platform_ui: Option<wamn_digest::Digest>,
 }
 
@@ -60,12 +64,21 @@ impl ReleaseAnnotation {
     }
 }
 
+/// The web clients configured for one project deployment.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClientsAnnotation {
+    pub project: ProjectId,
+    pub apps: BTreeMap<AppName, Client>,
+}
+
 /// The discovered Service and its release.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LiveRelease {
     pub upstream_host: String,
     pub org: OrgId,
     pub release: Arc<ReleaseAnnotation>,
+    pub client: Option<Client>,
     /// The public mount, including its trailing slash.
     pub mount: Option<String>,
 }
@@ -128,21 +141,31 @@ fn scope(namespace: &str, metadata: &ObjectMeta) -> Option<RouteScope> {
     })
 }
 
-fn service_release(
-    (service, namespace): &ServiceKey,
-    metadata: &ObjectMeta,
-) -> Option<Arc<ReleaseAnnotation>> {
-    let annotation = metadata.annotations.as_ref()?.get(WEB_RELEASE_ANNOTATION)?;
-    match serde_json::from_str(annotation) {
-        Ok(release) => Some(Arc::new(release)),
-        Err(error) => {
-            tracing::warn!(namespace, service, %error, "dropping malformed web release");
-            None
-        }
-    }
+type ServiceKey = (String, String);
+
+fn service_key(meta: &mut ObjectMeta) -> Option<ServiceKey> {
+    Some((meta.name.take()?, meta.namespace.take()?))
 }
 
-type ServiceKey = (String, String);
+fn service_annotation<T: serde::de::DeserializeOwned>(
+    (service, namespace): &ServiceKey,
+    metadata: &ObjectMeta,
+    annotation: &str,
+) -> Option<T> {
+    let value = metadata.annotations.as_ref()?.get(annotation)?;
+    serde_json::from_str(value)
+        .inspect_err(|error| {
+            tracing::warn!(
+                namespace,
+                service,
+                annotation,
+                line = error.line(),
+                column = error.column(),
+                "dropping malformed Service annotation"
+            );
+        })
+        .ok()
+}
 
 #[derive(Debug, Default)]
 struct HostRoutes {
@@ -180,6 +203,7 @@ impl HostRoutes {
 struct Discovery {
     scopes: Option<BTreeMap<String, RouteScope>>,
     services: Option<BTreeMap<ServiceKey, Arc<ReleaseAnnotation>>>,
+    clients: Option<BTreeMap<ServiceKey, ClientsAnnotation>>,
     routes: BTreeMap<String, HostRoutes>,
 }
 
@@ -193,22 +217,45 @@ impl Discovery {
     }
 
     fn services(&mut self, change: MetadataChange) -> bool {
-        change.update(
-            &mut self.services,
-            |meta| Some((meta.name.take()?, meta.namespace.take()?)),
-            |key, meta| service_release(key, meta),
-        )
+        change.update(&mut self.services, service_key, |key, meta| {
+            service_annotation(key, meta, WEB_RELEASE_ANNOTATION).map(Arc::new)
+        })
+    }
+
+    fn clients(&mut self, change: MetadataChange) -> bool {
+        change.update(&mut self.clients, service_key, |key, meta| {
+            service_annotation(key, meta, WEB_CLIENTS_ANNOTATION)
+        })
     }
 
     fn ready(&self) -> bool {
-        self.scopes.is_some() && self.services.is_some()
+        self.scopes.is_some() && self.services.is_some() && self.clients.is_some()
     }
 
     fn rebuild(&mut self, domain: &PlatformDomain) {
-        let (Some(scopes), Some(services)) = (&self.scopes, &self.services) else {
+        let (Some(scopes), Some(services), Some(clients)) =
+            (&self.scopes, &self.services, &self.clients)
+        else {
             return;
         };
         self.routes.clear();
+        let mut projects = BTreeMap::new();
+        for ((service, namespace), record) in clients {
+            let valid = scopes.get(namespace).is_some_and(|scope| {
+                scope.env.as_ref().is_some_and(|env| {
+                    *service == name::web_clients_service(&scope.org, &record.project, env)
+                })
+            });
+            if valid {
+                projects.insert((namespace, &record.project), &record.apps);
+            } else {
+                tracing::warn!(
+                    namespace,
+                    service,
+                    "dropping web clients outside their project deployment"
+                );
+            }
+        }
         let mut controls = BTreeMap::new();
         for ((service, namespace), release) in services {
             let Some(scope) = scopes.get(namespace) else {
@@ -223,7 +270,6 @@ impl Discovery {
                 && *service == name::resource_suffix(&name::control_resource(&scope.org), "http")
                 && release.project.is_none()
                 && release.app.is_none()
-                && release.client.is_none()
             {
                 None
             } else {
@@ -238,6 +284,12 @@ impl Discovery {
                 upstream_host: name::service_host(service, namespace),
                 org: scope.org.clone(),
                 release: Arc::clone(release),
+                client: release.project.as_ref().and_then(|project| {
+                    projects
+                        .get(&(namespace, project))?
+                        .get(release.app.as_ref()?)
+                        .cloned()
+                }),
                 mount,
             });
             if let Some(mount) = &route.mount {
@@ -496,30 +548,38 @@ impl Releases {
         self.watch_resources(self.api.client()).await;
     }
 
+    async fn update(
+        &self,
+        change: MetadataChange,
+        apply: fn(&mut Discovery, MetadataChange) -> bool,
+    ) {
+        let mut discovery = self.discovery.write().await;
+        if apply(&mut discovery, change) {
+            discovery.rebuild(&self.platform_domain);
+        }
+    }
+
     async fn watch_resources(&self, client: kube::Client) {
         let service_selector = format!("{WEB_RELEASE_LABEL}=true");
+        let clients_selector = format!("{WEB_CLIENTS_LABEL}=true");
         tokio::join!(
             watch(
                 Api::<PartialObjectMeta<Namespace>>::all(client.clone()),
                 ROUTE_ORG_LABEL,
                 |item| item.metadata,
-                |change| async move {
-                    let mut discovery = self.discovery.write().await;
-                    if discovery.namespaces(change) {
-                        discovery.rebuild(&self.platform_domain);
-                    }
-                }
+                |change| self.update(change, Discovery::namespaces)
             ),
             watch(
                 Api::<PartialObjectMeta<Service>>::all(client.clone()),
                 &service_selector,
                 |item| item.metadata,
-                |change| async move {
-                    let mut discovery = self.discovery.write().await;
-                    if discovery.services(change) {
-                        discovery.rebuild(&self.platform_domain);
-                    }
-                }
+                |change| self.update(change, Discovery::services)
+            ),
+            watch(
+                Api::<PartialObjectMeta<Service>>::all(client.clone()),
+                &clients_selector,
+                |item| item.metadata,
+                |change| self.update(change, Discovery::clients)
             ),
             watch(
                 Api::<EndpointSlice>::all(client),
@@ -572,10 +632,31 @@ mod tests {
             name,
             namespace,
             &json!({
-                "project":"shop", "app":app, "digest":wamn_digest::bytes_sha256(b"release"),
-                "client":{"package":"app","web":wamn_digest::bytes_sha256(pin.as_bytes())}
+                "project":"shop", "app":app, "digest":wamn_digest::bytes_sha256(pin.as_bytes())
             }),
         )
+    }
+
+    fn web_client(pin: &str) -> Value {
+        json!({"package":"app","web":wamn_digest::bytes_sha256(pin.as_bytes())})
+    }
+
+    fn clients(env: &str, project: &str, apps: &Value) -> ObjectMeta {
+        let name = name::web_clients_service(
+            &"acme".parse().unwrap(),
+            &project.parse().unwrap(),
+            &env.parse().unwrap(),
+        );
+        let record = json!({"project":project, "apps":apps});
+        ObjectMeta {
+            name: Some(name),
+            namespace: Some(format!("acme--{env}")),
+            annotations: Some(BTreeMap::from([(
+                WEB_CLIENTS_ANNOTATION.into(),
+                record.to_string(),
+            )])),
+            ..ObjectMeta::default()
+        }
     }
 
     fn env_labels(org: &str) -> Value {
@@ -627,6 +708,15 @@ mod tests {
                 .map(|mut item| serde_json::from_value(item["metadata"].take()).unwrap())
                 .collect(),
         ));
+        assert!(!discovery.ready());
+        discovery.clients(MetadataChange::List(vec![
+            clients(
+                "dev",
+                "shop",
+                &json!({"stock":web_client("first"), "orders":web_client("orders")}),
+            ),
+            clients("main", "shop", &json!({"stock":web_client("prod")})),
+        ]));
         discovery.rebuild(&domain);
         assert!(discovery.ready());
         let routes = &discovery.routes;
@@ -652,7 +742,11 @@ mod tests {
         ] {
             let route = routes[host].route(path).unwrap();
             assert_eq!(
-                route.release.client.as_ref().unwrap().web,
+                route.client.as_ref().unwrap().web,
+                wamn_digest::bytes_sha256(pin.as_bytes())
+            );
+            assert_eq!(
+                route.release.digest,
                 wamn_digest::bytes_sha256(pin.as_bytes())
             );
             assert_eq!(route.upstream_host, upstream);
@@ -672,6 +766,7 @@ mod tests {
             ] {
                 let route = routes[host].route(path).unwrap();
                 assert!(route.mount.is_none());
+                assert!(route.client.is_none());
                 assert_eq!(route.upstream_host, "c-acme-http.acme.svc.cluster.local");
             }
         }
@@ -696,6 +791,141 @@ mod tests {
         discovery.rebuild(&domain);
         assert!(!discovery.routes.contains_key(dev));
         assert!(discovery.routes.contains_key(apex));
+    }
+
+    fn app_discovery() -> Discovery {
+        let mut discovery = Discovery::default();
+        discovery.namespaces(MetadataChange::List(vec![
+            namespace("acme--dev", env_labels("acme")),
+            namespace("acme--test", env_labels("acme")),
+            namespace(
+                "acme",
+                json!({(ROUTE_ORG_LABEL):"acme","wamn.dev/org":"true"}),
+            ),
+        ]));
+        let app = |project: &str| {
+            let mut service = annotated_service(
+                &format!("{project}-http"),
+                "acme--dev",
+                &json!({
+                    "project":project, "app":"stock", "digest":wamn_digest::bytes_sha256(b"release")
+                }),
+            );
+            serde_json::from_value(service["metadata"].take()).unwrap()
+        };
+        discovery.services(MetadataChange::List(vec![app("shop"), app("store")]));
+        discovery
+    }
+
+    #[test]
+    fn client_changes_keep_the_app_release() {
+        let mut discovery = app_discovery();
+        let domain = "example.test".parse().unwrap();
+        let host = "dev.acme.example.test";
+        let record = |pin| clients("dev", "shop", &json!({"stock":web_client(pin)}));
+        discovery.clients(MetadataChange::List(vec![record("first")]));
+        discovery.rebuild(&domain);
+        let first = Arc::clone(discovery.routes[host].route("/shop/stock/").unwrap());
+        assert_eq!(
+            first.client.as_ref().unwrap().web,
+            wamn_digest::bytes_sha256(b"first")
+        );
+        for (change, pin) in [
+            (MetadataChange::Apply(record("second")), "second"),
+            (MetadataChange::List(vec![record("relisted")]), "relisted"),
+        ] {
+            assert!(discovery.clients(change));
+            discovery.rebuild(&domain);
+            let updated = discovery.routes[host].route("/shop/stock/").unwrap();
+            assert_eq!(updated.release, first.release);
+            assert_eq!(
+                updated.client.as_ref().unwrap().web,
+                wamn_digest::bytes_sha256(pin.as_bytes())
+            );
+        }
+        assert!(discovery.clients(MetadataChange::Delete(record("relisted"))));
+        discovery.rebuild(&domain);
+        assert!(
+            discovery.routes[host]
+                .route("/shop/stock/")
+                .unwrap()
+                .client
+                .is_none()
+        );
+        assert!(discovery.clients(MetadataChange::Apply(record("restored"))));
+        discovery.rebuild(&domain);
+        assert!(
+            discovery.routes[host]
+                .route("/shop/stock/")
+                .unwrap()
+                .client
+                .is_some()
+        );
+        assert!(discovery.clients(MetadataChange::Apply(clients(
+            "dev",
+            "shop",
+            &json!({"orders":web_client("other")}),
+        ))));
+        discovery.rebuild(&domain);
+        let routes = &discovery.routes[host];
+        assert!(routes.route("/shop/stock/").unwrap().client.is_none());
+        assert!(routes.route("/shop/orders/").is_none());
+    }
+
+    #[test]
+    fn clients_require_the_project_service_in_the_app_environment() {
+        let mut discovery = app_discovery();
+        let apps = json!({"stock":web_client("foreign")});
+        let mut wrong_name = clients("dev", "shop", &apps);
+        wrong_name.name = clients("dev", "store", &json!({})).name;
+        let mut org = clients("dev", "shop", &apps);
+        org.namespace = Some("acme".into());
+        discovery.clients(MetadataChange::List(vec![
+            wrong_name,
+            org,
+            clients("test", "shop", &apps),
+        ]));
+        discovery.rebuild(&"example.test".parse().unwrap());
+        let routes = &discovery.routes["dev.acme.example.test"];
+        assert!(routes.route("/shop/stock/").unwrap().client.is_none());
+        assert!(routes.route("/store/stock/").unwrap().client.is_none());
+    }
+
+    #[test]
+    fn missing_web_digest_removes_only_the_affected_projects_client() {
+        let mut discovery = app_discovery();
+        let domain = "example.test".parse().unwrap();
+        discovery.clients(MetadataChange::List(vec![
+            clients("dev", "shop", &json!({"stock":web_client("first")})),
+            clients("dev", "store", &json!({"stock":web_client("other")})),
+        ]));
+        discovery.rebuild(&domain);
+        let host = "dev.acme.example.test";
+        assert!(
+            discovery.routes[host]
+                .route("/shop/stock/")
+                .unwrap()
+                .client
+                .is_some()
+        );
+        assert!(discovery.clients(MetadataChange::Apply(clients(
+            "dev",
+            "shop",
+            &json!({"stock":{"package":"app"}}),
+        ))));
+        discovery.rebuild(&domain);
+        let routes = &discovery.routes[host];
+        assert!(routes.route("/shop/stock/").unwrap().client.is_none());
+        assert_eq!(
+            routes
+                .route("/store/stock/")
+                .unwrap()
+                .client
+                .as_ref()
+                .unwrap()
+                .web,
+            wamn_digest::bytes_sha256(b"other")
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -753,6 +983,7 @@ mod tests {
         let check = async {
             let (watching, list) = slices.recv().await.unwrap();
             assert!(!watching);
+            watches.recv().await.unwrap();
             watches.recv().await.unwrap();
             watches.recv().await.unwrap();
             assert!(releases.ready().await);
@@ -873,30 +1104,30 @@ mod tests {
             ns,
             env_labels("acme"),
         )]));
+        discovery.clients(MetadataChange::List(vec![clients(
+            "dev",
+            "shop",
+            &json!({"app":web_client("web")}),
+        )]));
         tokio::time::timeout(Duration::from_secs(5), async {
             for pin in [b"first".as_slice(), b"updated"] {
                 assert!(discovery.services(updates.recv().await.unwrap()));
                 discovery.rebuild(&domain);
                 let route = discovery.routes[host].route("/shop/app/").unwrap();
-                assert_eq!(route.release.digest, wamn_digest::bytes_sha256(b"release"));
+                assert_eq!(route.release.digest, wamn_digest::bytes_sha256(pin));
                 assert_eq!(
-                    route.release.client.as_ref().unwrap().web,
-                    wamn_digest::bytes_sha256(pin)
+                    route.client.as_ref().unwrap().web,
+                    wamn_digest::bytes_sha256(b"web")
                 );
             }
             relist.notify_one();
             assert!(discovery.services(updates.recv().await.unwrap()));
             discovery.rebuild(&domain);
+            let route = discovery.routes[host].route("/shop/app/").unwrap();
+            assert_eq!(route.release.digest, wamn_digest::bytes_sha256(b"relisted"));
             assert_eq!(
-                discovery.routes[host]
-                    .route("/shop/app/")
-                    .unwrap()
-                    .release
-                    .client
-                    .as_ref()
-                    .unwrap()
-                    .web,
-                wamn_digest::bytes_sha256(b"relisted")
+                route.client.as_ref().unwrap().web,
+                wamn_digest::bytes_sha256(b"web")
             );
             assert!(discovery.services(updates.recv().await.unwrap()));
             discovery.rebuild(&domain);

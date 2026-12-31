@@ -7,6 +7,7 @@ cdcReaderResources:
   requests: {cpu: 100m, memory: 256Mi}
   limits: {memory: 2Gi}
 operations: null
+webClients: null
 cluster: null
 recovery: null
 backupSidecarResources:

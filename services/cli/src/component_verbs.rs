@@ -224,21 +224,45 @@ async fn send_configuration(operation: &str, value: &Value) -> anyhow::Result<()
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) struct StatusError {
+    pub(crate) status: hyper::StatusCode,
+    message: String,
+}
+
+impl StatusError {
+    pub(crate) fn new(operation: &str, status: hyper::StatusCode, body: Option<&[u8]>) -> Self {
+        let mut message = format!("{operation} answered HTTP {status}");
+        if let Some(body) = body {
+            message.push_str(": ");
+            message.push_str(&String::from_utf8_lossy(body));
+        }
+        Self { status, message }
+    }
+}
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StatusError {}
+
 /// Read one control response.
 pub(crate) fn answer(
     operation: &str,
     response: hyper::Response<bytes::Bytes>,
 ) -> anyhow::Result<Value> {
     let status = response.status();
-    ensure!(
-        status != hyper::StatusCode::UNAUTHORIZED,
-        "{operation} answered HTTP {status}"
-    );
     let body = response.into_body();
     ensure!(
         status.is_success(),
-        "{operation} answered HTTP {status}: {}",
-        String::from_utf8_lossy(&body)
+        StatusError::new(
+            operation,
+            status,
+            (status != hyper::StatusCode::UNAUTHORIZED).then_some(body.as_ref())
+        )
     );
     let [mut answer]: [Value; 1] =
         serde_json::from_slice(&body).context("control route answers one request element")?;

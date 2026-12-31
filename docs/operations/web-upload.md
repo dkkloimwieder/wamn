@@ -110,7 +110,9 @@ A different artifact digest selects a different shared prefix.
 
 ## Package clients
 
-Upload the artifact digest that the environment document pins in `client.web`.
+Upload the artifact first. Then set its digest in `client.web` of the environment document and run `wamn env apply`.
+The apply [makes the new client live](deployment.md#web-client-files) without a deploy. An app rollback keeps the client.
+To go back to an older client, apply its digest again. You do not upload it again if its files are still in the bucket.
 Use the same artifact repository and registry credentials as `wamn web push`:
 
 ```bash
@@ -126,7 +128,7 @@ The hexadecimal portion excludes `sha256:`.
 No environment coordinate or release digest selects the upload root.
 Two environments with the same web digest use the same root.
 
-The web front generates `/<project>/<app>/config.json` from the live release.
+The web front generates `/<project>/<app>/config.json` from the live release and the applied client version.
 Its fields are `org`, `org_host`, `project`, `release`, and `web`.
 The `org_host` field gives the hostname of the org landing page.
 The mount also serves the index, assets, and any `sw.js` file from the selected bundle.

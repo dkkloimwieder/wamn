@@ -14,7 +14,7 @@ use wamn_registry::{
 use super::{AppliedProjectSettings, ReaderChart, render_project_values};
 use crate::env::{
     database::DatabaseConnection,
-    document::{EnvDocument, EnvFile, EventRetention},
+    document::{Client, EnvDocument, EnvFile, EventRetention},
     ensure::{empty_host_values, host_values, read_host_projects},
     lifecycle,
     refresh::{self, HostSizing},
@@ -27,11 +27,12 @@ use crate::registry::{configuration, lifecycle_lock::LifecycleLock};
 #[ignore = "requires: docker, bin:helm"]
 async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Result<()> {
     let database = json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"});
+    let client = json!({"package": "billing", "web": wamn_digest::bytes_sha256(b"billing web")});
     let file: EnvFile = serde_json::from_value(json!({
         "org": "acme", "env": "preview", "target": "cloud", "drain_bound_seconds": 83,
         "revocation_seconds": 30,
         "projects": [
-            {"name": "billing", "apps": {"reports": {}, "billing": {}},
+            {"name": "billing", "apps": {"reports": {}, "billing": {"client": client}},
              "database": database},
             {"name": "shipping", "apps": {"dispatch": {}},
              "database": database}
@@ -128,7 +129,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
             &namespace,
             &applied,
             sizing.requested,
-            document.apps.keys(),
+            document.app_clients(),
         )?;
         let workloads: Vec<_> = document
             .apps
@@ -147,6 +148,15 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
         );
         configured.insert(triple.project, values);
     }
+
+    assert_eq!(
+        configured[&first.project]["webClients"]["apps"],
+        json!({"billing": client})
+    );
+    assert_eq!(
+        configured[&documents[1].settings.project]["webClients"]["apps"],
+        json!({})
+    );
 
     let mut refreshed = BTreeMap::new();
     for project in refresh::active_projects(&lock, org, env, &settings, sizing)
@@ -211,6 +221,11 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
         .await?;
     transaction.commit().await?;
     assert!(!crate::env_sql_effects::env_active(&lock, org, env).await?);
+    // App deploy, capture changes, stop and restore read the apps and clients here.
+    for document in &documents {
+        let apps = crate::env_sql_effects::active_apps(&lock, &document.triple()).await?;
+        assert!(apps.iter().eq(document.app_clients()));
+    }
     let saved = configuration::active_applied(&mut *lock.client().await, org, env).await?;
     assert_eq!(
         saved
@@ -229,7 +244,7 @@ fn render<'a>(
     namespace: &str,
     applied: &AppliedProjectSettings,
     capacity: HostCapacity,
-    apps: impl Iterator<Item = &'a AppName>,
+    apps: impl Iterator<Item = (&'a AppName, &'a Option<Client>)>,
 ) -> anyhow::Result<Value> {
     render_project_values(
         triple,
@@ -1161,7 +1176,7 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
     let namespace = name::env_key(&triple.org, &triple.env);
     let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
     let instance = "abcd1234".parse()?;
-    let apps: [AppName; 1] = ["billing".parse()?];
+    let apps = BTreeMap::from([("billing".parse()?, None)]);
     for instances in [1, 2] {
         let applied = AppliedProjectSettings {
             archive: name::project_cluster("fixture"),
@@ -1224,6 +1239,84 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires: bin:helm"]
+fn project_service_publishes_configured_web_clients() -> anyhow::Result<()> {
+    use wamn_kubernetes::web_release::{
+        ClientsAnnotation, WEB_CLIENTS_ANNOTATION, WEB_RELEASE_ANNOTATION,
+    };
+
+    let triple = Triple::new("acme".parse()?, "preview".parse()?, "billing".parse()?);
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
+    let service = name::web_clients_service(&triple.org, &triple.project, &triple.env);
+    let operation = name::project_operation_account(&triple.org, &triple.project, &triple.env);
+    let owner = connection_for(&triple, &"abcd1234".parse()?, &namespace);
+    let cluster = name::project_cluster(&owner.database);
+    let app: AppName = "reports".parse()?;
+    for client in [
+        None,
+        Some(Client {
+            package: "reports".parse()?,
+            web: wamn_digest::bytes_sha256(b"reports web"),
+        }),
+    ] {
+        let mut values = json!({"namespace": namespace});
+        super::set_operation_values(
+            &mut values,
+            &triple,
+            &cluster,
+            &owner.database,
+            std::iter::once((&app, &client)),
+        )?;
+        let objects = template_chart("project", &release, &namespace, &values)?;
+        let mut services = objects.iter().filter(|o| o["kind"] == "Service");
+        let object = services.next().unwrap();
+        assert!(services.next().is_none());
+        let metadata = &object["metadata"];
+        assert_eq!(metadata["name"], service);
+        assert_eq!(metadata["namespace"], namespace);
+        assert_eq!(metadata["labels"][WEB_CLIENTS_ANNOTATION], "true");
+        assert!(metadata["labels"].get(WEB_RELEASE_ANNOTATION).is_none());
+        let record: ClientsAnnotation = serde_json::from_str(
+            metadata["annotations"][WEB_CLIENTS_ANNOTATION]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(record.project, triple.project);
+        assert!(
+            record
+                .apps
+                .iter()
+                .eq(client.iter().map(|client| (&app, client)))
+        );
+        let spec = &object["spec"];
+        assert_eq!(spec["type"], "ClusterIP");
+        assert_eq!(spec["clusterIP"], "None");
+        assert!(spec.get("ports").is_none());
+        assert!(spec.get("selector").is_none());
+
+        let role = objects
+            .iter()
+            .find(|o| o["kind"] == "Role" && o["metadata"]["name"] == operation)
+            .unwrap();
+        assert!(role["rules"].as_array().unwrap().iter().any(|rule| {
+            rule["apiGroups"] == json!([""])
+                && rule["resources"] == json!(["services"])
+                && rule["resourceNames"] == json!([service])
+                && rule["verbs"] == json!(["get", "patch"])
+        }));
+
+        if client.is_some() {
+            let mut deletion = super::delete_values(&namespace, &cluster, &owner.database);
+            deletion["webClients"] = values["webClients"].take();
+            let deleted = template_chart("project", &release, &namespace, &deletion)?;
+            assert!(!deleted.iter().any(|o| o["kind"] == "Service"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
 fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
     let triple = Triple::new("acme".parse()?, "preview".parse()?, "billing".parse()?);
     let namespace = name::env_key(&triple.org, &triple.env);
@@ -1252,7 +1345,7 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
         &connection_for(&triple, &instance, &namespace),
         &applied,
         HostCapacity::default(),
-        std::iter::once(&app),
+        std::iter::once((&app, &None)),
         &ReaderChart {
             image: "registry.example/host:current",
             nats_url: "tls://nats.example",

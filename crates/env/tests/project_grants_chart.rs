@@ -89,7 +89,7 @@ fn the_env_worker_holds_every_project_grant() -> anyhow::Result<()> {
         &triple,
         &cluster,
         &owner.database,
-        std::iter::once(&app),
+        std::iter::once((&app, &None)),
     )?;
     values["publication"] = chart_values::publication_values(
         &triple,

@@ -4,8 +4,8 @@ import { controlFields, envRoutes, operation, type OperationStatusResult } from 
 import { errorMessage, value } from "./outcome";
 import type { ScreenProps } from "./shell";
 
-// Match the operation Job deadline in crates/kubernetes/src/job.rs.
-const JOB_POLL_LIMIT_MINUTES = 15;
+// Allow one minute for scheduling and status delivery beyond the fifteen-minute Job deadline.
+const JOB_POLL_LIMIT_MINUTES = 16;
 
 export function JobStatus(props: {
   transport: ScreenProps["transport"];
@@ -17,6 +17,7 @@ export function JobStatus(props: {
 }) {
   const job = untrack(() => props.job);
   const [observed, setObserved] = createSignal<OperationStatusResult>({ job, state: "pending", log: "" });
+  const [retrying, setRetrying] = createSignal(false);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const stop = () => {
@@ -26,6 +27,7 @@ export function JobStatus(props: {
   };
   const finish = (error?: string, state?: OperationStatusResult["state"]) => {
     stop();
+    setRetrying(false);
     props.onDone(error, state);
   };
   const deadline = setTimeout(() => {
@@ -34,12 +36,17 @@ export function JobStatus(props: {
   onCleanup(stop);
   const poll = async () => {
     try {
-      const next = value(
-        await (props.status ?? operation.status)(props.transport, [{ ...props.target, job }], {
-          signal: controller.signal,
-        }),
-      );
+      const outcome = await (props.status ?? operation.status)(props.transport, [{ ...props.target, job }], {
+        signal: controller.signal,
+      });
       if (controller.signal.aborted) return;
+      if (outcome.status === "uncertain") {
+        setRetrying(true);
+        timer = setTimeout(() => void poll(), 2000);
+        return;
+      }
+      const next = value(outcome);
+      setRetrying(false);
       setObserved(next);
       if (next.state === "pending" || next.state === "running") {
         timer = setTimeout(() => void poll(), 1000);
@@ -62,6 +69,7 @@ export function JobStatus(props: {
       <p>Job: {observed().job}</p>
       <p role="status">
         {controlFields.operation.state.title}: {observed().state}
+        <Show when={retrying()}> Could not read the Job status. Trying again.</Show>
       </p>
       <pre aria-label={controlFields.operation.log.title}>{observed().log}</pre>
     </div>

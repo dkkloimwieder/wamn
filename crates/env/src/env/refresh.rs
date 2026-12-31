@@ -2,7 +2,7 @@
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
-use std::{cell::Cell, collections::BTreeSet};
+use std::{cell::Cell, collections::BTreeMap};
 use wamn_kubernetes::deployment_components::PostgresSettings;
 use wamn_platform_install::{
     env_install::record_applied_bundle,
@@ -18,7 +18,7 @@ use wamn_registry::{
 
 use super::{
     Platform, broker, chart_values, database,
-    document::{Database, EnvDocument},
+    document::{Client, Database, EnvDocument},
     ensure as resources, lifecycle,
     release::ProjectRelease,
 };
@@ -281,7 +281,7 @@ async fn pause_reader(
         false,
     )
     .await?;
-    let apps = env_sql_effects::app_names(lock, triple).await?;
+    let apps = env_sql_effects::active_apps(lock, triple).await?;
     let mut values = chart_values::project_values(
         platform,
         triple,
@@ -323,7 +323,7 @@ pub(super) struct Project<'a> {
 
 pub(super) enum Source<'a> {
     Selected(&'a EnvDocument, Option<&'a AppName>),
-    Saved(BTreeSet<AppName>),
+    Saved(BTreeMap<AppName, Option<Client>>),
 }
 
 pub(super) async fn active_projects<'a>(
@@ -372,7 +372,7 @@ pub(super) async fn read_projects<'a>(
             ..
         } = saved;
         let triple = Triple::new(org.clone(), env.clone(), project);
-        let apps = env_sql_effects::app_names(lock, &triple).await?;
+        let apps = env_sql_effects::active_apps(lock, &triple).await?;
         projects.push(Project {
             triple,
             instance,
@@ -422,7 +422,7 @@ pub(super) async fn apply(
                     lock,
                     &instance,
                     apply,
-                    document.apps.keys(),
+                    document.app_clients(),
                     Some((document, app)),
                 )
                 .await
@@ -547,7 +547,7 @@ async fn prepare_project<'a>(
     lock: &LifecycleLock,
     instance: &InstanceSuffix,
     mut project: ProjectApply<'_>,
-    apps: impl Iterator<Item = &'a AppName>,
+    apps: impl Iterator<Item = (&'a AppName, &'a Option<Client>)>,
     configure: Option<(&EnvDocument, Option<&AppName>)>,
 ) -> anyhow::Result<()> {
     let platform = release.platform;
@@ -621,7 +621,7 @@ pub(super) async fn apply_project<'a>(
     lock: &LifecycleLock,
     instance: &InstanceSuffix,
     applied: AppliedProjectSettings,
-    apps: impl Iterator<Item = &'a AppName>,
+    apps: impl Iterator<Item = (&'a AppName, &'a Option<Client>)>,
     mode: ProjectMode<'_>,
 ) -> anyhow::Result<()> {
     let platform = release.platform;

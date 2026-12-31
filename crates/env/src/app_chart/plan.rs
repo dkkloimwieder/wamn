@@ -13,7 +13,6 @@ use wamn_package::manifest::deploy::PublishedComponent;
 use wamn_package::record_history::history_table_name;
 use wamn_package::{ComponentConnectionType, OperationType, PackageName};
 use wamn_package::{changes::ChangesTable, manifest::source_name::SourceName};
-use wamn_registry::configuration::Client;
 use wamn_registry::resource_names::INGRESS_COMPONENT;
 use wamn_routes::http_route_data::RouteDefinition;
 
@@ -632,9 +631,6 @@ pub fn values(input: &ValuesInput<'_>) -> anyhow::Result<Value> {
         json!({"manifestDigest": input.manifest_digest.to_string()}),
     );
     values.insert("env".into(), env.into());
-    if let Some(client) = input.client {
-        values.insert("client".into(), serde_json::to_value(client)?);
-    }
     values.insert("namespace".into(), input.namespace.into());
     values.insert("project".into(), input.project.to_string().into());
     values.insert(
@@ -695,7 +691,6 @@ pub struct ValuesInput<'a> {
     pub env: wamn_registry::EnvName,
     /// `sha256:<hex>` of the release manifest.
     pub manifest_digest: wamn_digest::Digest,
-    pub client: Option<&'a Client>,
     /// Exactly one application's membership, retained in Helm values for status reads.
     pub apps: wamn_registry::EnvApps,
     pub route: Role,
