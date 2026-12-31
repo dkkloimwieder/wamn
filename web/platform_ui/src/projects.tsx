@@ -6,6 +6,7 @@ import { FormView, type FormDescription } from "@wfe/generator";
 import { StateBadge, createLoad, createServerPage, createWrite, Records } from "./records";
 import { createForm } from "@wfe/form";
 import {
+  connection,
   control,
   controlFields,
   edgeDevice,
@@ -25,6 +26,7 @@ import { errorMessage, value } from "./outcome";
 import { outcomeMessage } from "./host-client";
 import { ControlHome, EnvironmentStatus } from "./control-home";
 import { EdgeDevices, EdgeDevice } from "./edge-devices";
+import { Connection, ConnectionEvents, Connections } from "./connections";
 import { Roles, Role } from "./roles";
 import { createToggleJobs, type EnvironmentJob } from "./job-status";
 import { Environment } from "./env";
@@ -634,6 +636,23 @@ export const projectPages = {
     operation: permission.list.route.operation,
     component: Role,
   },
+  connections: {
+    path: "projects/:project/:env/connections",
+    label: "Connections",
+    operation: connection.list.route.operation,
+    component: Connections,
+  },
+  connection: {
+    path: "projects/:project/:env/connections/details/:connection",
+    operation: connection.get.route.operation,
+    component: Connection,
+  },
+  connectionEvents: {
+    path: "projects/:project/:env/connections/details/:connection/events",
+    label: "Events",
+    operation: connection.events.route.operation,
+    component: ConnectionEvents,
+  },
   edgeDevices: {
     path: "projects/:project/:env/edge-devices",
     label: "Edge devices",
@@ -694,6 +713,9 @@ export const controlSections: readonly ShellSection[] = [
       projectPages.environmentMembers,
       projectPages.roles,
       projectPages.role,
+      projectPages.connections,
+      projectPages.connection,
+      projectPages.connectionEvents,
       projectPages.edgeDevices,
       projectPages.edgeDevice,
       {

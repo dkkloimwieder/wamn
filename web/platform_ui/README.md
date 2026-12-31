@@ -52,6 +52,9 @@ At the organization level, Projects expands to held projects from `control.mine`
 Project context shows expandable Environments and Members. Environment context shows Workloads, Live releases, and Members.
 Edge devices lists the devices of the environment and shows the command that creates a device or renews its login.
 The page of a device shows its allowed apps. There a project admin allows or removes apps and revokes the device.
+Connections lists the connections of the environment, without the connections of edge devices.
+The page of a connection shows its fields, but never a credential. There a project admin tests, deactivates or authorizes it and opens its events.
+For create, edit, set credential and activate, these pages show the CLI command.
 Environment membership screens filter members and view grants and revocations to the current environment.
 A viewer with one held project opens that project directly when entering Control. The parent action still returns to the organization.
 The Users group contains Project access and Memberships links for the addressed user.
@@ -77,6 +80,10 @@ Identity forms use `@wfe/form` and FormView.
 
 On the management host, web redirects `/` to `/urn:wamn:org:<org>`.
 Users without an org or project admin role can sign out there.
+An OAuth provider returns the browser to `/oauth/callback` on the management host.
+The page keeps the query values in memory. It removes them from the address bar before the application makes its first request.
+The page shows the sign-in form if necessary. After sign-in, it sends a provider error once without a click.
+It sends an authorization code only when the user clicks Finish.
 Both hosts serve the identity pages. After enrollment or password reset, the browser loads `/` from the current host.
 The UI reads the org from `/config.json` and calls `/wamn_control/...` directly on the current host.
 It signs in through `/password/session` with `aud=urn:wamn:org:<org>`.

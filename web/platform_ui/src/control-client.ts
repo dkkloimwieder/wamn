@@ -16,6 +16,9 @@ export const controlFields = {
   inviteUser: requestFields(paths["/wamn_control/user/invite"]),
   createRole: requestFields(paths["/wamn_control/role/create"]),
   edgeDevice: resultFields(paths["/wamn_control/edge_device/list"]).devices.items.properties,
+  connection: resultFields(paths["/wamn_control/connection/list"]).connections.items.properties,
+  connectionGet: resultFields(paths["/wamn_control/connection/get"]),
+  connectionEvent: resultFields(paths["/wamn_control/connection/events"]).events.items.properties,
   role: resultFields(paths["/wamn_control/role/list"]).roles.items.properties,
   permission: resultFields(paths["/wamn_control/permission/list"]).operations.items.properties,
   roleUser: resultFields(paths["/wamn_control/user_role/list"]).users.items.properties,
@@ -42,6 +45,11 @@ export const control = {
   mine: bind<Api.WamnControlControlMine0100Data, Api.WamnControlControlMine0100Response>("control.mine"),
 };
 export type ControlMineResult = OperationResult<typeof control.mine>;
+
+export const finishAuthorization = bind<
+  Api.WamnControlConnectionFinishAuthorization0100Data,
+  Api.WamnControlConnectionFinishAuthorization0100Response
+>("connection.finish_authorization");
 
 export const envRoutes = {
   activate: bind<Api.WamnControlEnvActivate0100Data, Api.WamnControlEnvActivate0100Response>("env.activate"),
@@ -125,6 +133,31 @@ export const edgeDevice = {
     "edge_device.revoke",
   ),
 };
+
+export const connection = {
+  list: bind<Api.WamnControlConnectionList0100Data, Api.WamnControlConnectionList0100Response>("connection.list"),
+  get: bind<Api.WamnControlConnectionGet0100Data, Api.WamnControlConnectionGet0100Response>("connection.get"),
+  events: bind<Api.WamnControlConnectionEvents0100Data, Api.WamnControlConnectionEvents0100Response>(
+    "connection.events",
+  ),
+  test: bind<Api.WamnControlConnectionTest0100Data, Api.WamnControlConnectionTest0100Response>("connection.test"),
+  deactivate: bind<Api.WamnControlConnectionDeactivate0100Data, Api.WamnControlConnectionDeactivate0100Response>(
+    "connection.deactivate",
+  ),
+  authorize: bind<Api.WamnControlConnectionAuthorize0100Data, Api.WamnControlConnectionAuthorize0100Response>(
+    "connection.authorize",
+  ),
+  write: bind<Api.WamnControlConnectionWrite0100Data, Api.WamnControlConnectionWrite0100Response>("connection.write"),
+  setCredential: bind<
+    Api.WamnControlConnectionSetCredential0100Data,
+    Api.WamnControlConnectionSetCredential0100Response
+  >("connection.set_credential"),
+  activate: bind<Api.WamnControlConnectionActivate0100Data, Api.WamnControlConnectionActivate0100Response>(
+    "connection.activate",
+  ),
+};
+export type ConnectionDetails = OperationResult<typeof connection.get>;
+export type ConnectionEventsResult = OperationResult<typeof connection.events>;
 
 export const connectionApp = {
   grant: bind<Api.WamnControlConnectionAppGrant0100Data, Api.WamnControlConnectionAppGrant0100Response>(

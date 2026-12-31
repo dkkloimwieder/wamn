@@ -9,6 +9,7 @@ import { orgAudience, type Config } from "./config";
 import { canAdministerControl } from "./host-client";
 import { identityPage, SignInForm } from "./identity";
 import { Appearance } from "./appearance";
+import { callbackPath, OAuthCallback, type Callback } from "./oauth-callback";
 import { Landing } from "./landing";
 import { EntryPage, Frame, NotFound, NotFoundBoundary } from "./page";
 import { errorMessage, value } from "./outcome";
@@ -42,6 +43,7 @@ export interface ShellSection {
 }
 export interface ShellProps extends Config {
   readonly title: string;
+  readonly callback?: Callback;
   readonly controlSections?: readonly ShellSection[];
   readonly openApp?: (url: string) => void;
 }
@@ -86,6 +88,7 @@ export function Shell(props: ShellProps): JSX.Element {
   const control = orgAudience(props.org);
   const route = () => {
     const path = address.url().pathname;
+    if (path === callbackPath) return callbackPath;
     return path === "/" || path.split("/")[1] === control ? control : undefined;
   };
   return (
@@ -96,7 +99,7 @@ export function Shell(props: ShellProps): JSX.Element {
           keyed
           fallback={
             <Show when={route()} keyed fallback={<NotFound />}>
-              {(aud) => <Session {...props} aud={aud} address={address} />}
+              {(path) => <Session {...props} aud={control} address={address} isCallback={path === callbackPath} />}
             </Show>
           }
         >
@@ -117,11 +120,12 @@ function signInReturn(url: URL): string | undefined {
   }
 }
 
-function Session(props: ShellProps & { aud: string; address: Address }): JSX.Element {
+function Session(props: ShellProps & { aud: string; address: Address; isCallback: boolean }): JSX.Element {
   const [state, setState] = createSignal<SessionState | null>(null);
   const [view, setView] = createSignal<View>();
   const [trouble, setTrouble] = createSignal<string>();
   const [signOutError, setSignOutError] = createSignal<string>();
+  const callback = props.isCallback;
   const homePath = `/${props.aud}`;
   const userId = () => {
     const current = state();
@@ -153,6 +157,10 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
   const keeper = keepSession({
     aud: props.aud,
     onState: (next) => {
+      if (callback) {
+        setState(next);
+        return;
+      }
       if (returning) return;
       if (next.status === "signedIn" && signedInUserId === undefined) {
         const path = signInReturn(props.address.url());
@@ -196,12 +204,12 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
     }
   };
   createEffect(
-    () => state()?.status === "signedIn" && props.address.url().pathname !== "/" && !view(),
+    () => !callback && state()?.status === "signedIn" && props.address.url().pathname !== "/" && !view(),
     (pending) => {
       if (pending) document.title = "Control | WAMN";
     },
   );
-  if (props.address.url().pathname !== "/") void Layout.preload();
+  if (!callback && props.address.url().pathname !== "/") void Layout.preload();
   onCleanup(() => {
     active = false;
     keeper.stop();
@@ -222,62 +230,65 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
         </EntryPage>
       }
     >
-      {(id) => (
-        <Show
-          when={props.address.url().pathname !== "/"}
-          fallback={
-            <Show when={view() || trouble()}>
-              <Landing
-                page={props.address.url()}
-                aud={props.aud}
-                transport={transport}
-                orgAdmin={view()?.controlMine?.org_admin === true}
-                controlError={trouble()}
-                signOut={signOut}
-                signOutError={signOutError()}
-                openApp={openApp}
-              />
-            </Show>
-          }
-        >
+      {(id) => {
+        if (callback) return <OAuthCallback aud={props.aud} transport={transport} callback={props.callback} />;
+        return (
           <Show
-            when={view()}
+            when={props.address.url().pathname !== "/"}
             fallback={
-              <Frame header={<span>{props.title}</span>}>
-                <DashboardPanel>
-                  <Show when={trouble()}>
-                    {(text) => (
-                      <>
-                        <p role="alert">{text()}</p>
-                        <Show when={signOutError()}>{(message) => <p role="alert">{message()}</p>}</Show>
-                        <Button onClick={() => void signOut()}>Sign out</Button>
-                      </>
-                    )}
-                  </Show>
-                </DashboardPanel>
-              </Frame>
-            }
-          >
-            {(shown) => (
-              <NotFoundBoundary home={homePath} path={props.address.url().pathname}>
-                <Layout
-                  user={id}
-                  title={props.org}
+              <Show when={view() || trouble()}>
+                <Landing
+                  page={props.address.url()}
                   aud={props.aud}
-                  sections={shown().sections}
-                  holds={shown().holds}
-                  controlMine={shown().controlMine}
                   transport={transport}
-                  address={props.address}
+                  orgAdmin={view()?.controlMine?.org_admin === true}
+                  controlError={trouble()}
                   signOut={signOut}
                   signOutError={signOutError()}
-                  routes={sections}
+                  openApp={openApp}
                 />
-              </NotFoundBoundary>
-            )}
+              </Show>
+            }
+          >
+            <Show
+              when={view()}
+              fallback={
+                <Frame header={<span>{props.title}</span>}>
+                  <DashboardPanel>
+                    <Show when={trouble()}>
+                      {(text) => (
+                        <>
+                          <p role="alert">{text()}</p>
+                          <Show when={signOutError()}>{(message) => <p role="alert">{message()}</p>}</Show>
+                          <Button onClick={() => void signOut()}>Sign out</Button>
+                        </>
+                      )}
+                    </Show>
+                  </DashboardPanel>
+                </Frame>
+              }
+            >
+              {(shown) => (
+                <NotFoundBoundary home={homePath} path={props.address.url().pathname}>
+                  <Layout
+                    user={id}
+                    title={props.org}
+                    aud={props.aud}
+                    sections={shown().sections}
+                    holds={shown().holds}
+                    controlMine={shown().controlMine}
+                    transport={transport}
+                    address={props.address}
+                    signOut={signOut}
+                    signOutError={signOutError()}
+                    routes={sections}
+                  />
+                </NotFoundBoundary>
+              )}
+            </Show>
           </Show>
-        </Show>
-      )}
+        );
+      }}
     </Show>
   );
 }
