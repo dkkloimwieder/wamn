@@ -32,7 +32,7 @@ use wamn_platform_install::{
     org::{Provider, field},
     org_install::ORG_RELEASE,
     platform_install::PLATFORM_RELEASE,
-    provision_org::{OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET, OAUTH_STATE_SECRET},
+    provision_org::{OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET},
 };
 use wamn_registry::{EnvName, OrgId, name};
 
@@ -443,21 +443,18 @@ pub async fn prepare_inputs(args: InputArgs) -> anyhow::Result<()> {
         if encryption["provider"] == "local" {
             ensure_oauth_key(&client, &namespace, OAUTH_SECRET).await?;
         }
-    } else {
-        ensure_oauth_key(&client, &namespace, OAUTH_STATE_SECRET).await?;
-        if inputs["logsEnabled"] == "true" {
-            let root = crate::root();
-            let outputs: Outputs =
-                serde_json::from_slice(&std::fs::read(root.join(OUTPUTS).join("cluster.json"))?)?;
-            kind::provision_log_reader(
-                &root,
-                &client,
-                &org,
-                field(&inputs, "logBucket")?,
-                &outputs.bundle.join("platform/logs/files/retention"),
-            )
-            .await?;
-        }
+    } else if inputs["logsEnabled"] == "true" {
+        let root = crate::root();
+        let outputs: Outputs =
+            serde_json::from_slice(&std::fs::read(root.join(OUTPUTS).join("cluster.json"))?)?;
+        kind::provision_log_reader(
+            &root,
+            &client,
+            &org,
+            field(&inputs, "logBucket")?,
+            &outputs.bundle.join("platform/logs/files/retention"),
+        )
+        .await?;
     }
     Ok(())
 }

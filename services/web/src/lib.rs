@@ -138,6 +138,11 @@ struct Web {
     store: Option<Arc<dyn ObjectStore>>,
 }
 
+const OAUTH_CALLBACK: &str = "/oauth/callback";
+
+#[derive(Clone, Copy)]
+struct OAuthCallback;
+
 impl Web {
     async fn answer(
         &self,
@@ -149,6 +154,7 @@ impl Web {
         if method != Method::GET && method != Method::HEAD {
             return Ok(empty(StatusCode::METHOD_NOT_ALLOWED));
         }
+        let callback = path == OAUTH_CALLBACK && row.release.platform_ui.is_some();
         let path = path.trim_start_matches('/');
         let pinned_path = path.starts_with("clients/") || path.starts_with("platform-ui/");
         let static_file = path == "config.json"
@@ -238,6 +244,9 @@ impl Web {
         };
         let length = file.bytes.len();
         let mut response = Response::builder();
+        if callback {
+            response = response.extension(OAuthCallback);
+        }
         if platform_page {
             response = response.header(CONTENT_SECURITY_POLICY, PLATFORM_CSP);
         }
@@ -351,9 +360,9 @@ fn platform_action(
     if path.starts_with(host_route_path_prefix()) || path.starts_with("/api/") {
         return PlatformAction::Missing;
     }
-    if path == "/oauth/callback" {
+    if path == OAUTH_CALLBACK {
         return match host {
-            PublicHost::Management => PlatformAction::Proxy,
+            PublicHost::Management => PlatformAction::Page,
             PublicHost::Application => PlatformAction::Missing,
         };
     }
@@ -628,11 +637,22 @@ async fn proxy_upstream(
     Ok(response.map(http_body_util::BodyExt::boxed_unsync))
 }
 
-fn response_headers(headers: &mut hyper::HeaderMap) {
+fn response_headers<T>(response: &mut Response<T>) {
+    let callback = response.extensions().get::<OAuthCallback>().is_some();
+    let headers = response.headers_mut();
+    let policy = if callback {
+        headers.insert(
+            CACHE_CONTROL,
+            hyper::header::HeaderValue::from_static("no-store"),
+        );
+        "no-referrer"
+    } else {
+        "same-origin"
+    };
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", "DENY"),
-        ("referrer-policy", "same-origin"),
+        ("referrer-policy", policy),
         ("strict-transport-security", "max-age=31536000"),
     ] {
         headers.insert(
@@ -898,7 +918,7 @@ async fn serve_connection(
                 boxed(empty(StatusCode::SERVICE_UNAVAILABLE))
             };
             browser.response(&response);
-            response_headers(response.headers_mut());
+            response_headers(&mut response);
             Ok::<_, Infallible>(response)
         }
     });
@@ -1022,7 +1042,7 @@ mod tests {
             assert_eq!(action(host, "/api/wamn_control/control/mine"), Missing);
             assert_eq!(action(host, "/wamn_control/unknown"), Missing);
         }
-        assert_eq!(action(Management, "/oauth/callback?code=a"), Proxy);
+        assert_eq!(action(Management, "/oauth/callback?code=a"), Page);
         assert_eq!(action(Application, "/oauth/callback?code=a"), Missing);
         assert_eq!(action(Application, "/"), Page);
         assert_eq!(
@@ -1715,9 +1735,17 @@ mod tests {
         let new_root = web_root(&new).unwrap();
         assert_ne!(root, new_root);
         put(&store, &new_root, "index.html", "new platform").await;
-        let page = web.answer(&new, "/", &Method::GET, &domain).await.unwrap();
-        assert_eq!(page.headers()[CONTENT_SECURITY_POLICY], PLATFORM_CSP);
-        assert_eq!(body(page).await, "new platform");
+        for (path, cache, policy) in [
+            ("/", "no-cache", "same-origin"),
+            ("/oauth/callback", "no-store", "no-referrer"),
+        ] {
+            let mut page = web.answer(&new, path, &Method::GET, &domain).await.unwrap();
+            response_headers(&mut page);
+            assert_eq!(page.headers()[CACHE_CONTROL], cache);
+            assert_eq!(page.headers()["referrer-policy"], policy);
+            assert_eq!(page.headers()[CONTENT_SECURITY_POLICY], PLATFORM_CSP);
+            assert_eq!(body(page).await, "new platform");
+        }
         for (path, status) in [
             ("/urn:wamn:org:acme/projects/shop/%65nvs", StatusCode::OK),
             ("/assets/missing.js", StatusCode::NOT_FOUND),
