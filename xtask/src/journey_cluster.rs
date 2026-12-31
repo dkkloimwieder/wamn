@@ -54,6 +54,9 @@ pub struct Args {
     /// Publish the platform console and pin it for new orgs.
     #[arg(long)]
     console: bool,
+    /// Number of PostgreSQL instances in the system Cluster.
+    #[arg(long, default_value_t = 1)]
+    system_database_instances: u32,
 }
 
 // The local registry keeps immutable web tags across cluster rebuilds.
@@ -274,6 +277,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         &bundle,
         &endpoint,
         object_store.values,
+        args.system_database_instances,
         &platform_values_file,
     )?;
     let registry_auth_file = directory.join("registry-auth.json");
@@ -311,7 +315,6 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .and_then(|binding| binding.spec)
         .and_then(|spec| spec.validation_actions)
         .is_some_and(|actions| actions == ["Deny"]);
-    let platform_installed = installed.as_deref() == Some(reference.trim()) && denies;
     ensure_release_namespace(&client, HOSTS, PLATFORM_RELEASE, PLATFORM).await?;
     reconcile_object_store_secret(
         &client,
@@ -332,13 +335,15 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         "Cluster",
         "clusters",
     );
-    match clusters.get_metadata(SYSTEM_CLUSTER).await {
-        Ok(_) => {}
-        Err(kube::Error::Api(status)) if status.code == 404 => {
-            kind::empty_platform_backup_bucket(root).await?;
-        }
-        Err(error) => return Err(error.into()),
+    let system = clusters.get_opt(SYSTEM_CLUSTER).await?;
+    if system.is_none() {
+        kind::empty_platform_backup_bucket(root).await?;
     }
+    let platform_installed = installed.as_deref() == Some(reference.trim())
+        && denies
+        && system.is_some_and(|cluster| {
+            cluster.data["spec"]["instances"] == args.system_database_instances
+        });
     for &chart in deploy_steps(platform_installed) {
         let mut command = tokio::process::Command::new(&wamn);
         command
@@ -359,7 +364,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
             ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
         }
     }
-    check_startup(&client).await?;
+    check_startup(&client, &clusters, args.system_database_instances).await?;
     let observer_password = create_observer(&client).await?;
     let observer_password_file = private.join("observer-password");
     let mut file = tempfile::NamedTempFile::new_in(&private)?;
@@ -434,6 +439,7 @@ fn platform_values(
     bundle: &Path,
     endpoint: &kind::RegistryEndpoint,
     storage: serde_json::Map<String, Value>,
+    system_database_instances: u32,
     path: &Path,
 ) -> anyhow::Result<(String, String)> {
     let charts = bundle.join("platform/platform");
@@ -454,6 +460,8 @@ fn platform_values(
         }),
     );
     values.extend(storage);
+    values.entry("systemDatabase").or_insert_with(|| json!({}))["instances"] =
+        json!(system_database_instances);
     let defaults: Value = serde_saphyr::from_slice_with_options(
         &std::fs::read(charts.join("values.yaml"))?,
         serde_saphyr::options! { with_snippet: false },
@@ -718,7 +726,11 @@ async fn ensure_secret(client: &kube::Client, secret: Secret) -> anyhow::Result<
 }
 
 /// Wait until each platform pod is ready, and print each restart with its last reason.
-async fn check_startup(client: &kube::Client) -> anyhow::Result<()> {
+async fn check_startup(
+    client: &kube::Client,
+    clusters: &Api<kube::core::DynamicObject>,
+    instances: u32,
+) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + READY_DEADLINE;
     let nats = nats_stateful_sets(client);
     loop {
@@ -747,6 +759,13 @@ async fn check_startup(client: &kube::Client) -> anyhow::Result<()> {
             .filter(|pod| !is_ready(pod))
             .map(pod_name)
             .collect();
+        let system = clusters.get(SYSTEM_CLUSTER).await?;
+        let ready = &system.data["status"]["readyInstances"];
+        if ready.as_u64() != Some(u64::from(instances)) {
+            waiting.push(format!(
+                "{PLATFORM}/{SYSTEM_CLUSTER} ({ready}/{instances} instances ready)"
+            ));
+        }
         let set = nats.get(NATS).await.context("read the NATS StatefulSet")?;
         let replicas = nats_replicas(&set)?;
         if replicas == 0 || !nats_replicas_ready(&set, replicas) {
