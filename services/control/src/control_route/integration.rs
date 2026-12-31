@@ -20,7 +20,7 @@ use wamn_routes::host_wire::DeclaredRefusal;
 use wamn_routes::host_wire::{
     ConnectionAuthorizeResult, ConnectionEvent as WireEvent, ConnectionEventsResult,
     ConnectionGetResult, ConnectionListResult, ConnectionStatusResult, ConnectionSummary,
-    ExternalSystemDeleteResult, ExternalSystemListResult, IntegrationTypeListResult,
+    ExternalSystemDeleteResult,
 };
 use wamn_routes::{HostAttachment, HostOperation, host_operations as routes};
 
@@ -46,6 +46,8 @@ pub(crate) fn connection_refusal(error: ConnectionError) -> Refusal {
             field,
             message: Some("Use wamn edge-device to manage edge connections".into()),
         },
+        "connection_exists" => DeclaredRefusal::ConnectionExists {},
+        "connection_changed" => DeclaredRefusal::ConnectionChanged {},
         "connection_inactive" => DeclaredRefusal::ConnectionInactive { field },
         "credential_key_unavailable" => {
             tracing::warn!(%error, "connection credential encryption failed");
@@ -107,8 +109,6 @@ impl ControlRoutes<'_> {
             .map_err(anyhow::Error::from)?;
             authorized.commit().await.map_err(anyhow::Error::from)?;
             drop(writer);
-            let result: IntegrationTypeListResult =
-                serde_json::from_value(result).map_err(anyhow::Error::from)?;
             return Ok(routes::INTEGRATION_TYPE_LIST
                 .answer(result)
                 .map_err(anyhow::Error::from)?);
@@ -236,16 +236,12 @@ impl ControlRoutes<'_> {
                     env: env.to_string(),
                     principal_id: principal_id.to_string(),
                 }),
+                Outcome::ExternalSystems(result) => routes::EXTERNAL_SYSTEM_LIST.answer(result),
                 Outcome::Other(value) => match operation {
                     HostOperation::ConnectionActivate => {
                         let result: ConnectionStatusResult =
                             serde_json::from_value(value).map_err(anyhow::Error::from)?;
                         routes::CONNECTION_ACTIVATE.answer(result)
-                    }
-                    HostOperation::ExternalSystemList => {
-                        let result: ExternalSystemListResult =
-                            serde_json::from_value(value).map_err(anyhow::Error::from)?;
-                        routes::EXTERNAL_SYSTEM_LIST.answer(result)
                     }
                     HostOperation::ExternalSystemWrite | HostOperation::ExternalSystemDelete => {
                         let result: ExternalSystemDeleteResult =

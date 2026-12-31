@@ -6547,6 +6547,7 @@ dependencies = [
  "oauth2",
  "object_store",
  "rcgen",
+ "regex",
  "rustls",
  "serde",
  "serde_json",

@@ -53,6 +53,7 @@ wamn-http = { workspace = true }
 wamn-authentication = { workspace = true }
 
 [dev-dependencies]
+regex = "1"
 hmac.workspace = true
 sha2.workspace = true
 nkeys.workspace = true

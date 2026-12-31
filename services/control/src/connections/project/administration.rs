@@ -10,7 +10,10 @@ use wamn_connection::administration::{ConnectionError, refuse};
 use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, platform_domain::PlatformDomain};
-use wamn_routes::host_wire::{EdgeDeviceListResultDevice, EdgeDeviceState};
+use wamn_routes::host_wire::{
+    EdgeDeviceListResultDevice, EdgeDeviceState, ExternalSystemListResult,
+    ExternalSystemListResultExternalSystem, IntegrationTypeListResult,
+};
 
 use crate::connections::administration::{EncryptedCredential, LoggingSettings};
 
@@ -552,8 +555,21 @@ impl<'a, 'session> Administration<'a, 'session> {
         Ok(next)
     }
 
-    pub(crate) async fn list_external_systems(&mut self) -> Result<Value, ConnectionError> {
-        sqlx::query_scalar("SELECT jsonb_build_object('external_systems',coalesce(jsonb_agg(to_jsonb(s) ORDER BY name),'[]'::jsonb)) FROM platform.external_system s").fetch_one(&mut **self.project).await.map_err(database_error)
+    pub(crate) async fn list_external_systems(
+        &mut self,
+    ) -> Result<ExternalSystemListResult, ConnectionError> {
+        let external_systems =
+            sqlx::query("SELECT id::text, name FROM platform.external_system ORDER BY name")
+                .try_map(|row: PgRow| {
+                    Ok(ExternalSystemListResultExternalSystem {
+                        id: row.try_get(0)?,
+                        name: row.try_get(1)?,
+                    })
+                })
+                .fetch_all(&mut **self.project)
+                .await
+                .map_err(database_error)?;
+        Ok(ExternalSystemListResult { external_systems })
     }
 
     pub(crate) async fn insert_external_system(
@@ -912,11 +928,13 @@ pub(crate) async fn configure_integration_type(
     org: &OrgId,
     operation: &str,
     request: &Value,
-) -> Result<Value, sqlx::Error> {
-    sqlx::query_scalar("SELECT registry.configure_integration_type($1,$2,$3)")
-        .bind(org.as_str())
-        .bind(operation)
-        .bind(request)
-        .fetch_one(connection)
-        .await
+) -> Result<IntegrationTypeListResult, sqlx::Error> {
+    let sqlx::types::Json(result) =
+        sqlx::query_scalar("SELECT registry.configure_integration_type($1,$2,$3)")
+            .bind(org.as_str())
+            .bind(operation)
+            .bind(request)
+            .fetch_one(connection)
+            .await?;
+    Ok(result)
 }

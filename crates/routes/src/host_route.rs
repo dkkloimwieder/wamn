@@ -465,6 +465,8 @@ host_routes! {
         Control, "connection.write", Command, "POST", ProjectAdmin,
         &[
             TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("connection_exists", Some("A connection with this name exists.")),
+            TransactionInvariant("connection_changed", Some("The connection changed after you opened it. Load it again.")),
             CREDENTIAL_KEY_UNAVAILABLE,
             TransactionInvariant("deployment_in_progress", None),
             TransactionInvariant(
