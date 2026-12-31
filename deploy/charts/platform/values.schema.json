@@ -382,6 +382,11 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+        "instances": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Number of system PostgreSQL instances. Use 1 (default) or 3 or more for synchronous replication."
+        },
             "cadence": {"type": "string", "minLength": 1},
             "retention": {"type": "string", "pattern": "^[1-9][0-9]*[dwm]$"}
           }

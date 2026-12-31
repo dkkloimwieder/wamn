@@ -341,7 +341,7 @@ postgres:
     resources:
       requests: {cpu: 100m, memory: 256Mi}
       limits: {memory: 2Gi}
-    # Backend caps for wamn_system. Keep their sum within 150.
+    # Each maxDbConnections caps the whole endpoint across all pods. Keep the sum within 150.
     control:
       maxDbConnections: 50
       queryWaitTimeout: 120
