@@ -39,6 +39,7 @@ fn set_platform_sql_names(values: &mut Value) {
 /// Set the fixed values for the platform chart.
 pub(crate) fn set_platform_values(values: &mut Value) {
     set_platform_sql_names(values);
+    values["gcpEdgeEgress"] = crate::org::gcp_api_destinations();
     values["workloadNetwork"] = json!({
         "hostHttpPort": HOST_HTTP_PORT,
         "excludedIpv4Ranges": EXCLUDED_IPV4_RANGES,

@@ -170,13 +170,7 @@ pub fn org_values(
         .context("decode natsMembers from wamn-org-inputs")?;
     let mut network_policy = json!({"apiServer": api_server, "registry": registry_egress});
     if oauth_encryption["provider"] == "gcp" {
-        let [standard, dataplane_v2] = gcp_metadata_destinations();
-        network_policy["gcpEncryption"] = Value::Array(vec![
-            standard,
-            dataplane_v2,
-            // The restricted Google API addresses that serve Cloud KMS.
-            json!({"cidr": "199.36.153.4/30", "port": 443}),
-        ]);
+        network_policy["gcpEncryption"] = gcp_api_destinations();
     }
     let internal_registry = pod_registry_reference(registry, pod_registry.as_ref());
     let tracing = trace_settings(inputs)?;
@@ -253,12 +247,23 @@ pub fn org_values(
     Ok(values)
 }
 
-pub(crate) fn gcp_metadata_destinations() -> [Value; 2] {
+pub(crate) fn gcp_metadata_destinations() -> [Value; 4] {
     // GKE Workload Identity endpoints for standard and Dataplane V2 clusters.
     [
         json!({"cidr": "169.254.169.252/32", "port": 988}),
+        json!({"cidr": "169.254.169.252/32", "port": 987}),
         json!({"cidr": "169.254.169.254/32", "port": 80}),
+        json!({"cidr": "169.254.169.254/32", "port": 8080}),
     ]
+}
+
+/// GKE Workload Identity and the restricted Google APIs for KMS and Cloud Storage.
+pub fn gcp_api_destinations() -> Value {
+    let restricted = json!({"cidr": "199.36.153.4/30", "port": 443});
+    gcp_metadata_destinations()
+        .into_iter()
+        .chain([restricted])
+        .collect()
 }
 
 pub(crate) fn registry_destinations(inputs: &Value) -> anyhow::Result<Vec<Value>> {

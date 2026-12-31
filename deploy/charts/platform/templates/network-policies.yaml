@@ -1,3 +1,7 @@
+{{- define "wamn-platform.gcpIngress" -}}
+- ipBlock: {cidr: 130.211.0.0/22}
+- ipBlock: {cidr: 35.191.0.0/16}
+{{- end -}}
 {{- $system := include "wamn-platform.systemDatabase" . | fromJson -}}
 {{- $poolers := include "wamn-platform.systemDatabasePoolers" . | fromJson -}}
 {{- $orgWorkloads := dict "matchLabels" (dict "wamn.dev/org-workloads" "true") -}}
@@ -33,8 +37,7 @@ spec:
         - podSelector:
             matchLabels: {app.kubernetes.io/name: traefik}
         {{- else }}
-        - ipBlock: {cidr: 130.211.0.0/22}
-        - ipBlock: {cidr: 35.191.0.0/16}
+        {{- include "wamn-platform.gcpIngress" . | nindent 8 }}
         {{- end }}
       ports: [{port: {{ .Values.nats.config.websocket.port }}, protocol: TCP}]
     {{- if .Values.nats.config.cluster.enabled }}

@@ -45,10 +45,11 @@ pub(crate) fn resolve_bucket(
     namespace: &str,
 ) -> anyhow::Result<String> {
     ensure!(
-        store["egress"]
-            .as_array()
-            .is_some_and(|rules| !rules.is_empty()),
-        "postgres.backup requires a nonempty objectStore.egress"
+        store["egress"].as_array().map_or(
+            matches!(backup.storage, deployment_components::BackupStorage::Gcs {}),
+            |rules| !rules.is_empty()
+        ),
+        "postgres.backup requires a nonempty objectStore.egress, or none at all for gcs"
     );
     ensure!(
         !backup.bucket_prefix.is_empty(),
@@ -303,11 +304,12 @@ pub async fn install(
 }
 
 #[test]
-fn backup_requires_egress_and_a_bucket_within_the_size_limit() -> anyhow::Result<()> {
+fn s3_backup_requires_egress_and_a_bucket_within_the_size_limit() -> anyhow::Result<()> {
     let namespace = "sample--prod";
     let mut backup: wamn_kubernetes::deployment_components::PlatformBackup =
         serde_json::from_value(
-            json!({"provider":"gcs","bucketPrefix":"a".repeat(63 - namespace.len() - 1)}),
+            json!({"provider":"s3","bucketPrefix":"a".repeat(63 - namespace.len() - 1),
+                "endpoint":"https://storage.example.invalid","secret":"backup-login"}),
         )?;
     for store in [Value::Null, json!({"egress":[]})] {
         assert!(resolve_bucket(&backup, &store, namespace).is_err());

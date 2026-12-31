@@ -1,8 +1,7 @@
-{{- if eq .Values.provider "kind" }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-traefik-to-edge
+  name: {{ if eq .Values.provider "kind" }}allow-traefik-to-edge{{ else }}allow-gcp-to-edge{{ end }}
   namespace: hosts
 spec:
   podSelector:
@@ -12,9 +11,15 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
+        {{- if eq .Values.provider "kind" }}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: platform}
           podSelector:
             matchLabels: {app.kubernetes.io/name: traefik}
       ports: [{port: {{ include "wamn-platform.edgeContainerPort" . }}, protocol: TCP}]
-{{- end }}
+        {{- else }}
+        {{- include "wamn-platform.gcpIngress" . | nindent 8 }}
+      ports:
+        - {port: {{ include "wamn-platform.edgeContainerPort" . }}, protocol: TCP}
+        - {port: {{ include "wamn-platform.edgeHealthPort" . }}, protocol: TCP}
+        {{- end }}

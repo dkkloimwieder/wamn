@@ -55,7 +55,7 @@ data:
   {{- end }}
   postgresImage: {{ include "wamn-platform.postgresImage" . | quote }}
   {{- with .Values.postgres.backup }}
-  {{- if not ($.Values.objectStore | default dict).egress }}
+  {{- if and (eq .provider "s3") (not ($.Values.objectStore | default dict).egress) }}
   {{- fail "postgres.backup requires objectStore.egress" }}
   {{- end }}
   postgresBackup: {{ . | toJson | quote }}

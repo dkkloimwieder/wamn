@@ -14,7 +14,7 @@
 {{- if and $settings.recovery (not $destination) }}
 {{- fail "System recovery requires postgres.backup." }}
 {{- end }}
-{{- if and $destination (not (.Values.objectStore | default dict).egress) }}
+{{- if and $destination (eq $destination.provider "s3") (not (.Values.objectStore | default dict).egress) }}
 {{- fail "postgres.backup requires objectStore.egress" }}
 {{- end }}
 {{- $serverTlsName := $system.serverTls }}

@@ -42,6 +42,72 @@ fn edge_egress(objects: &[Value]) -> &[Value] {
 
 #[test]
 #[ignore = "requires: bin:helm"]
+fn edge_policies_follow_the_provider() -> anyhow::Result<()> {
+    let render = |provider: &str| -> anyhow::Result<Vec<Value>> {
+        let path = Path::new(PLATFORM_CHART).join(format!("values-{provider}.yaml"));
+        let mut values: Value = serde_saphyr::from_slice(&std::fs::read(path)?)?;
+        values["apiServer"] = json!([{"cidr":"192.0.2.1/32","port":443}]);
+        render_platform_with(
+            values,
+            &[
+                "templates/edge-deployment.yaml",
+                "templates/edge-network-policy.yaml",
+                "templates/edge-egress-policy.yaml",
+            ],
+        )
+    };
+    let local = render("kind")?;
+    let google = render("gcp")?;
+    let local_policy = named_object(&local, "NetworkPolicy", "allow-traefik-to-edge");
+    let source = &local_policy["spec"]["ingress"][0]["from"][0];
+    assert_eq!(
+        source["podSelector"]["matchLabels"]["app.kubernetes.io/name"],
+        "traefik"
+    );
+    let deployment = named_object(&google, "Deployment", "wamn-edge");
+    let ports: Vec<_> = deployment["spec"]["template"]["spec"]["containers"][0]["ports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|port| json!({"port":port["containerPort"],"protocol":"TCP"}))
+        .collect();
+    let ingress = named_object(&google, "NetworkPolicy", "allow-gcp-to-edge");
+    assert_eq!(
+        ingress["spec"]["ingress"],
+        json!([{"from":[
+            {"ipBlock":{"cidr":"130.211.0.0/22"}},
+            {"ipBlock":{"cidr":"35.191.0.0/16"}}
+        ],"ports":ports}])
+    );
+    let mut additional = vec![json!({
+        "to":[{
+            "namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}},
+            "podSelector":{"matchLabels":{"k8s-app":"node-local-dns"}}
+        }],
+        "ports":[{"port":53,"protocol":"UDP"},{"port":53,"protocol":"TCP"}]
+    })];
+    for (cidr, ports) in [
+        ("169.254.169.254/32", &[80, 8080][..]),
+        ("169.254.169.252/32", &[988, 987]),
+        ("199.36.153.4/30", &[443]),
+    ] {
+        for port in ports {
+            additional.push(json!({
+                "to":[{"ipBlock":{"cidr":cidr}}],
+                "ports":[{"port":port,"protocol":"TCP"}]
+            }));
+        }
+    }
+    let expected: HashSet<_> = edge_egress(&local).iter().chain(&additional).collect();
+    assert_eq!(
+        edge_egress(&google).iter().collect::<HashSet<_>>(),
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
 fn kind_object_store_renders_the_endpoint_and_edge_access() -> anyhow::Result<()> {
     let mut values: Value = serde_saphyr::from_slice(&std::fs::read(
         Path::new(PLATFORM_CHART).join("values-kind.yaml"),
