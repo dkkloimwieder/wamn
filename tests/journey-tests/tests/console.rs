@@ -11,6 +11,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject as 
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::Row as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
@@ -84,7 +85,9 @@ common::journey! {
             ("wrong", "refuse an invalid client", None),
         ];
         let connection = "orders";
-        for name in std::iter::once(connection).chain(cases.iter().map(|case| case.0)) {
+        let authorize_url = format!("{provider}/oauth/authorize");
+        let token_url = format!("{provider}/oauth/token");
+        for (name, _, _) in cases {
             let secret = if name == "wrong" { &wrong } else { &consent.client.secret };
             let mut input = target(name);
             input["integration_type"] = "http".into();
@@ -93,20 +96,49 @@ common::journey! {
             input["parameters"] = json!({
                 "primary-authority":provider, "tls-verification":"verify-authority",
                 "auth":{"client_id":consent.client.id, "scopes":["part"],
-                    "authorize_url":format!("{provider}/oauth/authorize"),
-                    "token_url":format!("{provider}/oauth/token")}
+                    "authorize_url":authorize_url, "token_url":token_url}
             });
             control(org, &first.session, "connection.write", input).await?;
         }
+        let api = "parts";
+        let key = json!({"name":api, "provider":provider, "token":config.token});
+        let oauth = json!({
+            "name":connection, "provider":provider, "client":consent.client.id,
+            "secret":consent.client.secret, "authorize":authorize_url, "tokenUrl":token_url
+        });
         let serve = wamn_http_responder::serve(listener, config.token, None, None, Some(consent),
             Tokens::default(), std::io::sink());
         let journey = async {
             let mut db = env.observe().await?;
-            step(&mut browser, "sign in and open connection events", json!({
+            step(&mut browser, "sign in and open connections", json!({
                 "chrome":chrome, "pin":pin, "management":org.management_host, "apex":env.public_host()?,
                 "home":format!("{origin}/{}", name::org_audience(&org.name)),
-                "user":first.credentials(), "env":env.triple.env, "name":connection
+                "user":first.credentials(), "env":env.triple.env
             })).await?;
+            step(&mut browser, "create and test API connection", key).await?;
+            let created = active_connection(&mut db.connection, api).await?;
+            step(&mut browser, "test unsaved API key", Value::Null).await?;
+            ensure!(active_connection(&mut db.connection, api).await? == created,
+                "testing changed the connection");
+            step(&mut browser, "replace and test API key", Value::Null).await?;
+            let replaced = active_connection(&mut db.connection, api).await?;
+            ensure!(replaced.credential != created.credential, "credential was not replaced");
+            let level = "info";
+            step(&mut browser, "save the first edit", json!({"level":level})).await?;
+            let saved = active_connection(&mut db.connection, api).await?;
+            ensure!(saved.generation > replaced.generation && saved.credential != replaced.credential
+                && saved.level == level && saved.level != replaced.level,
+                "first edit did not change logging and credential");
+            step(&mut browser, "refuse stale edit", json!({"level":level})).await?;
+            ensure!(active_connection(&mut db.connection, api).await? == saved,
+                "stale edit changed the connection");
+            step(&mut browser, "refuse duplicate name", Value::Null).await?;
+            ensure!(active_connection(&mut db.connection, api).await? == saved,
+                "duplicate creation changed the connection");
+            step(&mut browser, "deactivate, activate and test API connection", Value::Null).await?;
+            ensure!(active_connection(&mut db.connection, api).await?.credential != saved.credential,
+                "activation did not store a new credential");
+            step(&mut browser, "create OAuth connection and open events", oauth).await?;
             step(&mut browser, "authorize and allow", Value::Null).await?;
 
             let (pending, saved): (bool, bool) = sqlx::query_as(
@@ -137,7 +169,7 @@ common::journey! {
                 ensure!(saved == (name == "cli"), "{action}: unexpected token storage");
                 ensure!(name != "denied" || refused, "missing refused callback event");
             }
-            step(&mut browser, "deactivate connection", Value::Null).await?;
+            step(&mut browser, "deactivate connection", json!({"name":connection})).await?;
             let row = control(org, &first.session, "connection.get", target(connection)).await?;
             ensure!(row["status"] == "disabled", "connection.get did not report disabled");
             anyhow::Ok(())
@@ -161,6 +193,32 @@ common::journey! {
         ensure!(browser.wait().await?.success(), "browser driver failed");
         Ok(())
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct ActiveConnection {
+    generation: i64,
+    credential: Uuid,
+    level: String,
+    log_payload: bool,
+}
+
+async fn active_connection(db: &mut sqlx::PgConnection, name: &str) -> Result<ActiveConnection> {
+    let row = sqlx::query(
+        "SELECT c.active_generation, g.credential_id, c.log_level, c.log_payload
+         FROM platform.connection c JOIN platform.connection_generation g
+           ON g.connection_id = c.id AND g.generation = c.active_generation
+         WHERE c.name = $1 AND c.active",
+    )
+    .bind(name)
+    .fetch_one(db)
+    .await?;
+    Ok(ActiveConnection {
+        generation: row.try_get("active_generation")?,
+        credential: row.try_get("credential_id")?,
+        level: row.try_get("log_level")?,
+        log_payload: row.try_get("log_payload")?,
+    })
 }
 
 async fn capture_failure(browser: &mut Child) -> Result<()> {
