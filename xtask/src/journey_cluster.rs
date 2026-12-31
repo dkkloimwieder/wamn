@@ -51,6 +51,9 @@ pub struct Args {
     /// A bundle directory built by `cargo xtask build-platform`. Without it, a new bundle is built.
     #[arg(long)]
     chart: Option<PathBuf>,
+    /// Publish the platform console and pin it for new orgs.
+    #[arg(long)]
+    console: bool,
 }
 
 // The local registry keeps immutable web tags across cluster rebuilds.
@@ -66,13 +69,14 @@ async fn remove_tracker_web_tag(root: &Path) -> anyhow::Result<()> {
         .filter(|s| !s.is_empty())
         .context("tracker web version")?;
     let (repository, _) = wamn_registry::org_artifact_bases("");
+    remove_web_tag(&repository, &format!("{PACKAGE}-web-{version}")).await
+}
+
+async fn remove_web_tag(repository: &str, tag: &str) -> anyhow::Result<()> {
     let manifests = format!("http://{REGISTRY_ADDRESS}/v2{repository}/manifests");
     let client = wamn_http_client::HttpClient::shared()?;
     let response = client
-        .request(
-            hyper::Method::HEAD,
-            format!("{manifests}/{PACKAGE}-web-{version}"),
-        )
+        .request(hyper::Method::HEAD, format!("{manifests}/{tag}"))
         .header("Accept", "application/vnd.oci.image.manifest.v1+json")
         .send()
         .await?;
@@ -81,13 +85,13 @@ async fn remove_tracker_web_tag(root: &Path) -> anyhow::Result<()> {
     }
     ensure!(
         response.status().is_success(),
-        "read tracker web tag: {}",
+        "read web tag: {}",
         response.status()
     );
     let digest: wamn_digest::Digest = response
         .headers()
         .get("docker-content-digest")
-        .context("tracker web manifest digest")?
+        .context("web manifest digest")?
         .to_str()?
         .parse()?;
     let response = client
@@ -96,9 +100,58 @@ async fn remove_tracker_web_tag(root: &Path) -> anyhow::Result<()> {
         .await?;
     ensure!(
         response.status().is_success() || response.status() == hyper::StatusCode::NOT_FOUND,
-        "delete tracker web manifest: {}",
+        "delete web manifest: {}",
         response.status()
     );
+    Ok(())
+}
+
+fn copy_bundle(
+    source: &Path,
+    out: &Path,
+    version: &str,
+    digest: wamn_digest::Digest,
+) -> anyhow::Result<()> {
+    fn copy_files(source: &Path, out: &Path, archive: &Path) -> anyhow::Result<()> {
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path == archive || path == archive.with_file_name("chart.ref") {
+                continue;
+            }
+            let target = out.join(entry.file_name());
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                std::fs::create_dir(&target)?;
+                copy_files(&path, &target, archive)?;
+            } else {
+                ensure!(file_type.is_file(), "expected file at {}", path.display());
+                std::fs::copy(path, target)?;
+            }
+        }
+        Ok(())
+    }
+
+    // The previous Helm archive and reference are outputs, not inputs to the next package.
+    copy_files(source, out, &platform::chart_archive(source, version))?;
+    platform::stamp_org(out, None, Some(digest))
+}
+
+#[test]
+fn console_bundle_preserves_the_source_and_control_image() -> anyhow::Result<()> {
+    let source = tempfile::tempdir()?;
+    let out = tempfile::tempdir()?;
+    let values = Path::new("platform/org/values.yaml");
+    let original = b"control:\n  image: control-image\n  platformUi: null\n";
+    std::fs::create_dir_all(source.path().join("platform/org"))?;
+    std::fs::write(source.path().join(values), original)?;
+    let digest = wamn_digest::bytes_sha256(b"console");
+    copy_bundle(source.path(), out.path(), "1.0.0", digest)?;
+
+    assert_eq!(std::fs::read(source.path().join(values))?, original);
+    let org: Value = serde_saphyr::from_slice(&std::fs::read(out.path().join(values))?)?;
+    assert_eq!(org["control"]["image"], "control-image");
+    assert_eq!(org["control"]["platformUi"], digest.to_string());
     Ok(())
 }
 
@@ -152,16 +205,55 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
     let client = kube::Client::try_from(config)?;
     check_network_policy(&client).await?;
 
-    let bundle = if let Some(chart) = args.chart {
-        chart
-            .canonicalize()
-            .with_context(|| format!("resolve bundle {}", chart.display()))?
+    let chart = args
+        .chart
+        .map(|path| {
+            path.canonicalize()
+                .with_context(|| format!("resolve bundle {}", path.display()))
+        })
+        .transpose()?;
+    let console = if args.console {
+        let source = root.join(platform::APP_CHART);
+        let version = wamn_platform_install::release_chart::chart_version(
+            chart.as_deref().unwrap_or(&source),
+        )?;
+        let (base, _) =
+            wamn_release::web_artifact::platform_ui::registry_location(REGISTRY_ADDRESS);
+        let repository = base
+            .strip_prefix(REGISTRY_ADDRESS)
+            .context("local UI repository")?;
+        remove_web_tag(repository, &version).await?;
+        Some((
+            platform::publish_ui(root, REGISTRY_ADDRESS, &version).await?,
+            version,
+        ))
+    } else {
+        None
+    };
+    let bundle = if let Some(chart) = chart {
+        if let Some((digest, version)) = console {
+            let copy = tempfile::Builder::new()
+                .prefix("console-")
+                .tempdir_in(&directory)?;
+            copy_bundle(&chart, copy.path(), &version, digest)?;
+            platform::publish_chart(
+                root,
+                copy.path(),
+                REGISTRY_ADDRESS,
+                &version,
+                registry_auth_file,
+            )
+            .await?;
+            copy.keep()
+        } else {
+            chart
+        }
     } else {
         let out = directory.join("bundle");
         if out.exists() {
             std::fs::remove_dir_all(&out)?;
         }
-        platform::run(
+        platform::build(
             platform::Args {
                 registry: REGISTRY_ADDRESS.to_owned(),
                 out: out.clone(),
@@ -170,6 +262,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
                 cluster: None,
             },
             registry_auth_file,
+            console.map(|(digest, _)| digest),
         )
         .await?;
         out

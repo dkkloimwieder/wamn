@@ -21,6 +21,7 @@ use wamn_platform_install::release_chart;
 use wamn_platform_install::release_chart::ImageSet;
 use wamn_release::web_artifact::platform_ui;
 
+pub(crate) const APP_CHART: &str = "deploy/charts/app";
 pub(crate) const BUILDER: &str = "wamn-platform";
 pub(crate) const IMAGES: [&str; 4] = ["host", "control", "identity", "edge-web"];
 const GUESTS: [(&str, &str, GuestTarget); 2] = [
@@ -62,13 +63,53 @@ pub(crate) fn write_ui_openapi(root: &Path) -> anyhow::Result<()> {
 }
 
 pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
+    build(args, registry_auth_file, None).await
+}
+
+pub(crate) async fn publish_ui(
+    root: &Path,
+    registry: &str,
+    version: &str,
+) -> anyhow::Result<Digest> {
+    write_ui_openapi(root)?;
+    process::run(
+        root,
+        "pnpm",
+        &["--filter", "@wamn/platform-ui", "build:platform"],
+    )
+    .await?;
+    let packed = platform_ui::pack(&root.join("web/platform_ui/dist"), &version.parse()?)?;
+    let (artifact_base, credential_host) = platform_ui::registry_location(registry);
+    let repository = Repository::with_credentials(
+        &PackageRegistry {
+            artifact_base,
+            credentials: None,
+            registry_auth_file: PathBuf::default(),
+            insecure_registry: wamn_registry::registry_is_loopback(registry),
+            oci_ca_paths: Vec::new(),
+        },
+        &packed.tag,
+        docker_credentials(credential_host)?,
+    )?;
+    Ok(
+        wamn_release::web_artifact::push_archive(&packed, &repository)
+            .await?
+            .digest,
+    )
+}
+
+pub(crate) async fn build(
+    args: Args,
+    registry_auth_file: Option<&Path>,
+    console: Option<Digest>,
+) -> anyhow::Result<()> {
     let root = args.repository.canonicalize()?;
     ensure!(
         !args.out.exists(),
         "chart output {} exists",
         args.out.display()
     );
-    let chart = root.join("deploy/charts/app");
+    let chart = root.join(APP_CHART);
     let version = release_chart::chart_version(&chart)?;
     let ui = if let Some(file) = args.cluster.as_deref() {
         let values: Value = serde_saphyr::from_slice_with_options(
@@ -132,15 +173,6 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
                     wamn_package::PALETTE_DESCRIPTOR_ANNOTATION.to_owned(),
                     serde_json::to_string(&component.declaration)?,
                 )])),
-            )
-            .await?;
-        }
-        if ui {
-            write_ui_openapi(&root)?;
-            process::run(
-                &root,
-                "pnpm",
-                &["--filter", "@wamn/platform-ui", "build:platform"],
             )
             .await?;
         }
@@ -263,32 +295,13 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
         }
         guests.insert(image, pinned);
     }
-    let ui_digest = if ui {
-        let (artifact_base, credential_host) = platform_ui::registry_location(&args.registry);
-        if args.stamp_only {
-            Some(inspect(&root, &format!("{artifact_base}:{version}")).await?)
-        } else {
-            let packed = platform_ui::pack(&root.join("web/platform_ui/dist"), &version.parse()?)?;
-            let credentials = docker_credentials(credential_host)?;
-            let repository = Repository::with_credentials(
-                &PackageRegistry {
-                    artifact_base,
-                    credentials: None,
-                    registry_auth_file: PathBuf::default(),
-                    insecure_registry: wamn_registry::registry_is_loopback(&args.registry),
-                    oci_ca_paths: Vec::new(),
-                },
-                &packed.tag,
-                credentials,
-            )?;
-            Some(
-                wamn_release::web_artifact::push_archive(&packed, &repository)
-                    .await?
-                    .digest,
-            )
-        }
+    let ui_digest = if ui && args.stamp_only {
+        let (artifact_base, _) = platform_ui::registry_location(&args.registry);
+        Some(inspect(&root, &format!("{artifact_base}:{version}")).await?)
+    } else if ui {
+        Some(publish_ui(&root, &args.registry, &version).await?)
     } else {
-        None
+        console
     };
     let stamped = release_chart::stamp(
         &chart,
@@ -311,15 +324,7 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
     platform["edge"]["image"] = images.remove("edge-web").context("edge web image")?.into();
     platform["systemSql"]["image"] = control_image.as_str().into();
     std::fs::write(path, serde_saphyr::to_string(&platform)?)?;
-    let path = stamped.join("platform/org/values.yaml");
-    let mut org: Value = serde_saphyr::from_slice_with_options(
-        &std::fs::read(&path)?,
-        serde_saphyr::options! { with_snippet: false },
-    )
-    .map_err(|_| anyhow::anyhow!("parse platform values"))?;
-    org["control"]["image"] = control_image.into();
-    org["control"]["platformUi"] = serde_json::to_value(ui_digest)?;
-    std::fs::write(path, serde_saphyr::to_string(&org)?)?;
+    stamp_org(&stamped, Some(control_image), ui_digest)?;
     println!("{}", stamped.display());
     std::fs::copy(
         components.path().join("ingress.wasm"),
@@ -328,32 +333,72 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
     for file in palette_files {
         std::fs::copy(components.path().join(&file), args.out.join(file))?;
     }
-    process::run(
+    publish_chart(
         &root,
+        &args.out,
+        &args.registry,
+        &version,
+        registry_auth_file,
+    )
+    .await
+}
+
+pub(crate) fn stamp_org(
+    bundle: &Path,
+    control_image: Option<String>,
+    ui_digest: Option<Digest>,
+) -> anyhow::Result<()> {
+    let path = bundle.join("platform/org/values.yaml");
+    let mut org: Value = serde_saphyr::from_slice_with_options(
+        &std::fs::read(&path)?,
+        serde_saphyr::options! { with_snippet: false },
+    )
+    .map_err(|_| anyhow::anyhow!("parse platform values"))?;
+    if let Some(image) = control_image {
+        org["control"]["image"] = image.into();
+    }
+    org["control"]["platformUi"] = serde_json::to_value(ui_digest)?;
+    std::fs::write(path, serde_saphyr::to_string(&org)?)?;
+    Ok(())
+}
+
+pub(crate) fn chart_archive(bundle: &Path, version: &str) -> PathBuf {
+    bundle.join(format!("app-{version}.tgz"))
+}
+
+pub(crate) async fn publish_chart(
+    root: &Path,
+    out: &Path,
+    registry: &str,
+    version: &str,
+    registry_auth_file: Option<&Path>,
+) -> anyhow::Result<()> {
+    process::run(
+        root,
         "helm",
         &[
             "package",
-            stamped.to_str().context("chart path")?,
+            out.to_str().context("chart path")?,
             "--destination",
-            args.out.to_str().context("chart output")?,
+            out.to_str().context("chart output")?,
         ],
     )
     .await?;
-    let archive = args.out.join(format!("app-{version}.tgz"));
-    let destination = format!("oci://{}/wamn/charts", args.registry);
+    let archive = chart_archive(out, version);
+    let destination = format!("oci://{registry}/wamn/charts");
     let archive = archive.to_str().context("chart archive")?;
     let mut push = vec!["push", archive, destination.as_str()];
-    if wamn_registry::registry_is_loopback(&args.registry) {
+    if wamn_registry::registry_is_loopback(registry) {
         push.push("--plain-http");
     }
     if let Some(configuration) = registry_auth_file.and_then(Path::to_str) {
         push.extend(["--registry-config", configuration]);
     }
-    process::run(&root, "helm", &push).await?;
-    let repository = format!("{}/wamn/charts/app", args.registry);
-    let digest = inspect(&root, &format!("{repository}:{version}")).await?;
+    process::run(root, "helm", &push).await?;
+    let repository = format!("{registry}/wamn/charts/app");
+    let digest = inspect(root, &format!("{repository}:{version}")).await?;
     let reference = format!("oci://{repository}@{digest}");
-    let reference_file = args.out.join("chart.ref");
+    let reference_file = out.join("chart.ref");
     std::fs::write(&reference_file, format!("{reference}\n"))
         .with_context(|| format!("write {}", reference_file.display()))?;
     println!("{reference}");
