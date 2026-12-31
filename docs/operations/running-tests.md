@@ -378,6 +378,38 @@ kind delete cluster --name wamn-local
 cargo xtask journey-cluster --chart <bundle>
 ```
 
+### Console journey
+
+The Rust test `console` drives Chrome through `tests/journey-tests/browser/console.mjs` with `playwright-core`.
+Run these commands from the repository root.
+
+```bash
+pnpm install
+cargo xtask journey-cluster --chart <bundle> --console
+```
+
+`--console` builds the console, publishes it to the local registry and pins its digest in the org chart.
+Without this option, setup stays the same.
+Set `WAMN_CHROME` to the path to Chrome or Chromium. The tests install no browser.
+[Set `WAMN_RESULTS`](#capture-a-run) before the run.
+
+Control refuses private addresses. Start a quick Cloudflare tunnel to the local responder in another terminal.
+Replace `<listen>` with the local address and port.
+
+```bash
+cloudflared tunnel --url http://<listen>
+```
+
+Create a private JSON file with mode `0600`. Set `WAMN_HTTPS_RESPONDER` to its path.
+Use the tunnel host name for `host`, the same local address and port for `listen` and a fresh secret for `token`.
+
+```bash
+cargo test --locked -p wamn-journey-tests --test console -- --ignored
+```
+
+On failure, the test saves a screenshot and console errors in `$WAMN_RESULTS` without query values.
+After the run, stop the tunnel and delete the private file.
+
 ### Database tuning
 
 Complete the journey prerequisites and [set `WAMN_RESULTS`](#capture-a-run).

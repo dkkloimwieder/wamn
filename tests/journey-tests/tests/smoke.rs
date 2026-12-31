@@ -202,6 +202,23 @@ common::journey! {
                 ensure!(result["value"]["projects"].is_array(), "project list returned no projects array");
             }
         }
+        let finish = host::control_route(HostOperation::ConnectionFinishAuthorization.name())?
+            .path().context("finish authorization path")?;
+        // 43 characters of base64url hold 32 bytes. Control never made this state.
+        let state = format!("{}/{}/{}", env.triple.project, env.triple.env, "A".repeat(43));
+        let callback = json!([{"request_id": "finish", "value": {"state": state, "error": "access_denied"}}]);
+        let request = |host: &str| common::json_request(
+            Request::post(format!("https://{host}{finish}"))
+                .header(AUTHORIZATION, format!("Bearer {token}")),
+            &callback,
+        );
+        let answer = client.send(request(&org.management_host)?).await?;
+        ensure!(answer.status == hyper::StatusCode::OK, "finish answered {}", answer.status);
+        let [result]: [Value; 1] = serde_json::from_slice(&answer.body().await?)?;
+        ensure!(result["error"]["code"] == "authorization_unknown", "expected authorization_unknown");
+        let status = client.send(request(&prod_host)?).await?.status;
+        ensure!(status == hyper::StatusCode::NOT_FOUND, "finish on application host answered {status}");
+
         let control_path = host::control_route(HostOperation::ControlMine.name())?
             .path().context("control mine path")?;
         for (host, path, token) in [

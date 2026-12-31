@@ -220,6 +220,7 @@ Add the printed `registryEndpoint`, `objectStore`, and `postgres` blocks.
 The S3 backup endpoint uses the RustFS container address and TCP port 9000.
 The project NetworkPolicy permits this address and port through `objectStore.egress`.
 Both `kind-cluster-create` and `journey-cluster` prepare the `wamn-backups-platform` bucket and the `platform` namespace.
+To serve the console on kind, run [`cargo xtask journey-cluster --chart <bundle> --console`](running-tests.md#console-journey).
 Before `env create`, the journey calls `cargo xtask journey-inputs <org>/<env>`.
 Its `prepare_inputs` function prepares the `wamn-backups-<org>--<env>` bucket after it creates the environment namespace.
 Each bucket has a separate user with access to that bucket only.
