@@ -33,7 +33,9 @@ pub enum DeclaredRefusal {
     ApplyInProgress {},
     AuthorizationUnknown {},
     ConnectionChanged {},
-    ExchangeFailed {},
+    ExchangeFailed {
+        reason: String,
+    },
     ProviderRefused {
         error: String,
     },

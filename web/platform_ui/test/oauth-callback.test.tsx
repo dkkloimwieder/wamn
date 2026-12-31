@@ -91,6 +91,15 @@ it("records a provider refusal once after sign-in", async () => {
   hidden();
 });
 
+it("shows the exchange failure reason below the refusal", async () => {
+  mount({ state, code }, () => ({ error: { code: "exchange_failed", detail: { reason: "invalid_client" } } }));
+  fireEvent.click(await screen.findByRole("button", finish));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe("The authorization could not be completed. Start the authorization again.");
+  await screen.findByText("Reason: invalid_client");
+  hidden();
+});
+
 it("keeps Finish available after a 401", async () => {
   const calls = mount({ state, code }, () => new Response(null, { status: 401 }));
   fireEvent.click(await screen.findByRole("button", finish));

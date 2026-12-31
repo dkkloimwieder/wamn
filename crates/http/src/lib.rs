@@ -208,10 +208,7 @@ async fn oauth2_token(
             )
             .await?;
             let token = request
-                .exchange(&oauth::Transport {
-                    http: transport,
-                    decision,
-                })
+                .exchange(&oauth::Transport::new(transport, decision))
                 .await
                 .map_err(|_| anyhow::anyhow!("OAuth provider unavailable"))?;
             Ok(wamn_connection::oauth_token::Fetched {
@@ -330,8 +327,7 @@ pub(crate) async fn token_endpoint(
     token_url: &str,
     transport: &HttpTransport,
 ) -> Result<AuthorityDecision, AuthorityError> {
-    let (authority, target, endpoint) = bound_oauth_token(connection, token_authority, token_url)?;
-    let mut decision = resolve(transport, &authority, &target)
+    resolve_token_endpoint(connection, token_authority, token_url, transport)
         .await
         .inspect_err(|error| {
             if error.error_type() == AuthorityErrorType::DnsResolutionFailed {
@@ -340,7 +336,17 @@ pub(crate) async fn token_endpoint(
                     "OAuth token endpoint DNS resolution failed"
                 );
             }
-        })?;
+        })
+}
+
+async fn resolve_token_endpoint(
+    connection: &HttpConnectionAuthority,
+    token_authority: Option<&str>,
+    token_url: &str,
+    transport: &HttpTransport,
+) -> Result<AuthorityDecision, AuthorityError> {
+    let (authority, target, endpoint) = bound_oauth_token(connection, token_authority, token_url)?;
+    let mut decision = resolve(transport, &authority, &target).await?;
     decision.logical_url = endpoint;
     Ok(decision)
 }
@@ -514,10 +520,7 @@ pub async fn health(
             .await
             .ok()?;
             let token = token_request
-                .exchange(&oauth::Transport {
-                    http: transport,
-                    decision: token_decision,
-                })
+                .exchange(&oauth::Transport::new(transport, token_decision))
                 .await
                 .ok()?;
             authentication::credential_header(

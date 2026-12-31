@@ -1164,6 +1164,14 @@ The route returns `authorization_unknown` for an unknown, used or expired state.
 Control can also return `connection_changed`, `provider_refused` or `exchange_failed`.
 The route also declares `permission_denied`, `invalid_input`, `credential_key_unavailable` and `app_write_incomplete`.
 `provider_refused` names a known OAuth error code or `other`. No other provider text reaches the user or the log.
+`exchange_failed` includes a `reason`.
+The token endpoint can return `invalid_client`, `invalid_grant`, `invalid_request` or `invalid_scope`.
+It can also return `unauthorized_client` or `unsupported_grant_type`.
+An unknown code or unreadable refusal gives `other`.
+An unreadable or unusable success response gives `invalid_response`.
+Control returns `endpoint_refused` if the endpoint fails the authority check.
+A network failure gives `transport`. A provider or work deadline gives `timeout`.
+Control returns `busy` if the wait for the token lease expires or control loses the lease before saving.
 A refusal leaves the pending state in place.
 Expired or stale states remain until a generation write or deactivation removes them.
 A generation write deletes pending states, so a later finish request is refused.

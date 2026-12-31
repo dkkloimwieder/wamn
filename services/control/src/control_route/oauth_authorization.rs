@@ -29,7 +29,10 @@ use wamn_connection::project_connections::{
     lock_active_generation, oauth_token_context,
 };
 use wamn_envelope::encryption::{Encrypted, Envelope, KmsLocation};
-use wamn_http::{oauth, transport::HttpTransport};
+use wamn_http::{
+    oauth::{self, CodeExchangeError},
+    transport::HttpTransport,
+};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, ProjectId};
 
@@ -150,10 +153,9 @@ impl Authorization {
         &self,
         envelope: &Envelope,
         mut database: PgConnection,
-        code: &mut String,
+        finish: &mut Finish<'_>,
         context: &store::CallbackConnection,
         authorization: &store::LockedAuthorization,
-        state: &str,
     ) -> Result<CallbackToken, Refusal> {
         let id = context
             .credential_id
@@ -164,19 +166,18 @@ impl Authorization {
             .context("client credential unavailable")?;
         drop(database);
         let verifier = envelope
-            .decrypt(&authorization.verifier, &store::verifier_context(state))
+            .decrypt(
+                &authorization.verifier,
+                &store::verifier_context(&finish.state),
+            )
             .await
-            .map_err(|_| key_unavailable())?;
+            .map_err(|_| key_failure(&finish.env, "decrypt verifier"))?;
         let verifier = std::str::from_utf8(verifier.expose()).context("invalid PKCE verifier")?;
-        let material = decrypt_credential(envelope, id, &encrypted)
-            .await
-            .map_err(|error| {
-                if error.is::<wamn_envelope::encryption::Error>() {
-                    key_unavailable()
-                } else {
-                    Refusal::Failed(error)
-                }
-            })?;
+        let material = decrypt_saved_credential(&finish.env, envelope, id, &encrypted).await?;
+        let code = finish
+            .response
+            .as_mut()
+            .expect("provider refusal checked before lease");
         let token = oauth::exchange_code(
             &self.transport,
             &context.parameters,
@@ -186,14 +187,14 @@ impl Authorization {
             verifier.to_owned(),
         )
         .await
-        .map_err(|_| exchange_failed())?;
+        .map_err(|reason| exchange_failed(&reason))?;
         let received = Instant::now();
         let plaintext =
             Zeroizing::new(serde_json::to_vec(&token.token).context("token encoding failed")?);
         let encrypted = envelope
             .encrypt(&plaintext, &oauth_token_context(authorization.connection))
             .await
-            .map_err(|_| key_unavailable())?;
+            .map_err(|_| key_failure(&finish.env, "encrypt token"))?;
 
         Ok(CallbackToken {
             encrypted,
@@ -209,8 +210,38 @@ fn unknown() -> Refusal {
     DeclaredRefusal::AuthorizationUnknown {}.into()
 }
 
-fn exchange_failed() -> Refusal {
-    DeclaredRefusal::ExchangeFailed {}.into()
+fn exchange_failed(reason: &CodeExchangeError) -> Refusal {
+    DeclaredRefusal::ExchangeFailed {
+        reason: reason.as_str().into(),
+    }
+    .into()
+}
+
+fn local_failure(reason: &CodeExchangeError) -> Refusal {
+    reason.warn();
+    exchange_failed(reason)
+}
+
+pub(super) async fn decrypt_saved_credential(
+    env: &EnvName,
+    envelope: &Envelope,
+    id: uuid::Uuid,
+    encrypted: &Encrypted,
+) -> Result<wamn_connection::connection_credentials::Secret, Refusal> {
+    decrypt_credential(envelope, id, encrypted)
+        .await
+        .map_err(|error| {
+            if error.is::<wamn_envelope::encryption::Error>() {
+                key_failure(env, "decrypt credential")
+            } else {
+                Refusal::Failed(error)
+            }
+        })
+}
+
+fn key_failure(env: &EnvName, step: &'static str) -> Refusal {
+    tracing::warn!(%env, step, "Connection environment key operation failed");
+    key_unavailable()
 }
 
 pub(super) fn key_unavailable() -> Refusal {
@@ -335,7 +366,7 @@ impl<'a> Finish<'a> {
             }
         })
         .await
-        .unwrap_or_else(|_| Err(exchange_failed()));
+        .unwrap_or_else(|_| Err(local_failure(&CodeExchangeError::Busy)));
         let (database, (context, pending, lease)) = match prepared {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -347,16 +378,12 @@ impl<'a> Finish<'a> {
             let token = timeout_at(lease.work_deadline(), async {
                 let oauth = oauth.ok_or_else(key_unavailable)?;
                 let envelope = envelope(&self.env).await?;
-                let code = self
-                    .response
-                    .as_mut()
-                    .expect("provider refusal checked before lease");
                 oauth
-                    .exchange(&envelope, database, code, &context, &pending, &self.state)
+                    .exchange(&envelope, database, &mut self, &context, &pending)
                     .await
             })
             .await
-            .map_err(|_| exchange_failed())??;
+            .map_err(|_| local_failure(&CodeExchangeError::Timeout))??;
             self.publish(login, &event, &lease, &token).await
         }
         .await;
@@ -447,7 +474,7 @@ impl<'a> Finish<'a> {
             .await
             .context("token write failed")?
         {
-            return Err(exchange_failed());
+            return Err(local_failure(&CodeExchangeError::Busy));
         }
         if !store::delete(&mut tx, &self.state, self.caller)
             .await
@@ -478,7 +505,7 @@ async fn record_callback_failure(
 ) {
     let outcome = match error {
         Refusal::Failed(_) => EventOutcome::Failed,
-        Refusal::Declared(body) if matches!(**body, DeclaredRefusal::ExchangeFailed {}) => {
+        Refusal::Declared(body) if matches!(**body, DeclaredRefusal::ExchangeFailed { .. }) => {
             EventOutcome::Failed
         }
         _ => EventOutcome::Refused,

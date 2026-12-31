@@ -32,7 +32,7 @@ export function OAuthCallback(props: { aud: string; transport: Transport; callba
   const [done, setDone] = createSignal(false);
   const [link, setLink] = createSignal<string>();
   const [trouble, setTrouble] = createSignal<string>();
-  const [provider, setProvider] = createSignal<string>();
+  const [detailText, setDetailText] = createSignal<string>();
 
   async function finish(): Promise<void> {
     if (!callback?.answer) return;
@@ -67,11 +67,14 @@ export function OAuthCallback(props: { aud: string; transport: Transport; callba
     }
     setTrouble(outcomeMessage(outcome));
     const envelope = outcome.detail;
-    if (outcome.code !== "provider_refused" || !envelope || typeof envelope !== "object" || !("detail" in envelope))
-      return;
+    if (!envelope || typeof envelope !== "object" || !("detail" in envelope)) return;
     const detail = envelope.detail;
-    if (detail && typeof detail === "object" && "error" in detail && typeof detail.error === "string") {
-      if (detail.error !== "other") setProvider(detail.error);
+    if (!detail || typeof detail !== "object") return;
+    if (outcome.code === "provider_refused" && "error" in detail && typeof detail.error === "string") {
+      if (detail.error !== "other") setDetailText(`Provider answer: ${detail.error}`);
+    }
+    if (outcome.code === "exchange_failed" && "reason" in detail && typeof detail.reason === "string") {
+      setDetailText(`Reason: ${detail.reason}`);
     }
   }
 
@@ -101,7 +104,7 @@ export function OAuthCallback(props: { aud: string; transport: Transport; callba
         )}
       </Show>
       <Show when={trouble()}>{(message) => <p role="alert">{message()}</p>}</Show>
-      <Show when={provider()}>{(error) => <p>Provider answer: {error()}</p>}</Show>
+      <Show when={detailText()}>{(text) => <p>{text()}</p>}</Show>
     </EntryPage>
   );
 }

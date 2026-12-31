@@ -449,6 +449,39 @@ async fn finish_records_a_provider_refusal_without_consuming_state() -> anyhow::
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn finish_returns_busy_when_the_token_lease_is_lost() -> anyhow::Result<()> {
+    let pause = Arc::new(Barrier::new(2));
+    let (f, owner, mut admin, mut reader) = Fixture::start(Arc::clone(&pause)).await?;
+    let state = f.authorize(&mut admin).await?;
+    let expire = async {
+        pause.wait().await;
+        let mut tx = provisioning_transaction(&mut admin).await?;
+        sqlx::query("UPDATE platform.oauth_token SET refresh_lease_until='-infinity' WHERE connection_id=$1")
+            .bind(f.row.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        pause.wait().await;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, expired) = timeout(MAX_HOST_CALL_DURATION, async {
+        tokio::join!(f.finish(owner.system(), f.caller, code(&state)), expire)
+    })
+    .await?;
+    expired?;
+    assert!(matches!(
+        result,
+        Err(Refusal::Declared(body)) if matches!(&*body, DeclaredRefusal::ExchangeFailed { reason } if reason == "busy")
+    ));
+    assert_eq!(
+        f.event(&mut reader).await?,
+        Some(("failed".into(), f.caller.into()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn two_authorizations_for_one_connection_finish_concurrently() -> anyhow::Result<()> {
     let (f, owner, mut admin, mut reader) = Fixture::start(Arc::new(Barrier::new(1))).await?;
     let first = f.authorize(&mut admin).await?;

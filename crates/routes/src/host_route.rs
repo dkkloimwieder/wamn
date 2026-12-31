@@ -499,7 +499,7 @@ host_routes! {
             TransactionInvariant("authorization_unknown", Some("This authorization is unknown, used or expired. Start the authorization again.")),
             TransactionInvariant("connection_changed", Some("The connection changed after this authorization started. Start the authorization again.")),
             TransactionInvariant("provider_refused", Some("The provider refused the authorization.")),
-            TransactionInvariant("exchange_failed", Some("The provider did not give a token. Start the authorization again.")),
+            TransactionInvariant("exchange_failed", Some("The authorization could not be completed. Start the authorization again.")),
             TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             TransactionInvariant("invalid_input", None),
             CREDENTIAL_KEY_UNAVAILABLE,
@@ -509,7 +509,6 @@ host_routes! {
         Control, "connection.test", Command, "POST", ProjectAdmin,
         &[
             TransactionInvariant("connection_inactive", None),
-            CREDENTIAL_KEY_UNAVAILABLE,
             TransactionInvariant("invalid_input", None),
             PermissionDenied,
         ];

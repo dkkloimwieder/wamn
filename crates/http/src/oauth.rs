@@ -9,13 +9,14 @@ use oauth2::{
     },
 };
 use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wamn_authority::connection::ConnectionError;
-use wamn_authority::connection_authority::parse_http_definition;
+use wamn_authority::connection_authority::{AuthorityDecision, parse_http_definition};
 use wamn_connection::oauth_token::{Fetched, Token};
 use wamn_connection_type::http_auth::{JwtBearerParameters, OAuthParameters};
 
-use crate::transport::HttpTransport;
+use crate::transport::{HttpTransport, TransportError};
 
 // The endpoint is required before any exchange can be built.
 type Client =
@@ -50,11 +51,6 @@ enum Grant {
         assertion: Option<String>,
     },
     Refresh(Client, RefreshToken),
-    Code {
-        client: Client,
-        code: AuthorizationCode,
-        verifier: PkceCodeVerifier,
-    },
 }
 
 pub(crate) struct Request<'a> {
@@ -99,8 +95,19 @@ fn credential(
 }
 
 pub(crate) struct Transport<'a> {
-    pub http: &'a HttpTransport,
-    pub decision: wamn_authority::connection_authority::AuthorityDecision,
+    http: &'a HttpTransport,
+    decision: AuthorityDecision,
+    refused: AtomicBool,
+}
+
+impl<'a> Transport<'a> {
+    pub(crate) fn new(http: &'a HttpTransport, decision: AuthorityDecision) -> Self {
+        Self {
+            http,
+            decision,
+            refused: AtomicBool::new(false),
+        }
+    }
 }
 
 impl<'c> oauth2::AsyncHttpClient<'c> for Transport<'_> {
@@ -114,6 +121,7 @@ impl<'c> oauth2::AsyncHttpClient<'c> for Transport<'_> {
             let request = hyper::Request::from_parts(parts, bytes::Bytes::from(body));
             let response = self.http.send_once(&self.decision, request).await?;
             if response.status() != hyper::StatusCode::OK {
+                self.refused.store(true, Ordering::Relaxed);
                 tracing::warn!(
                     http_status = response.status().as_u16(),
                     "OAuth token endpoint refused request"
@@ -176,29 +184,6 @@ impl<'a> Request<'a> {
         })
     }
 
-    pub(crate) fn code(
-        parameters: &'a OAuthParameters,
-        material: &str,
-        redirect: &str,
-        code: String,
-        verifier: String,
-    ) -> Result<Self, ConnectionError> {
-        let client = credential(parameters, Some(material))?;
-        Ok(Self {
-            token_url: &parameters.token_url,
-            token_authority: parameters.token_authority.as_deref(),
-            grant: Grant::Code {
-                client: client
-                    .set_auth_type(AuthType::RequestBody)
-                    .set_redirect_uri(
-                        RedirectUrl::new(redirect.to_owned()).map_err(|_| unavailable())?,
-                    ),
-                code: AuthorizationCode::new(code),
-                verifier: PkceCodeVerifier::new(verifier),
-            },
-        })
-    }
-
     pub(crate) async fn exchange<'c, C>(&'c self, send: &'c C) -> Result<Response, ConnectionError>
     where
         C: oauth2::AsyncHttpClient<'c> + Sync,
@@ -241,32 +226,26 @@ impl<'a> Request<'a> {
                 .request_async(send)
                 .await
                 .map_err(exchange_error),
-            Grant::Code {
-                client,
-                code,
-                verifier,
-            } => client
-                .exchange_code(code.clone())
-                .set_pkce_verifier(PkceCodeVerifier::new(verifier.secret().to_owned()))
-                .request_async(send)
-                .await
-                .map_err(exchange_error),
         }?;
-        let access = token.access_token().secret();
-        if token.token_type() != &BasicTokenType::Bearer
-            || access.is_empty()
-            || !access
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
-        {
-            return Err(failed("invalid_token"));
-        }
-        Ok(Response {
-            access_token: access.to_owned(),
-            refresh_token: token.refresh_token().map(|token| token.secret().to_owned()),
-            expires_in: token.expires_in().map(|duration| duration.as_secs()),
-        })
+        token_response(&token).ok_or_else(|| failed("invalid_token"))
     }
+}
+
+fn token_response(token: &BasicTokenResponse) -> Option<Response> {
+    let access = token.access_token().secret();
+    if token.token_type() != &BasicTokenType::Bearer
+        || access.is_empty()
+        || !access
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
+    {
+        return None;
+    }
+    Some(Response {
+        access_token: access.to_owned(),
+        refresh_token: token.refresh_token().map(|token| token.secret().to_owned()),
+        expires_in: token.expires_in().map(|duration| duration.as_secs()),
+    })
 }
 
 fn failed(category: &'static str) -> ConnectionError {
@@ -275,10 +254,8 @@ fn failed(category: &'static str) -> ConnectionError {
 }
 
 fn refused(response: Option<&BasicErrorResponse>) -> ConnectionError {
-    let oauth_error = match response.map(BasicErrorResponse::error) {
-        None | Some(BasicErrorResponseType::Extension(_)) => "other",
-        Some(code) => code.as_ref(),
-    };
+    let reason = provider_reason(response);
+    let oauth_error = reason.as_str();
     tracing::warn!(oauth_error, "OAuth token request refused");
     unavailable()
 }
@@ -335,23 +312,76 @@ pub fn authorize(
     Ok((url.into(), verifier.secret().to_owned()))
 }
 
-/// A failed exchange with a reason safe to show on the callback page.
+/// Only standard OAuth codes and local reasons can reach the callback page.
 #[derive(Debug)]
-pub struct CodeExchangeError {
-    pub reason: &'static str,
-    source: anyhow::Error,
+pub enum CodeExchangeError {
+    Provider(BasicErrorResponseType),
+    Timeout,
+    Transport,
+    InvalidResponse,
+    EndpointRefused,
+    Busy,
+    Other,
 }
 
-impl std::fmt::Display for CodeExchangeError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.reason)
+impl CodeExchangeError {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Provider(BasicErrorResponseType::Extension(_)) | Self::Other => "other",
+            Self::Provider(code) => code.as_ref(),
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::InvalidResponse => "invalid_response",
+            Self::EndpointRefused => "endpoint_refused",
+            Self::Busy => "busy",
+        }
+    }
+
+    pub fn warn(&self) {
+        tracing::warn!(reason = self.as_str(), "OAuth token exchange failed");
     }
 }
 
-impl std::error::Error for CodeExchangeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
+fn provider_reason(response: Option<&BasicErrorResponse>) -> CodeExchangeError {
+    match response.map(BasicErrorResponse::error) {
+        None | Some(BasicErrorResponseType::Extension(_)) => CodeExchangeError::Other,
+        Some(code) => CodeExchangeError::Provider(code.clone()),
     }
+}
+
+async fn request_code<'c, C>(
+    client: &'c Client,
+    code: String,
+    verifier: String,
+    send: &'c C,
+    refused: &AtomicBool,
+) -> Result<Response, CodeExchangeError>
+where
+    C: oauth2::AsyncHttpClient<'c, Error = TransportError> + Sync,
+{
+    use oauth2::RequestTokenError;
+
+    let token = client
+        .exchange_code(AuthorizationCode::new(code))
+        .set_pkce_verifier(PkceCodeVerifier::new(verifier))
+        .request_async(send)
+        .await
+        .map_err(|error| match error {
+            RequestTokenError::ServerResponse(response) => provider_reason(Some(&response)),
+            RequestTokenError::Request(error) if error.deadline_exceeded() => {
+                CodeExchangeError::Timeout
+            }
+            RequestTokenError::Request(_) => CodeExchangeError::Transport,
+            // oauth2 gives the same error for an unreadable success and an unreadable refusal.
+            RequestTokenError::Parse(..) | RequestTokenError::Other(_) => {
+                if refused.load(Ordering::Relaxed) {
+                    CodeExchangeError::Other
+                } else {
+                    CodeExchangeError::InvalidResponse
+                }
+            }
+        })?;
+    token_response(&token).ok_or(CodeExchangeError::InvalidResponse)
 }
 
 /// Exchange a code at the token endpoint bound to the connection's authority.
@@ -363,39 +393,40 @@ pub async fn exchange_code(
     code: String,
     verifier: String,
 ) -> Result<Fetched, CodeExchangeError> {
-    let invalid_parameters = |source: ConnectionError| CodeExchangeError {
-        reason: "invalid authorization parameters",
-        source: source.into(),
-    };
-    let auth = OAuthParameters::deserialize(&parameters["auth"])
-        .map_err(|_| invalid_parameters(unavailable()))?;
-    let request =
-        Request::code(&auth, material, redirect, code, verifier).map_err(invalid_parameters)?;
-    let authority = parse_http_definition(parameters).map_err(|source| CodeExchangeError {
-        reason: "invalid connection authority",
-        source: source.into(),
-    })?;
-    let decision = crate::token_endpoint(
-        &authority,
-        request.token_authority,
-        request.token_url,
-        transport,
-    )
-    .await
-    .map_err(|source| CodeExchangeError {
-        reason: "token endpoint authority refused",
-        source: source.into(),
-    })?;
-    let token = request
-        .exchange(&Transport {
-            http: transport,
-            decision,
-        })
-        .await
-        .map_err(|source| CodeExchangeError {
-            reason: "invalid provider token response",
-            source: source.into(),
+    let token = async {
+        let auth = OAuthParameters::deserialize(&parameters["auth"])
+            .map_err(|_| CodeExchangeError::Other)?;
+        let client = credential(&auth, Some(material))
+            .map_err(|_| CodeExchangeError::Other)?
+            .set_auth_type(AuthType::RequestBody)
+            .set_redirect_uri(
+                RedirectUrl::new(redirect.to_owned()).map_err(|_| CodeExchangeError::Other)?,
+            );
+        let authority =
+            parse_http_definition(parameters).map_err(|_| CodeExchangeError::EndpointRefused)?;
+        let resolve = crate::resolve_token_endpoint(
+            &authority,
+            auth.token_authority.as_deref(),
+            &auth.token_url,
+            transport,
+        );
+        // The resolver otherwise reports an elapsed deadline as a DNS failure.
+        let decision = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(transport.deadline()) => return Err(CodeExchangeError::Timeout),
+            decision = resolve => decision,
+        }
+        .map_err(|error| match error.error_type() {
+            wamn_authority::connection_authority::AuthorityErrorType::DnsResolutionFailed => {
+                CodeExchangeError::Transport
+            }
+            _ => CodeExchangeError::EndpointRefused,
         })?;
+        let send = Transport::new(transport, decision);
+        request_code(&client, code, verifier, &send, &send.refused).await
+    }
+    .await
+    .inspect_err(CodeExchangeError::warn)?;
     Ok(Fetched {
         token: Token {
             access_token: Some(token.access_token),
@@ -450,4 +481,63 @@ async fn oauth_failure_logs_only_standard_provider_codes() {
         assert!(log.contains(expected));
         assert!(!log.contains("private-"));
     }
+}
+
+#[tokio::test]
+async fn code_exchange_classifies_token_endpoint_answers() {
+    let client = client("client".into(), "https://example.com/token".into()).unwrap();
+    for (status, body, expected) in [
+        (401, r#"{"error":"invalid_client"}"#, "invalid_client"),
+        (400, r#"{"error":"private-extension"}"#, "other"),
+        (503, "unreadable", "other"),
+        (200, "unreadable", "invalid_response"),
+        (
+            200,
+            r#"{"token_type":"Bearer","access_token":""}"#,
+            "invalid_response",
+        ),
+    ] {
+        let send = |_| {
+            std::future::ready(Ok(hyper::Response::builder()
+                .status(status)
+                .body(body.as_bytes().to_vec())
+                .unwrap()))
+        };
+        let refused = AtomicBool::new(status != 200);
+        let result = request_code(&client, String::new(), String::new(), &send, &refused).await;
+        assert_eq!(result.err().unwrap().as_str(), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn code_exchange_reports_a_transport_timeout() {
+    use crate::test_util::{CLIENT_ID, CLIENT_SECRET, interface_address};
+    use wamn_connection::bound_http::Target;
+
+    // Leave the TLS handshake unanswered until the transport deadline.
+    let listener = tokio::net::TcpListener::bind((interface_address(), 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let transport =
+        HttpTransport::from_tls(wamn_http_client::platform_tls().unwrap(), Target::Local);
+    let parameters = serde_json::json!({
+        "primary-authority": format!("https://{address}/"),
+        "tls-verification": "verify-authority",
+        "auth": {
+            "client_id": CLIENT_ID, "scopes": [],
+            "token_url": format!("https://{address}/token"),
+        }
+    });
+    let material = serde_json::json!({"client_secret": CLIENT_SECRET}).to_string();
+    let result = exchange_code(
+        &transport,
+        &parameters,
+        &material,
+        "https://example.com/oauth/callback",
+        String::new(),
+        String::new(),
+    )
+    .await;
+    assert!(matches!(result, Err(CodeExchangeError::Timeout)));
 }
