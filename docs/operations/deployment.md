@@ -1358,10 +1358,15 @@ Use an explicitly selected cluster, namespace, and environment for the commands 
 
 ### Project integrations and environment connections
 
+In the console, use the forms to create, edit or activate a connection, replace its credential or copy its parameters.
+If you select a Google key file, only the browser reads the file.
+
 [Sign in with the CLI](#sign-in-with-the-cli) as an org admin or a project admin of at least one environment of the project.
 
 To list the platform integration types, save `{"project":"fixture"}` in `/private/project.json`.
 Run `wamn integration-type list --file /private/project.json`.
+For each authentication type, the command gives the title, the parameter schema and the credential schema.
+These schemas describe the fields on the forms. Control still checks HTTP credentials in code.
 
 To list external systems, save `{"project":"fixture","env":"dev"}` in `/private/environment.json`.
 Run `wamn external-system list --file /private/environment.json`.
@@ -1373,6 +1378,14 @@ Control refuses deletion while another record references the external system.
 Review [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics) for defaults, severity levels and what log readers can see.
 To change logging, set `log_level`, `log_payload` or both at the top level of the `connection.write` request alongside `name`.
 Use `wamn connection get` to check the saved values.
+
+The `connection.write` request accepts an optional integer, `expected_generation`.
+If you omit it, the write replaces the current values as before.
+If you set it to 0, the connection must not exist. If it exists, control returns `connection_exists`.
+A positive value must equal the active generation. If the values differ, control returns `connection_changed`.
+It gives the same answer if the connection does not exist or is disabled.
+A write that changes only the log settings does not increase the generation.
+The generation check cannot detect such a write.
 
 Create the connection request in `/private/connection.json`. This example logs errors and critical failures without body content.
 

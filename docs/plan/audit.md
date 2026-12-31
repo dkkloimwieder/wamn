@@ -163,7 +163,7 @@ This is the repository plan's Epic 7. It was the open epic when the benchmarks b
 | The example application uses a connection | Owner direction 2026-10-31 | Not started. `apps/wamn_inventory/wamn.k` declares none (F). |
 | Inventory application leftovers | `wamn-q4i6i.22` to `.27` | Open, P3. |
 | Environment and project activation and deactivation routes return compute Jobs. The CLI and platform UI wait for them. | Owner ruling 2026-12-14, `wamn-5ekrd` | Merged on 2026-12-29 (epic `wamn-cfykv`: `wamn-cfykv.1`, `wamn-sl4zc`, `wamn-mbdzv`, `wamn-028kp`, `wamn-cfykv.2`, `wamn-cfykv.3`). One kind journey passed, `project_deactivation_refuses_access_and_preserves_its_sibling`. Not run on GCP. |
-| Connection screens in the console, with the OAuth sign-in of decision 14 | Owner decision 2026-12-30, decision 14, `wamn-wnwmx` | Part 1 merged on 2026-12-31 (epic `wamn-1yvn7`). Users can list connections, view details and events, test, deactivate and start or finish authorization. Part 1 includes the `console` browser journey. It passed on kind on 2026-12-31, and `smoke` passed there on the same day. No run on GCP and no real outside provider yet. Part 2 adds forms to create, edit, set the credential, activate and copy (`wamn-951lc`). Until then the console shows the CLI commands. |
+| Connection screens in the console, with the OAuth sign-in of decision 14 | Owner decision 2026-12-30, decision 14, `wamn-wnwmx` | Part 1 merged on 2026-12-31 (epic `wamn-1yvn7`). Users can list connections, view details and events, test, deactivate and start or finish authorization. Part 1 includes the `console` browser journey. It passed on kind on 2026-12-31, and `smoke` passed there on the same day. No run on GCP and no real outside provider yet. Part 2 (`wamn-951lc`) is built on branch `connection-forms` (epic `wamn-td5px`), not merged yet. The forms let users create, edit or activate a connection, replace its credential or copy its parameters. The forms did not run on kind yet. |
 
 Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of its web client, the issue tracker MVP (`wamn-xfq4y`) and the object store on kind (`wamn-mvndj`).
 
@@ -674,7 +674,7 @@ Then run one approved product journey from emission through upload to read.
 
 **Ruled on 2026-12-30.** The OAuth sign-in finishes in the console. The user who started the authorization is signed in there, and control finds the pending row by `state` and by the caller. This replaces the signed `state` of `9cbee453e` and the planned browser cookie.
 
-**Built** on branch `connection-screens` (epic `wamn-1yvn7`).
+**Built** and merged in `b7eec6a6d` (epic `wamn-1yvn7`).
 
 - The redirect address stays `https://mgmt.<org>.<domain>/oauth/callback`. On the management host, web serves the console there. On an application host it answers 404.
 - The control route `connection.finish_authorization` takes `state` and either `code` or `error`. It applies the normal admission for the environment that `state` names.
