@@ -69,6 +69,55 @@ It can list enabled services and read `wamn-dev` DNS records and the [guard stat
 
 The agent cannot list buckets, quota preferences, Pub/Sub topics, secrets, or custom roles. It cannot read the billing budget, guard function, or scheduler job. It cannot read IAM policies for service accounts, repositories, or the Cloud Run service.
 
+## Operator permissions
+
+On GCP, `wamn platform deploy` and `wamn env create` run `gcloud` with the operator's active login.
+`wamn platform rollout` needs the same permissions because it repeats environment creation.
+The agent account has no recorded right to create buckets.
+
+| Resource | Permissions for the operator | Predefined role that includes them |
+| --- | --- | --- |
+| Cloud KMS project | `cloudkms.keyRings.list`, `cloudkms.keyRings.create`, `cloudkms.cryptoKeys.list`, `cloudkms.cryptoKeys.create`, `cloudkms.cryptoKeys.getIamPolicy`, `cloudkms.cryptoKeys.setIamPolicy` | `roles/cloudkms.admin` |
+| Backup project | `storage.buckets.list`, `storage.buckets.create`, `storage.buckets.get`, `storage.buckets.getIamPolicy`, `storage.buckets.setIamPolicy` | `roles/storage.admin` |
+
+Each call uses `--project`, `--quiet` and `--format=json`. The commands do not select an account or use impersonation.
+They stop if `gcloud` is missing, a call exceeds two minutes or a read fails.
+
+### Keys and backup buckets
+
+For infrastructure or platform installs and upgrades, deploy checks the inputs and system Cluster before it prepares Google resources.
+It does this before Helm changes the cluster. It skips this step for `--only logs`.
+Environment creation checks the names and bundle inputs first. It prepares resources before the SQL Job.
+It reads `projectId`, `projectNumber` and `region` from the `gcp` entry in `wamn-org-inputs`.
+If the entry is missing on GCP, it stops. Run `wamn platform deploy` first.
+
+| Command | Cloud KMS key | Accounts that use the key | Cloud Storage backup bucket | Database account |
+| --- | --- | --- | --- | --- |
+| `wamn platform deploy` | `platform` | `platform/identity` | `<bucketPrefix>-platform` | `platform/wamn-system-database` |
+| `wamn env create` | `<org>--<env>` | `<org>/wamn-control-<org>` and `<org>--<env>/wamn-host-<org>--<env>` | `<bucketPrefix>-<org>--<env>` | `<org>--<env>/wamn-database` |
+
+Only the `gcp` encryption provider triggers Cloud KMS calls. Deploy uses the project and region in `identity.oauthEncryption`.
+Environment creation reads these from `oauthEncryption` in `wamn-org-inputs`.
+They run `gcloud kms keyrings list` and `gcloud kms keys list` and match full resource names.
+They use `gcloud kms keyrings create` for a missing `wamn` ring and `gcloud kms keys create` with `--purpose encryption` for a missing key.
+They stop if an existing key lacks purpose `ENCRYPT_DECRYPT` or its primary version is not `ENABLED`.
+They do not check rotation or protection level. See [Cloud KMS key creation](https://docs.cloud.google.com/kms/docs/create-key) and [key permissions](https://docs.cloud.google.com/kms/docs/iam).
+
+Only `gcs` backups trigger storage calls. S3 and deployments without a backup destination skip them.
+The commands run `gcloud storage buckets list --raw` in `gcp.projectId`.
+For a missing bucket they run `gcloud storage buckets create` and then `gcloud storage buckets describe` with `--raw`.
+Even if creation fails, they try to describe the bucket. If that fails too, they report the creation error. Another project may own the name.
+They check the listed or returned bucket against `gcp.projectNumber` and the region from `gcp.zone`. Region names ignore case.
+They require uniform bucket-level access, enforced public access prevention and 30 days of soft delete (2592000 seconds).
+They report all differences for that bucket together and stop before granting access.
+If the project number differs, check both the bucket owner and `gcp.projectNumber`.
+
+For each key or bucket, the commands run `get-iam-policy` and use `add-iam-policy-binding` with `--condition=None` only for missing grants.
+A grant must match the role and member without a condition.
+The commands build each Workload Identity principal from `gcp.projectNumber`, `gcp.projectId`, the namespace and the account.
+They grant `roles/cloudkms.cryptoKeyEncrypterDecrypter` only to the listed key users and the [backup roles](backup-and-recovery.md#buckets-and-access) only to the listed database account.
+They never remove grants, change existing key or bucket settings, or delete keys or buckets.
+
 ## 1. Owner inputs
 
 The owner supplies these external cloud inputs.
@@ -147,7 +196,7 @@ The owner supplies these external cloud inputs.
 
 4. Workload Identity grants for service accounts and namespaces.
    Workload Identity authenticates Kubernetes workloads to Google Cloud without service-account keys.
-   Grant Cloud KMS access to each service account that uses the key.
+   Use the [operator login](#operator-permissions) for key and backup bucket access.
    The org chart creates `<org>/wamn-control-<org>`.
    The environment chart creates `<org>--<env>/wamn-host-<org>--<env>` for the shared host group.
    The environment and project Jobs use `<org>--<env>/wamn-env` and `<org>--<env>/<coordinate>-operation`, respectively.
@@ -155,35 +204,24 @@ The owner supplies these external cloud inputs.
    Use project number `540250462877` for `wamn-dev`.
    The `gcloud projects describe wamn-dev --project wamn-dev --format 'value(projectNumber)'` command needs the Cloud Resource Manager API.
    The API is disabled in `wamn-dev`. To use the lookup, enable the API first.
-   Set the project number and the prefixes for the Workload Identity grants.
+   Set the project number and namespace prefix for the registry grants.
 
    ```bash
    NUMBER=540250462877
-   POOL="principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns"
    PRINCIPAL_SET="principalSet://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/namespace"
    ```
 
-   Set the Cloud KMS project and region to the values in `identity.oauthEncryption`.
-   Enable the Cloud KMS API in that project.
-   Create the `wamn` key ring and the `platform` key if they do not exist.
+   Enable the Cloud KMS API in the project from `identity.oauthEncryption`.
 
    ```bash
    KMS_PROJECT=wamn-dev
-   KMS_REGION=us-central1
    gcloud services enable cloudkms.googleapis.com --project "$KMS_PROJECT"
-   gcloud kms keyrings create wamn --project "$KMS_PROJECT" --location "$KMS_REGION"
-   gcloud kms keys create platform --project "$KMS_PROJECT" --location "$KMS_REGION" \
-     --keyring wamn --purpose encryption
    ```
 
-   Grant only identity access to the `platform` key before you deploy the platform.
-   Identity uses this key for session signing keys and NATS signing keys.
-
-   ```bash
-   gcloud kms keys add-iam-policy-binding platform --project "$KMS_PROJECT" \
-     --location "$KMS_REGION" --keyring wamn --member "$POOL/platform/sa/identity" \
-     --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
-   ```
+   Identity uses the `platform` key for session signing keys and NATS signing keys.
+   Control uses each environment key to encrypt connection credentials, OAuth tokens and authorization verifiers.
+   The host reads credentials and refreshes tokens.
+   Under owner block D, the agent granted control access to the old `oauth-token` key.
 
    Set the org and environment names in each shell that runs these grant commands.
 
@@ -192,25 +230,6 @@ The owner supplies these external cloud inputs.
    ENV='<env>'
    ENV_NAMESPACE="$ORG--$ENV"
    ```
-
-   Under owner block D, the agent granted control access to the old `oauth-token` key.
-   For each environment, create a key with the environment namespace as its name.
-   Grant access only to the org control account and the host account in that environment.
-   Control encrypts connection credentials, OAuth tokens and authorization verifiers.
-   The host reads credentials and refreshes tokens.
-
-   ```bash
-   gcloud kms keys create "$ENV_NAMESPACE" --project "$KMS_PROJECT" --location "$KMS_REGION" \
-     --keyring wamn --purpose encryption
-   gcloud kms keys add-iam-policy-binding "$ENV_NAMESPACE" --project "$KMS_PROJECT" \
-     --location "$KMS_REGION" --keyring wamn --member "$POOL/$ORG/sa/wamn-control-$ORG" \
-     --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
-   gcloud kms keys add-iam-policy-binding "$ENV_NAMESPACE" --project "$KMS_PROJECT" \
-     --location "$KMS_REGION" --keyring wamn --member "$POOL/$ENV_NAMESPACE/sa/wamn-host-$ENV_NAMESPACE" \
-     --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
-   ```
-
-   [Cloud KMS key creation](https://docs.cloud.google.com/kms/docs/create-key) and [key permissions](https://docs.cloud.google.com/kms/docs/iam) describe these commands.
 
    The owner grants registry read access to the entire org namespace and the entire environment namespace (D, 2026-11-21).
    If either grant fails, stop before deployment.
@@ -442,19 +461,26 @@ Make the network and the node service account.
 GKE uses `wamn-nodes` to [pull container images](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), including Job images.
 Enable the GKE metadata server on each node pool for Workload Identity.
 
-For GCP envelope encryption, provision the key in [owner input 4](#1-owner-inputs).
+For GCP envelope encryption, enable Cloud KMS as in [owner input 4](#1-owner-inputs).
 Enable Private Google Access on the node subnet.
 The host's Cloud KMS egress rule allows TCP port 443 only in the restricted Google API range `199.36.153.4/30`.
 The host and environment worker registry egress rules allow the same range and port.
 Control also permits public HTTPS. Pod network policies do not govern node image pulls.
 The org installer sets `gcpEncryption` for Cloud KMS, and the platform value `registryEgress` sets the registry range.
 [Org chart inputs](../../crates/platform-install/src/org.rs) and [platform chart values](../../deploy/charts/platform/README.md) describe these rules.
-The policies allow control and the host to reach the GKE metadata server over HTTP.
+Control and hosts use `gcpEncryption` for metadata access.
 When GKE supplies registry credentials through metadata, `networkPolicy.gcpMetadata` enables `allow-worker-to-gcp-metadata` in the `env-boundary` chart.
-For pods labeled `app.kubernetes.io/component=wamn-worker`, this policy allows outbound traffic only to `169.254.169.252/32` on TCP port 988 and `169.254.169.254/32` on TCP port 80.
+These policies, the edge and the default project database policy for `gcs` allow four metadata destinations.
+They allow TCP ports 80 and 8080 at `169.254.169.254/32` and 988 and 987 at `169.254.169.252/32`.
+The edge and project backups reach Cloud Storage through `199.36.153.4/30` on TCP port 443.
+`objectStore.egress` replaces the [backup defaults](backup-and-recovery.md#backup-egress). The system database has no egress policy in `platform`.
+
+On GCP the edge accepts traffic only from `130.211.0.0/22` and `35.191.0.0/16` on its container and health ports.
+Its outbound policy keeps the destinations allowed on kind and adds metadata, Cloud Storage and NodeLocal DNSCache on TCP and UDP port 53.
+
 The `wamn-registry-helper` ConfigMap uses the same `credHelpers` entry for the registry host as the org chart.
 The environment refresh Job mounts this ConfigMap on GKE and still mounts the `wamn-registry-pull` Secret on kind.
-The policy and ConfigMap both exist in `dkk--prod`.
+The worker metadata policy and ConfigMap both exist in `dkk--prod`.
 GKE runs NodeLocal DNSCache, and with provider `gcp`, the org and environment `allow-dns` policies allow traffic to `kube-system` pods with `k8s-app=node-local-dns` on port 53.
 [Private Google Access](https://docs.cloud.google.com/vpc/docs/configure-private-google-access) and [GKE network policies](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy) describe this configuration.
 
@@ -474,7 +500,7 @@ done
 
 <a id="private-dns-zones"></a>
 
-The `wamn` network uses two private DNS zones.
+The first two private DNS zones in the `wamn` network cover Cloud KMS and Artifact Registry.
 The zone `wamn-kms` serves `cloudkms.googleapis.com`.
 The zone `wamn-registry` serves `pkg.dev` and `*.pkg.dev`.
 The agent reconstructed these commands from the DNS answers below. The owner must make sure that they match the zones.
@@ -496,7 +522,20 @@ As the owner, inspect both zones and their records. Keep matching resources. Run
 )
 ```
 
-Create the registry. Grant read access to the node service account. Create the buckets.
+**Owner step, not yet run.** Create the private zone `wamn-storage` before you apply the policies.
+The edge, backups and web files on Google need private DNS because the policies no longer allow public Cloud Storage addresses.
+This zone changes DNS answers for every client in the `wamn` network.
+That includes the collector and nodes that pull image layers from Cloud Storage.
+
+```bash
+gcloud dns managed-zones create wamn-storage --project wamn-dev --visibility=private --networks=wamn \
+  --dns-name=storage.googleapis.com. --description="Cloud Storage through restricted.googleapis.com"
+gcloud dns record-sets create storage.googleapis.com. --project wamn-dev --zone=wamn-storage --type=A --ttl=300 \
+  --rrdatas=199.36.153.4,199.36.153.5,199.36.153.6,199.36.153.7
+gcloud dns record-sets create '*.storage.googleapis.com.' --project wamn-dev --zone=wamn-storage --type=CNAME --ttl=300 --rrdatas=storage.googleapis.com.
+```
+
+Create the registry. Grant read access to the node service account. Create the web bucket.
 
 ```bash
 gcloud artifacts repositories create wamn --project wamn-dev --location us-central1 \
@@ -504,8 +543,6 @@ gcloud artifacts repositories create wamn --project wamn-dev --location us-centr
 gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
   --member serviceAccount:$NSA --role roles/artifactregistry.reader
 gcloud storage buckets create gs://wamn-dev-web --project wamn-dev \
-  --location us-central1 --uniform-bucket-level-access
-gcloud storage buckets create gs://wamn-dev-backups --project wamn-dev \
   --location us-central1 --uniform-bucket-level-access
 ```
 
@@ -581,7 +618,10 @@ gcloud compute networks subnets list --project wamn-dev --network wamn
 
 ### Test private DNS from the cluster
 
-The agent ran this test on 2026-12-06 in cluster `wamn`.
+**New check, not yet run.** Check that `storage.googleapis.com` and a bucket hostname under it resolve to the four restricted addresses above.
+Check HTTPS access to `storage.googleapis.com` from the cluster.
+
+The agent ran the following test on 2026-12-06 in cluster `wamn`.
 After you create the cluster, run the DNS and HTTPS tests before you deploy the platform.
 Use the agent credentials above.
 Set and export `KUBECONFIG` for cluster `wamn`.
@@ -826,7 +866,7 @@ gcloud container clusters update wamn --project wamn-dev --zone=us-central1-a --
 gcloud container clusters update wamn --project wamn-dev --zone=us-central1-a --disable-managed-prometheus
 ```
 
-After GKE creates the cluster, the owner grants access to identity, the collector, and the edge before platform deployment. [Owner inputs 4, 5, and 8](#1-owner-inputs)
+After GKE creates the cluster, the owner grants access to the collector and the edge before platform deployment. [Owner inputs 5 and 8](#1-owner-inputs)
 
 On 2026-12-06, cluster creation took 438 seconds. [GKE version and cluster measurements](deployment.md#google-cloud-platform)
 
@@ -1067,10 +1107,10 @@ After the CLI fix, the agent used the same file to create `dkk/prod` with `prod:
 
 #### Fresh install procedure
 
-The owner runs step 1. The agent runs steps 2 through 7.
+The owner runs step 1. Use the [operator login](#operator-permissions) for platform deployment and environment creation.
 
 1. Grant registry read access to `<org>` and `<org>--<env>`. [Owner input 4](#1-owner-inputs)
-2. Set `ORG` and `ENV`. Create the environment key and grant control and the environment host access to it. [Owner input 4](#1-owner-inputs)
+2. Set `ORG` and `ENV`. `wamn env create` prepares the environment key and grants access to control and the environment host.
    Set `EDGE_ADDRESS` to the reserved `wamn-edge` address. [Edge setup commands](#set-up-the-edge-address-and-certificate)
    The certificate and map entry for `*.wamn.dev` cover only one label before `wamn.dev`.
    Both `mgmt.<org>.wamn.dev` and `<env>.<org>.wamn.dev` need the org wildcard `*.<org>.wamn.dev`.

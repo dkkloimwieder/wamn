@@ -38,7 +38,7 @@ Use separate credentials for each bucket. Keep all credential values out of Helm
 
 ### Buckets and access
 
-Create the buckets outside Kubernetes. Environment creation rejects bucket names longer than 63 bytes.
+Environment creation rejects bucket names longer than 63 bytes.
 
 | Namespace | Bucket | Database service account |
 | --- | --- | --- |
@@ -46,15 +46,25 @@ Create the buckets outside Kubernetes. Environment creation rejects bucket names
 | `<org>--<env>` | `<bucketPrefix>-<org>--<env>` | `wamn-database` |
 
 All project databases in an environment share its account. Reserve these accounts for database pods.
-Allow each database account to list, read, write and delete objects only in its bucket.
 Give no WAMN account permission to change bucket settings.
-Configure the storage service to retain deleted objects for recovery for 30 days.
-This protection is separate from the database recovery window.
 
-Set a nonempty `objectStore.egress` list in the platform values.
+For `gcs`, `wamn platform deploy` creates the platform bucket and `wamn env create` creates the environment bucket.
+Both use the platform region, uniform bucket-level access and public access prevention.
+They keep deleted objects recoverable for 30 days.
+They never change an existing bucket's settings or delete the bucket.
+They grant `roles/storage.objectUser` and `roles/storage.legacyBucketReader` only to the database account for that bucket.
+Barman needs `storage.buckets.get` to read the bucket itself before it archives.
+
+For S3, create the buckets yourself. Allow each database account to list, read, write and delete objects only in its bucket.
+Keep deleted objects recoverable for 30 days. For both providers, this protection is separate from the database recovery window.
+
+### Backup egress
+
+For S3, set a nonempty `objectStore.egress` list in the platform values. Allow the S3 endpoint on its service port.
 Use one `{cidr: <network>, port: <number>}` entry per TCP destination.
-Allow the S3 endpoint or the Google storage API on its service port.
-For GKE, also allow the applicable [metadata server destinations](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy).
+For `gcs`, project databases can reach `199.36.153.4/30` on TCP port 443 and the [metadata server](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy) by default.
+Set up [private DNS](gcp.md#private-dns-zones) before you apply the policies.
+An explicit `objectStore.egress` replaces the defaults. Include the metadata destinations for your network.
 
 | Network | CIDR | TCP ports |
 | --- | --- | --- |

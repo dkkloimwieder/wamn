@@ -1273,7 +1273,11 @@ The installers run these files on every apply, even when no numbered file is pen
 
 ### System database
 
-The system PostgreSQL connection budget is fixed at 320. Each endpoint uses one PgBouncer pod. The caps for connections to `wamn_system` default to 50 for control transactions, 80 for worker sessions, and 20 for worker transactions. The chart keeps their combined cap at or below 150. Each endpoint can also open up to 20 connections to `postgres` for password lookup.
+The system PostgreSQL connection budget is fixed at 320.
+Each endpoint runs one PgBouncer pod with one database instance and two pods with three or more instances.
+The caps for connections to `wamn_system` default to 50 for control transactions, 80 for worker sessions, and 20 for worker transactions.
+The chart keeps their combined cap at or below 150. Each endpoint can also open up to 20 connections to `postgres` for password lookup.
+Each cap covers the whole endpoint. The chart divides it equally between pods, rounds down and rejects a per-pod limit below one.
 
 PgBouncer queues clients until it can assign a server connection or the login or query times out. An unused connection closes after five seconds so another login can open one. The chart defaults to a 120-second wait for control and 900 seconds for workers. A client can set a shorter deadline.
 
