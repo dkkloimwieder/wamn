@@ -54,7 +54,12 @@ Edge devices lists the devices of the environment and shows the command that cre
 The page of a device shows its allowed apps. There a project admin allows or removes apps and revokes the device.
 Connections lists the connections of the environment, without the connections of edge devices.
 The page of a connection shows its fields, but never a credential. There a project admin tests, deactivates or authorizes it and opens its events.
-For create, edit, set credential and activate, these pages show the CLI command.
+
+Use the forms to create, edit or activate a connection, replace its credential or copy its parameters.
+The registry schemas define the fields. If the console finds an unknown schema keyword, it shows an error.
+The console keeps secrets only in memory and clears them after use.
+When you save changes, the edit form sends the generation that it loaded.
+
 Environment membership screens filter members and view grants and revocations to the current environment.
 A viewer with one held project opens that project directly when entering Control. The parent action still returns to the organization.
 The Users group contains Project access and Memberships links for the addressed user.

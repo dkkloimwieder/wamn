@@ -682,6 +682,13 @@ pub struct ConnectionWriteRequest {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
+    #[schemars(with = "i64", range(min = 0))]
+    pub expected_generation: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "String")]
     pub log_level: Option<String>,
     #[serde(
@@ -971,7 +978,15 @@ pub struct ExternalSystemDeleteResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalSystemListResult {
-    pub external_systems: Value,
+    pub external_systems: Vec<ExternalSystemListResultExternalSystem>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSystemListResultExternalSystem {
+    pub id: String,
+    #[schemars(title = "External system")]
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -984,7 +999,43 @@ pub struct IntegrationTypeListRequest {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationTypeListResult {
-    pub integration_types: Value,
+    pub integration_types: Vec<IntegrationTypeListResultIntegrationType>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationTypeListResultIntegrationType {
+    #[schemars(title = "Integration type")]
+    pub code: String,
+    pub runtime_type: String,
+    pub local_only: bool,
+    pub versions: Vec<IntegrationTypeListResultVersion>,
+    pub auth_types: Vec<IntegrationTypeListResultAuthType>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationTypeListResultVersion {
+    pub integration_type: String,
+    pub version: i32,
+    #[schemars(schema_with = "nullable::<String>")]
+    pub digest: Option<String>,
+    pub parameter_schema: Value,
+    pub operations: String,
+    pub exports: Vec<String>,
+    pub write_interfaces: Vec<String>,
+    pub published_at: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationTypeListResultAuthType {
+    pub code: String,
+    #[schemars(title = "Authentication type")]
+    pub title: String,
+    pub parameter_schema: Value,
+    #[schemars(schema_with = "nullable::<Value>")]
+    pub credential_schema: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

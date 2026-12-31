@@ -31,8 +31,12 @@ export function envSegment(name: string): string {
   return name === "envs" ? "%65nvs" : encodeURIComponent(name);
 }
 
-export function connectionDetailsPath({ project, env }: { project: string; env: string }, name: string): string {
-  return `projects/${encodeURIComponent(project)}/${envSegment(env)}/connections/details/${encodeURIComponent(name)}`;
+export function connectionsPath({ project, env }: { project: string; env: string }): string {
+  return `projects/${encodeURIComponent(project)}/${envSegment(env)}/connections`;
+}
+
+export function connectionDetailsPath(scope: { project: string; env: string }, name: string): string {
+  return `${connectionsPath(scope)}/details/${encodeURIComponent(name)}`;
 }
 
 export function matchPath(pattern: string, path: string): Record<string, string> | undefined {

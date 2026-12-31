@@ -29,6 +29,20 @@ pub(crate) async fn command(
     payload: Value,
     source: Option<CopySource>,
 ) -> Result<Outcome, Refusal> {
+    command_with_envelope(project, system, operation, payload, source, async || {
+        Ok(Arc::clone(envelope))
+    })
+    .await
+}
+
+async fn command_with_envelope(
+    project: &mut PgConnection,
+    system: &mut PgConnection,
+    operation: HostOperation,
+    payload: Value,
+    source: Option<CopySource>,
+    envelope: impl AsyncFnOnce() -> Result<Arc<Envelope>, Refusal>,
+) -> Result<Outcome, Refusal> {
     let org = "acme".parse::<OrgId>().expect("fixture org");
     let target = request_target(operation, payload)?;
     let env = target
@@ -54,9 +68,7 @@ pub(crate) async fn command(
         before: target.before,
         write: target.write,
     }
-    .execute(project, system, source, &mut None, async || {
-        Ok(Arc::clone(envelope))
-    })
+    .execute(project, system, source, &mut None, envelope)
     .await
 }
 
@@ -567,7 +579,7 @@ async fn candidate(
         HostOperation::ConnectionTest,
         ConnectionLookup {
             name: Some(name),
-            creation_types: None,
+            creation: None,
         },
     )
     .await?;
@@ -981,4 +993,5 @@ async fn check_logging_write(
     Ok(())
 }
 
+mod expected_generation_live;
 mod signed_inbound;

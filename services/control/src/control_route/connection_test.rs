@@ -96,7 +96,7 @@ impl ControlRoutes<'_> {
                 operation,
                 ConnectionLookup {
                     name: Some(&request.name),
-                    creation_types: None,
+                    creation: None,
                 },
             )
             .await

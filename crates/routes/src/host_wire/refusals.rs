@@ -33,6 +33,7 @@ pub enum DeclaredRefusal {
     ApplyInProgress {},
     AuthorizationUnknown {},
     ConnectionChanged {},
+    ConnectionExists {},
     ExchangeFailed {
         reason: String,
     },

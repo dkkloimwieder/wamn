@@ -51,7 +51,8 @@ pub(crate) struct WriteFields {
     pub(crate) credential: Option<String>,
 }
 
-struct CreationFields {
+pub(crate) struct CreationFields {
+    expected_generation: Option<i64>,
     authority: Option<String>,
     parameters: Value,
     integration_type: String,
@@ -62,19 +63,14 @@ struct CreationFields {
 #[derive(Clone, Copy)]
 pub(crate) struct ConnectionLookup<'a> {
     pub(crate) name: Option<&'a str>,
-    pub(crate) creation_types: Option<(&'a str, &'a str)>,
+    pub(crate) creation: Option<&'a CreationFields>,
 }
 
 impl WriteFields {
     pub(crate) fn lookup<'a>(&'a self, name: Option<&'a str>) -> ConnectionLookup<'a> {
         ConnectionLookup {
             name,
-            creation_types: self.creation.as_ref().map(|request| {
-                (
-                    request.integration_type.as_str(),
-                    request.auth_type.as_str(),
-                )
-            }),
+            creation: self.creation.as_ref(),
         }
     }
 }
@@ -126,6 +122,9 @@ pub(crate) fn request_target(
         }
         HostOperation::ConnectionWrite => {
             let request = parse_route(&routes::CONNECTION_WRITE, request)?;
+            if request.expected_generation.is_some_and(|number| number < 0) {
+                return Err(invalid_input("expected_generation"));
+            }
             if request.integration_type == "edge" {
                 return Err(crate::control_route::integration::connection_refusal(
                     refuse("edge_device", "integration_type"),
@@ -151,6 +150,7 @@ pub(crate) fn request_target(
                     payload: request.log_payload,
                 },
                 creation: Some(CreationFields {
+                    expected_generation: request.expected_generation,
                     authority: request.authority,
                     parameters: request.parameters,
                     integration_type: request.integration_type,
@@ -227,10 +227,7 @@ pub(crate) fn read_system_facts<'a, 'connection>(
     operation: HostOperation,
     lookup: ConnectionLookup<'a>,
 ) -> impl Future<Output = Result<SystemFacts, ConnectionError>> + Send + 'a {
-    let ConnectionLookup {
-        name,
-        creation_types,
-    } = lookup;
+    let ConnectionLookup { name, creation } = lookup;
     async move {
         let mut facts = SystemFacts::default();
         let connection = match operation {
@@ -255,16 +252,23 @@ pub(crate) fn read_system_facts<'a, 'connection>(
             return Ok(facts);
         };
         let new = existing.is_none();
-        let (integration, auth) = match (existing, creation_types) {
+        let (integration, auth) = match (existing, creation) {
             (Some(types), _) => types,
-            (None, Some((integration, auth))) => (integration.to_owned(), auth.to_owned()),
+            (None, Some(request)) => (
+                request.integration_type.clone(),
+                request.auth_type.clone(),
+            ),
             (None, None) => return Err(refuse("not_found", "connection")),
         };
         if operation == HostOperation::ConnectionGet {
             facts.read_versions(system, Some(&integration)).await?;
             return Ok(facts);
         }
-        if integration == "edge" && operation != HostOperation::ConnectionActivate {
+        let expected = creation.and_then(|request| request.expected_generation);
+        if integration == "edge"
+            && operation != HostOperation::ConnectionActivate
+            && expected.is_none()
+        {
             return Err(refuse("edge_device", "integration_type"));
         }
         if new && !wamn_registry::name::valid_env_connection_name(name) {
@@ -322,6 +326,7 @@ pub(crate) enum Outcome {
     },
     Connection(ConnectionDetails),
     List(Vec<ConnectionDetails>),
+    ExternalSystems(wamn_routes::host_wire::ExternalSystemListResult),
     Authorize(ConnectionRow),
     Test(TestContext),
     Deactivated {
@@ -336,6 +341,7 @@ pub(crate) enum Outcome {
 pub(crate) struct ConnectionWrite {
     logging: LoggingSettings,
     logging_only: bool,
+    expected_generation: Option<i64>,
     expected: Option<ConnectionState>,
     id: Uuid,
     name: String,
@@ -357,6 +363,15 @@ impl fmt::Debug for ConnectionWrite {
     }
 }
 
+fn write_conflict(expected_generation: Option<i64>) -> ConnectionError {
+    let code = match expected_generation {
+        Some(0) => "connection_exists",
+        Some(_) => "connection_changed",
+        None => "invalid_input",
+    };
+    refuse(code, "connection")
+}
+
 /// Validate a write against the current project and registry state.
 pub(crate) async fn prepare_write(
     database: &mut Administration<'_, '_>,
@@ -376,6 +391,16 @@ pub(crate) async fn prepare_write(
         .map(|request| std::mem::take(&mut request.parameters));
     let activating = operation == HostOperation::ConnectionActivate;
     let existing = database.lock_connection(&name).await?;
+    let expected_generation = creation
+        .as_ref()
+        .and_then(|request| request.expected_generation);
+    if let Some(number) = expected_generation
+        && existing.as_ref().map_or(Some(0), |row| {
+            row.state.active.then_some(row.state.generation)
+        }) != Some(number)
+    {
+        return Err(write_conflict(expected_generation));
+    }
     if existing.is_none() && operation != HostOperation::ConnectionWrite {
         return Err(refuse("not_found", "connection"));
     }
@@ -516,6 +541,7 @@ pub(crate) async fn prepare_write(
             .service_principal_id
     });
     Ok(ConnectionWrite {
+        expected_generation,
         logging,
         logging_only: operation == HostOperation::ConnectionWrite
             && (logging.level.is_some() || logging.payload.is_some())
@@ -685,7 +711,7 @@ impl ConnectionWrite {
                 .activation_principal
                 .is_some_and(|id| current.is_none_or(|row| row.service_principal_id != id))
         {
-            return Err(refuse("invalid_input", "connection"));
+            return Err(write_conflict(self.expected_generation));
         }
         if self.logging_only {
             database.update_logging(self.id, self.logging).await?;
@@ -762,7 +788,12 @@ pub(crate) async fn configure(
             | HostOperation::ExternalSystemDelete
     ) {
         let value = match operation {
-            HostOperation::ExternalSystemList => database.list_external_systems().await?,
+            HostOperation::ExternalSystemList => {
+                return database
+                    .list_external_systems()
+                    .await
+                    .map(Outcome::ExternalSystems);
+            }
             HostOperation::ExternalSystemWrite => {
                 database.insert_external_system(name).await?;
                 json!({"name":name})

@@ -134,7 +134,19 @@ export const edgeDevice = {
   ),
 };
 
+export const integrationTypes = bind<
+  Api.WamnControlIntegrationTypeList0100Data,
+  Api.WamnControlIntegrationTypeList0100Response
+>("integration_type.list");
+export const externalSystems = bind<
+  Api.WamnControlExternalSystemList0100Data,
+  Api.WamnControlExternalSystemList0100Response
+>("external_system.list");
+export type IntegrationType = OperationResult<typeof integrationTypes>["integration_types"][number];
+export type ExternalSystem = OperationResult<typeof externalSystems>["external_systems"][number];
+
 export const connection = {
+  copy: bind<Api.WamnControlConnectionCopy0100Data, Api.WamnControlConnectionCopy0100Response>("connection.copy"),
   list: bind<Api.WamnControlConnectionList0100Data, Api.WamnControlConnectionList0100Response>("connection.list"),
   get: bind<Api.WamnControlConnectionGet0100Data, Api.WamnControlConnectionGet0100Response>("connection.get"),
   events: bind<Api.WamnControlConnectionEvents0100Data, Api.WamnControlConnectionEvents0100Response>(

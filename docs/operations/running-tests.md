@@ -381,6 +381,7 @@ cargo xtask journey-cluster --chart <bundle>
 ### Console journey
 
 The Rust test `console` drives Chrome through `tests/journey-tests/browser/console.mjs` with `playwright-core`.
+The journey also covers the connection forms. Run it only when a block names it.
 Run these commands from the repository root.
 
 ```bash
