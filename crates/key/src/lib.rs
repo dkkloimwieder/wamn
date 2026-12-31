@@ -113,7 +113,7 @@ impl Key for Backend {
 }
 
 /// Read a private 32-byte key from a mounted file.
-pub fn read_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, Error> {
+fn read_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, Error> {
     use std::io::Read as _;
     let mut file =
         std::fs::File::open(path).map_err(|_| Error::new("open", "key file unavailable"))?;

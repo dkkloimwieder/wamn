@@ -11,6 +11,7 @@ async fn main() -> anyhow::Result<()> {
         token,
         None,
         None,
+        None,
         wamn_http_responder::Tokens::default(),
         io::stdout(),
     )

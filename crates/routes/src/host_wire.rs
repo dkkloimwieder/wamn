@@ -250,31 +250,43 @@ pub struct ConnectionTest {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionSummary {
+    #[schemars(title = "Log level")]
     pub log_level: String,
+    #[schemars(title = "Log payloads")]
     pub log_payload: bool,
     pub id: String,
+    #[schemars(title = "Connection")]
     pub name: String,
     pub org: String,
     pub project: String,
     pub env: String,
+    #[schemars(title = "Integration type")]
     pub integration_type: String,
+    #[schemars(title = "Authentication type")]
     pub auth_type: String,
     #[schemars(schema_with = "nullable::<String>")]
     pub external_system_id: Option<String>,
     pub target_id: String,
     #[schemars(schema_with = "nullable::<String>")]
     pub authority: Option<String>,
+    #[schemars(title = "Active generation")]
     pub active_generation: i64,
     pub service_principal_id: String,
+    #[schemars(title = "Status")]
     pub status: String,
+    #[schemars(title = "Parameters")]
     pub parameters: Value,
     #[schemars(schema_with = "nullable::<String>")]
+    #[schemars(title = "Credential set at")]
     pub credential_created_at: Option<String>,
     #[schemars(schema_with = "nullable::<String>")]
+    #[schemars(title = "Credential set by")]
     pub credential_created_by: Option<String>,
     #[schemars(schema_with = "nullable::<String>")]
+    #[schemars(title = "Token state")]
     pub refresh_status: Option<String>,
     #[schemars(schema_with = "nullable::<String>")]
+    #[schemars(title = "Token expiry")]
     pub expires_at: Option<String>,
     pub versions: Vec<i32>,
     pub deprecated_fields: Vec<String>,
@@ -287,6 +299,7 @@ pub struct ConnectionGetResult {
     pub connection: ConnectionSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
+    #[schemars(title = "Redirect address")]
     pub redirect_uri: Option<String>,
 }
 
@@ -294,10 +307,15 @@ pub struct ConnectionGetResult {
 #[serde(deny_unknown_fields)]
 pub struct ConnectionEvent {
     pub id: String,
+    #[schemars(title = "Generation")]
     pub generation: i64,
+    #[schemars(title = "User ID")]
     pub principal_id: String,
+    #[schemars(title = "Time")]
     pub occurred_at: String,
+    #[schemars(title = "Event")]
     pub event_type: String,
+    #[schemars(title = "Outcome")]
     pub outcome: String,
 }
 

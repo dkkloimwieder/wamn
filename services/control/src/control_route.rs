@@ -48,7 +48,6 @@ pub(crate) mod integration;
 mod logs;
 pub(crate) mod oauth_authorization;
 mod oauth_authorization_store;
-pub(crate) mod oauth_callback;
 mod oauth_state;
 pub(crate) mod operations;
 pub(crate) mod roles;
@@ -200,6 +199,52 @@ pub(crate) enum Admission<'a> {
     /// Admits an org admin even for an inactive project, or a project admin for this environment of an active project.
     OrgOrEnv(&'a ProjectId, &'a EnvName),
     Envs(&'a ProjectId, &'a EnvName, Option<&'a EnvName>),
+}
+
+impl Admission<'_> {
+    async fn allows(
+        self,
+        client: &mut Client,
+        caller: &PrincipalId,
+        org: &OrgId,
+    ) -> Result<bool, Refusal> {
+        match self {
+            Admission::Org => is_org_admin(client, caller, org)
+                .await
+                .map_err(identity_refusal),
+            Admission::Any(project) => {
+                if is_org_admin(client, caller, org)
+                    .await
+                    .map_err(identity_refusal)?
+                {
+                    return Ok(true);
+                }
+                Ok(
+                    !project_envs_page(client, org, project, caller, false, None, Some(1))
+                        .await
+                        .map_err(identity_refusal)?
+                        .is_empty(),
+                )
+            }
+            Admission::OrgOrEnv(project, env) => Ok(is_org_admin(client, caller, org)
+                .await
+                .map_err(identity_refusal)?
+                || is_project_admin(client, caller, org, project, env)
+                    .await
+                    .map_err(identity_refusal)?),
+            Admission::Envs(project, env, source) => {
+                for name in std::iter::once(env).chain(source) {
+                    if !is_project_admin(client, caller, org, project, name)
+                        .await
+                        .map_err(identity_refusal)?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -429,6 +474,9 @@ impl ControlRoutes<'_> {
         command: Option<&Command>,
         started: &mut bool,
     ) -> Result<Value, Refusal> {
+        if attachment.route.operation == HostOperation::ConnectionFinishAuthorization {
+            return self.finish_authorization(attachment, caller, payload).await;
+        }
         let authorization = match self.authorize_command(attachment, caller, &payload).await {
             Err(error @ Refusal::Delivery(DeliveryError::InvalidPayload(_))) => return Err(error),
             Err(error) if command.is_none() => return Err(error),
@@ -1417,44 +1465,7 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         target: Admission<'_>,
     ) -> Result<bool, Refusal> {
-        match target {
-            Admission::Org => is_org_admin(client, caller, self.org)
-                .await
-                .map_err(identity_refusal),
-            Admission::Any(project) => {
-                if is_org_admin(client, caller, self.org)
-                    .await
-                    .map_err(identity_refusal)?
-                {
-                    return Ok(true);
-                }
-                Ok(
-                    !project_envs_page(client, self.org, project, caller, false, None, Some(1))
-                        .await
-                        .map_err(identity_refusal)?
-                        .is_empty(),
-                )
-            }
-            Admission::OrgOrEnv(project, env) => {
-                Ok(is_org_admin(client, caller, self.org)
-                    .await
-                    .map_err(identity_refusal)?
-                    || is_project_admin(client, caller, self.org, project, env)
-                        .await
-                        .map_err(identity_refusal)?)
-            }
-            Admission::Envs(project, env, source) => {
-                for name in std::iter::once(env).chain(source) {
-                    if !is_project_admin(client, caller, self.org, project, name)
-                        .await
-                        .map_err(identity_refusal)?
-                    {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-        }
+        target.allows(client, caller, self.org).await
     }
 
     /// Admit an admin and report whether the caller administers the whole org.

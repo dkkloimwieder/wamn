@@ -47,7 +47,6 @@ const MAX_CONNECTIONS: usize = 256;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-const OAUTH_STATE_KEY: &str = "/etc/wamn/oauth-state/key";
 const REGISTRY_AUTH_FILE: &str = "/credentials/registry/config.json";
 /// Path to the mounted control configuration.
 pub const SETTINGS_FILE: &str = "/etc/wamn/control/settings.json";
@@ -219,8 +218,6 @@ pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow:
             .context("read log retention")?,
     )
     .context("invalid log retention table")?;
-    let state_key = wamn_key::read_key(Path::new(OAUTH_STATE_KEY))
-        .with_context(|| format!("read OAuth state key at {OAUTH_STATE_KEY}"))?;
     let identity_ca = Path::new(IDENTITY_CA);
     let database = config
         .database
@@ -268,12 +265,8 @@ pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow:
                 wamn_envelope::encryption::Configuration::Local => None,
                 wamn_envelope::encryption::Configuration::Gcp(location) => Some(location),
             };
-            control_route::oauth_authorization::Authorization::new(
-                &config.public_origin,
-                kms,
-                state_key,
-            )
-            .map(Arc::new)
+            control_route::oauth_authorization::Authorization::new(&config.public_origin, kms)
+                .map(Arc::new)
         })
         .transpose()?;
     let transport = Arc::new(wamn_http::transport::HttpTransport::new()?);
@@ -293,12 +286,11 @@ pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow:
         kubernetes: kubernetes.clone(),
         registry_token_metadata: config.registry_token_metadata,
         connection_health: connection_health::ConnectionHealth::new(transport),
-        oauth: oauth.as_ref().map(Arc::clone),
+        oauth,
     }));
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], HTTP_PORT))).await?;
     let mut maintenance = tokio::task::JoinSet::new();
-    let retention_logins = Arc::clone(&logins);
     maintenance.spawn(async move {
         let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -311,7 +303,7 @@ pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow:
                 &config.identity_issuer,
                 &mut history,
                 |triple, instance| {
-                    let logins = &retention_logins;
+                    let logins = &logins;
                     async move {
                         let login = logins.login(&triple, &instance).await;
                         (triple, instance, login)
@@ -348,14 +340,10 @@ pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow:
                     }
                 };
                 let handlers = Arc::clone(&handlers);
-                let oauth = oauth.as_ref().map(Arc::clone);
-                let logins = Arc::clone(&logins);
                 connections.spawn(async move {
                     let _permit = permit;
                     let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                         let handlers = Arc::clone(&handlers);
-                        let oauth = oauth.as_ref().map(Arc::clone);
-                        let logins = Arc::clone(&logins);
                         async move {
                             if let Some(response) = readiness_response(&request) {
                                 return Ok(response);
@@ -368,10 +356,7 @@ pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow:
                                 http.response.status_code = tracing::field::Empty,
                             );
                             async {
-                                let response = if request.uri().path() == "/oauth/callback" && let Some(oauth) = oauth {
-                                    tracing::Span::current().record("http.route", "/oauth/callback");
-                                    control_route::oauth_callback::response(&oauth, &logins, request).await
-                                } else { handlers.http(request).await };
+                                let response = handlers.http(request).await;
                                 tracing::Span::current().record("http.response.status_code", response.status().as_u16());
                                 Ok::<_, std::convert::Infallible>(response)
                             }.instrument(span).await

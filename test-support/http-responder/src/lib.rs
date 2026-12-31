@@ -6,13 +6,19 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine as _, prelude::BASE64_STANDARD};
+use base64::{
+    Engine as _,
+    prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD},
+};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Incoming},
-    header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
+    header::{
+        AUTHORIZATION, CACHE_CONTROL, CONTENT_LOCATION, CONTENT_TYPE, HeaderValue, LOCATION,
+        REFERRER_POLICY,
+    },
     server::conn::http1,
     service::service_fn,
 };
@@ -21,7 +27,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, time::Instant};
-use url::form_urlencoded;
+use url::{Url, form_urlencoded};
 use uuid::Uuid;
 
 const LIFETIME: Duration = Duration::from_secs(70);
@@ -60,6 +66,135 @@ fn matches_field(encoded: &str, expected: &str) -> bool {
 struct Grant {
     grant_type: String,
     assertion: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    code: Option<String>,
+    code_verifier: Option<String>,
+    redirect_uri: Option<String>,
+}
+
+pub struct Consent {
+    pub client: Client,
+    pub redirect_uri: String,
+}
+
+impl fmt::Debug for Consent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Consent").finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
+struct Authorization {
+    response_type: String,
+    client_id: String,
+    redirect_uri: String,
+    state: String,
+    code_challenge: String,
+    code_challenge_method: String,
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    decision: String,
+}
+
+struct Provider {
+    consent: Consent,
+    pending: Mutex<HashMap<String, (String, String)>>,
+    codes: Mutex<HashMap<String, String>>,
+}
+
+impl Provider {
+    fn page(&self, query: &str) -> Response<Full<Bytes>> {
+        let Ok(request) = serde_urlencoded::from_str::<Authorization>(query) else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        if request.response_type != "code"
+            || request.client_id != self.consent.client.id
+            || request.redirect_uri != self.consent.redirect_uri
+            || request.state.is_empty()
+            || request.code_challenge.is_empty()
+            || request.code_challenge_method != "S256"
+        {
+            return empty(StatusCode::BAD_REQUEST);
+        }
+        let query = format!("request={}", Uuid::new_v4().simple());
+        let action = format!("/oauth/authorize?{query}");
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(query, (request.state, request.code_challenge));
+        let page = format!(
+            r#"<!doctype html><title>Test provider</title>
+<form method="post" action="{action}">
+<p>Allow access?</p>
+<button name="decision" value="allow">Allow</button>
+<button name="decision" value="deny">Deny</button>
+</form>"#
+        );
+        Response::builder()
+            .header(CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(CONTENT_LOCATION, action)
+            .header(REFERRER_POLICY, "no-referrer")
+            .header(CACHE_CONTROL, "no-store")
+            .body(Full::new(Bytes::from(page)))
+            .unwrap()
+    }
+
+    async fn decide(&self, query: &str, body: Incoming) -> Response<Full<Bytes>> {
+        let decision = body
+            .collect()
+            .await
+            .ok()
+            .and_then(|body| serde_urlencoded::from_bytes::<Decision>(&body.to_bytes()).ok());
+        let Ok(mut redirect) = Url::parse(&self.consent.redirect_uri) else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        let Some((state, challenge)) = self.pending.lock().unwrap().remove(query) else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        match decision.as_ref().map(|form| form.decision.as_str()) {
+            Some("allow") => {
+                let code = Uuid::new_v4().simple().to_string();
+                redirect.query_pairs_mut().append_pair("code", &code);
+                self.codes.lock().unwrap().insert(code, challenge);
+            }
+            Some("deny") => {
+                redirect
+                    .query_pairs_mut()
+                    .append_pair("error", "access_denied");
+            }
+            _ => return empty(StatusCode::BAD_REQUEST),
+        }
+        redirect.query_pairs_mut().append_pair("state", &state);
+        Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(LOCATION, redirect.as_str())
+            .body(Full::default())
+            .unwrap()
+    }
+
+    fn authenticates(&self, grant: &Grant) -> bool {
+        grant.client_id.as_ref() == Some(&self.consent.client.id)
+            && grant.client_secret.as_ref() == Some(&self.consent.client.secret)
+    }
+
+    fn redeem(&self, grant: &Grant) -> bool {
+        let Some(challenge) = grant
+            .code
+            .as_ref()
+            .and_then(|code| self.codes.lock().unwrap().remove(code))
+        else {
+            return false;
+        };
+        grant.redirect_uri.as_ref() == Some(&self.consent.redirect_uri)
+            && grant.code_verifier.as_ref().is_some_and(|verifier| {
+                !verifier.is_empty()
+                    && BASE64_URL_SAFE_NO_PAD.encode(wamn_digest::sha256(verifier.as_bytes()))
+                        == challenge
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -154,6 +289,7 @@ impl Tokens {
         &self,
         client: Option<&Client>,
         jwt: Option<&JwtBearer>,
+        provider: Option<&Provider>,
         authorization: &str,
         body: Incoming,
     ) -> Response<Full<Bytes>> {
@@ -163,32 +299,36 @@ impl Tokens {
             .await
             .ok()
             .and_then(|body| serde_urlencoded::from_bytes::<Grant>(&body.to_bytes()).ok());
-        match grant {
-            Some(Grant {
-                grant_type,
-                assertion,
-            }) if grant_type == "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
-                let accepted = assertion.is_some_and(|assertion| {
+        let accepted = match (grant, provider) {
+            (Some(grant), _)
+                if grant.grant_type == "urn:ietf:params:oauth:grant-type:jwt-bearer" =>
+            {
+                grant.assertion.is_some_and(|assertion| {
                     let valid = jwt.is_some_and(|jwt| jwt.accepts(&assertion));
                     self.0.lock().unwrap().assertions.insert(assertion);
                     valid
-                });
-                if !accepted {
-                    return json_response(
-                        StatusCode::BAD_REQUEST,
-                        &json!({"error":"invalid_grant"}),
-                    );
-                }
+                })
             }
-            Some(Grant { grant_type, .. })
-                if grant_type == "client_credentials"
-                    && client.is_some_and(|client| client.matches(authorization)) => {}
+            (Some(grant), Some(provider))
+                if grant.grant_type == "authorization_code" && provider.authenticates(&grant) =>
+            {
+                provider.redeem(&grant)
+            }
+            (Some(grant), _)
+                if grant.grant_type == "client_credentials"
+                    && client.is_some_and(|client| client.matches(authorization)) =>
+            {
+                true
+            }
             _ => {
                 return json_response(
                     StatusCode::UNAUTHORIZED,
                     &json!({"error": "invalid_client"}),
                 );
             }
+        };
+        if !accepted {
+            return json_response(StatusCode::BAD_REQUEST, &json!({"error":"invalid_grant"}));
         }
         let token = Uuid::new_v4().simple().to_string();
         let response = json_response(
@@ -208,6 +348,7 @@ pub async fn serve<W>(
     token: String,
     client: Option<Client>,
     jwt: Option<JwtBearer>,
+    consent: Option<Consent>,
     tokens: Tokens,
     log: W,
 ) -> io::Result<()>
@@ -215,6 +356,11 @@ where
     W: Write + Send + 'static,
 {
     let authorization = format!("Bearer {token}");
+    let provider = consent.map(|consent| Provider {
+        consent,
+        pending: Mutex::default(),
+        codes: Mutex::default(),
+    });
     let log = Mutex::new(log);
     let mut routes = matchit::Router::new();
     routes
@@ -234,8 +380,18 @@ where
             .unwrap_or_default();
         let response = if parts.method == Method::POST && path == "/oauth/token" {
             tokens
-                .exchange(client.as_ref(), jwt.as_ref(), auth, body)
+                .exchange(client.as_ref(), jwt.as_ref(), provider.as_ref(), auth, body)
                 .await
+        } else if path == "/oauth/authorize"
+            && let Some(provider) = &provider
+            && matches!(parts.method, Method::GET | Method::POST)
+        {
+            let query = parts.uri.query().unwrap_or_default();
+            if parts.method == Method::GET {
+                provider.page(query)
+            } else {
+                provider.decide(query, body).await
+            }
         } else if auth == authorization || (number.is_some() && tokens.accepts(auth)) {
             let response = answer(&parts, number, body).await;
             if response.status() == StatusCode::OK {

@@ -45,7 +45,6 @@ If a member is down, stream provisioning stops at once and names that member in 
 Run the operation again after the member accepts connections.
 Provisioning refuses an existing stream with a different replica count and reports the stream name and both counts.
 
-Before the first rollout with signed OAuth state, [prepare the signing Secret](#org-oauth-state-key) in each existing org namespace.
 After a platform upgrade or a changed platform value, run `wamn platform deploy`, and then run `wamn platform rollout` with the same administrator kubeconfig.
 The command installs each active org with an active environment without sending another owner invitation.
 It brings each of those environments to the chart bundle and the platform values that `wamn platform deploy` installed.
@@ -221,6 +220,7 @@ Add the printed `registryEndpoint`, `objectStore`, and `postgres` blocks.
 The S3 backup endpoint uses the RustFS container address and TCP port 9000.
 The project NetworkPolicy permits this address and port through `objectStore.egress`.
 Both `kind-cluster-create` and `journey-cluster` prepare the `wamn-backups-platform` bucket and the `platform` namespace.
+To serve the console on kind, run [`cargo xtask journey-cluster --chart <bundle> --console`](running-tests.md#console-journey).
 Before `env create`, the journey calls `cargo xtask journey-inputs <org>/<env>`.
 Its `prepare_inputs` function prepares the `wamn-backups-<org>--<env>` bucket after it creates the environment namespace.
 Each bucket has a separate user with access to that bucket only.
@@ -421,7 +421,6 @@ kubectl -n "$org" create secret generic wamn-registry-pull \
   --from-file=.dockerconfigjson=/private/registry-auth.json
 ```
 
-On kind and GKE, [prepare the OAuth state key](#org-oauth-state-key) before you create the org.
 If removal of a pending org install deletes the namespace, prepare the namespace and its Secrets again.
 A user can belong to only one org. Use an owner email that does not belong to a user in another org.
 An inactive membership in another org also blocks the invitation.
@@ -509,7 +508,7 @@ The worker keeps application configuration and deployed application releases.
 For an active environment, the worker records the bundle digest, the inputs digest and the successful refresh result in one transaction.
 For an inactive environment, the worker stops hosts and readers and records only the refresh result.
 If the refresh Job fails, `wamn env create` fails with its error.
-Control reads the environment OAuth key for authorize and callback.
+Control reads the environment OAuth key when a user starts and finishes an authorization.
 If the Job fails to publish the worker credentials, repeat `wamn env create` to complete the worker Secret.
 If the worker cannot log in after an interrupted `wamn env create` from an older release, repair its Secret.
 Remove the `password` key from the `wamn-apply-db` Secret, then rerun `wamn env create`.
@@ -565,46 +564,6 @@ Only org admins administer environments that you create later.
 If migration history is missing from an existing database, restore its matching backup.
 Follow the [system database recovery checks](backup-and-recovery.md#restore-the-system-database) before you resume traffic.
 Rebuild old bootstrap databases on kind and in development. [Cleanup](#cleanup)
-
-### Org OAuth state key
-
-On kind and GKE, use the administrator kubeconfig and set `org` to the prepared org namespace.
-On GKE, first [give Helm ownership of the namespace](gcp.md#fresh-install-procedure).
-Each org needs its own signing key with either local encryption or Cloud KMS.
-Keep this key separate from the environment encryption key.
-Before `wamn org create`, create the Secret if it is missing.
-Retries and ordinary rollouts keep the same key.
-
-```bash
-(
-  set -e
-  secret=$(kubectl -n "$org" get secret wamn-oauth-state --ignore-not-found -o name)
-  if [ -z "$secret" ]; then
-    key_file=$(mktemp)
-    trap 'rm -f "$key_file"' EXIT
-    openssl rand -out "$key_file" 32
-    kubectl -n "$org" create secret generic wamn-oauth-state --from-file="key=$key_file"
-  fi
-)
-```
-
-To change the key, pause new OAuth authorizations for the org.
-Replace the Secret and restart all control pods together.
-Wait for the rollout to finish before you allow new authorizations.
-Flows in progress fail. The admin must start them again.
-
-```bash
-(
-  set -e -o pipefail
-  key_file=$(mktemp)
-  trap 'rm -f "$key_file"' EXIT
-  openssl rand -out "$key_file" 32
-  kubectl -n "$org" create secret generic wamn-oauth-state --from-file="key=$key_file" \
-    --dry-run=client -o yaml | kubectl -n "$org" replace -f -
-  kubectl -n "$org" rollout restart "deployment/c-$org"
-  kubectl -n "$org" rollout status "deployment/c-$org"
-)
-```
 
 ### Local access and owner invitation
 
@@ -740,8 +699,7 @@ wamn platform deploy platform-gcp.yaml --only platform
 
 After platform deployment, run the [identity, image pull, and trace tests](gcp.md#gke-platform-tests).
 On a first install, resume at step 4 only after steps 1 through 3 finish and the tests pass. [GKE org and environment procedure](gcp.md#fresh-install-procedure)
-On an upgrade, first [prepare the OAuth state key](#org-oauth-state-key) for each existing org.
-Then run `wamn platform rollout` with the same administrator kubeconfig.
+On an upgrade, run `wamn platform rollout` with the same administrator kubeconfig.
 For the invitation failure and retry, see the [2026-12-06 GKE account](gcp.md#create-an-org-and-environment-on-gke).
 
 The GCP collector uses a persistent queue and exports traces and logs to the telemetry bucket through its direct grants. See [owner input 5](gcp.md#1-owner-inputs).
@@ -1538,29 +1496,26 @@ wamn connection get --file /private/target.json
 Register its `redirect_uri` with the provider.
 Use `https://mgmt.<org>.<domain>/oauth/callback`.
 Update each existing provider registration to use this address.
-Development uses the installed control service and its public `/oauth/callback` URL.
-Start authorization:
+Development uses the same path on its management hostname.
+Start the authorization on the [connection page of the console](../../web/platform_ui/README.md) or with the CLI:
 
 ```bash
 wamn connection authorize --file /private/target.json
 ```
 
-Open the returned `authorization_url` within ten minutes.
-The provider returns to `GET /oauth/callback` on the control host.
-A success page means that the connection can serve calls.
-Without an authorized token, calls return `unauthorized`.
-The callback needs no session. Control checks the state signature before it reads the pending authorization.
-Control checks the initiating user's admin rights before it claims the lease and again just before it saves the token.
-The user must still administer the project environment or the org.
-Loss of access returns `connection or authorization state unavailable` and records a refusal.
-If the system database fails or times out during either check, the callback fails.
-Control records the failure if the project database accepts it.
-In both cases the current token and pending authorization stay unchanged.
-A successful callback consumes the pending authorization.
+The console opens the provider page. The CLI prints its address as `authorization_url`. Open that address within ten minutes.
+After you give consent, the provider returns the browser to `/oauth/callback` on the management hostname.
+The console shows a Finish button there. If you are not signed in, sign in as the user who started the authorization.
+Select Finish only if you just gave consent at the provider.
+When the console reports success, the connection can serve calls. Without an authorized token, calls return `unauthorized`.
 
-A failed provider exchange leaves the state available for another attempt.
-A replay, an expired state, or a generation change returns an error page.
-After expiry or a generation change, start authorization again.
+Only the user who started an authorization can finish it. For another user, control answers as for an unknown authorization.
+The user must administer the project environment or the org. Control checks this at the start of the request and again just before it saves the token.
+If the user loses the right in between, control refuses the request and records the refusal.
+In that case the current token and the pending authorization stay unchanged.
+A successful finish uses up the pending authorization.
+If the provider refuses, control records the refusal and the pending authorization stays.
+If the authorization is unknown, used or expired, or if the connection changed, start the authorization again.
 A secret-only `set-credential` retains the refresh token and forces refresh with the new secret.
 
 Control encrypts each new credential before it starts the write transaction.
@@ -1746,7 +1701,7 @@ The control Service selects that Deployment.
 Local platform deployment installs control without a UI upload.
 
 Web discovers the management and application hostnames from the org and environment namespaces.
-The management hostname serves all control routes under `/wamn_control/` and the OAuth callback.
+The management hostname serves all control routes under `/wamn_control/` and the console, which finishes OAuth authorizations.
 Application hostnames serve only control routes with `Member` authority.
 Web returns HTTP 404 for `/api/<path>` outside an application mount.
 It forwards only listed browser routes under `/password/` to the identity password listener.

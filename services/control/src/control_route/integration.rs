@@ -216,14 +216,10 @@ impl ControlRoutes<'_> {
                     let envelope = self.credential_envelope(env).await?;
                     let authorization = oauth
                         .prepare_authorization(&envelope, &row, &target.project, env)
-                        .await
-                        .map_err(|error| Refusal::Failed(error.into()))?;
+                        .await?;
                     let mut project = begin_project_write(&mut client, self.org, env).await?;
                     bind_actor(&mut project, attachment, caller).await?;
-                    let authorization_url = authorization
-                        .store(&mut project, *caller)
-                        .await
-                        .map_err(|error| Refusal::Failed(error.into()))?;
+                    let authorization_url = authorization.store(&mut project, *caller).await?;
                     event = None;
                     project.commit().await.map_err(anyhow::Error::from)?;
                     routes::CONNECTION_AUTHORIZE
@@ -293,18 +289,14 @@ impl ControlRoutes<'_> {
         &self,
         env: &EnvName,
     ) -> Result<Arc<Envelope>, Refusal> {
-        let unavailable = || {
-            Refusal::from(DeclaredRefusal::CredentialKeyUnavailable {
-                field: json!("env"),
-            })
-        };
-        let oauth = self.oauth.ok_or_else(unavailable)?;
+        use super::oauth_authorization::key_unavailable;
+        let oauth = self.oauth.ok_or_else(key_unavailable)?;
         self.logins
             .oauth_key(env, oauth.kms.as_ref())
             .await
             .map_err(|error| {
                 tracing::warn!(%error, %env, "environment credential key unavailable");
-                unavailable()
+                key_unavailable()
             })
     }
 
@@ -474,7 +466,7 @@ async fn begin_project_write<'connection>(
     Ok(transaction)
 }
 
-async fn bind_actor(
+pub(super) async fn bind_actor(
     project: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     attachment: &HostAttachment,
     caller: &PrincipalId,
@@ -555,11 +547,8 @@ pub(crate) async fn start_pending_authorization(
     row: &ConnectionRow,
     caller: PrincipalId,
 ) -> anyhow::Result<()> {
-    let oauth = super::oauth_authorization::Authorization::new(
-        "https://control.example.invalid",
-        None,
-        zeroize::Zeroizing::new([4; 32]),
-    )?;
+    let oauth =
+        super::oauth_authorization::Authorization::new("https://control.example.invalid", None)?;
     let prepared = oauth
         .prepare_authorization(envelope, row, &"billing".parse()?, &"dev".parse()?)
         .await?;

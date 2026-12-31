@@ -274,7 +274,7 @@ See [change capture permissions](../architecture/platform-services.md#change-cap
 - Host pods read encrypted connection credentials through the project platform login.
 - The environment chart includes the stock chart's private template files by path. The chart update review catches a file move.
 - Inside one project database, an early guest commit can store partial work before the host detects it (T14).
-- The shipped CLI starts the flow without a browser binding. `connection.authorize` is an authenticated route for a project admin. Until the binding exists, someone who holds the authorization URL can authorize their own provider account into the connection that the admin selected. (owner, 2026-12-14, until the browser binding exists)
+- An admin who selects Finish after someone else gave consent stores that provider account in the connection. This needs the authorization link of the admin and a crafted return link. Control accepts only the user who started, and the console asks for a click and warns first. (owner, 2026-12-30, replaces the open browser binding of 2026-12-14)
 - During a rollout the old code cannot open new connections on an egress port that the new release dropped. Future option: render the ports of both releases.
 
 ### Assumptions about the cluster

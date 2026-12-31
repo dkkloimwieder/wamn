@@ -24,7 +24,7 @@ Set `control.configuration.nats_members` to the numeric value of `data.natsMembe
 For a direct Helm install, read `data.workloadNetwork` from the platform's `wamn-org-inputs` ConfigMap.
 Decode its JSON and set the resulting object as `control.configuration.workload_network`.
 The chart allows control to reach public IPv4 on TCP port 443 and uses `excludedIpv4Ranges` from that object.
-The control API and OAuth callback use `mgmt.<org>.<base>`. The `wamn org create` command reads the domain and provider from `wamn-org-inputs`.
+The control API and the console use `mgmt.<org>.<base>`. The `wamn org create` command reads the domain and provider from `wamn-org-inputs`.
 On kind, the org release owns an Ingress and a Certificate in `hosts`.
 The certificate covers `<org>.<base>` and `*.<org>.<base>`. The shared `wamn-edge-ca` Issuer signs it.
 For a direct Helm install on kind, set `provider: kind`.
@@ -40,9 +40,6 @@ The org chart creates the Secret with type `Opaque` and no data.
 The SQL Job in `platform` writes the username and password.
 `wamn org create` supplies the Secret and SQL account names.
 For a direct Helm install, set `controlLoginSecret` to `wamn-control-db` and `orgSqlAccount` to `wamn-org-sql`.
-Before org creation on kind or GKE, create `wamn-oauth-state` in the org namespace with 32 random bytes under `key`.
-`wamn org create` sets `oauthStateSecret` to this Secret name. For a direct Helm install, set it yourself.
-Only control mounts the key, read-only at `/etc/wamn/oauth-state/key`. Workers do not need it.
 On kind, create `wamn-registry-pull` in the org namespace before you run `wamn org create`.
 See the [deployment steps](../../../docs/operations/deployment.md) for the org namespace ownership metadata.
 Then `wamn org create` upgrades the release with the Job UID to restart control.

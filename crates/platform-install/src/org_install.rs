@@ -11,9 +11,7 @@ use wamn_registry::{EnvName, OrgId, name};
 use crate::{
     env_install::EnvSqlStep,
     org::{OrgInputs, SYSTEM_DATABASE_CA, control_image, field},
-    provision_org::{
-        CONTROL_AUDIENCE, INVITATION_ACCOUNT, OAUTH_STATE_SECRET, OrgActivity, SQL_ACCOUNT,
-    },
+    provision_org::{CONTROL_AUDIENCE, INVITATION_ACCOUNT, OrgActivity, SQL_ACCOUNT},
 };
 
 pub(crate) const PLATFORM: &str = "platform";
@@ -145,10 +143,6 @@ impl OrgInstaller {
             chart: bundle.directory().join("platform/org"),
             target,
         }
-    }
-
-    pub(crate) async fn require_oauth_state_key(&self, org: &OrgId) -> anyhow::Result<()> {
-        require_oauth_key(&self.target, org.as_str(), OAUTH_STATE_SECRET).await
     }
 
     pub(crate) async fn install_release(&self, org: &OrgId, values: &Value) -> anyhow::Result<()> {
@@ -440,12 +434,13 @@ fn validate_oauth_key(key: Option<&[u8]>, namespace: &str, name: &str) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provision_org::OAUTH_SECRET;
 
     #[test]
     fn oauth_secret_requires_a_32_byte_key() {
         for key in [None, Some(&[0; 31][..]), Some(&[0; 33][..])] {
-            assert!(validate_oauth_key(key, "acme", OAUTH_STATE_SECRET).is_err());
+            assert!(validate_oauth_key(key, "acme", OAUTH_SECRET).is_err());
         }
-        assert!(validate_oauth_key(Some(&[0; 32]), "acme", OAUTH_STATE_SECRET).is_ok());
+        assert!(validate_oauth_key(Some(&[0; 32]), "acme", OAUTH_SECRET).is_ok());
     }
 }

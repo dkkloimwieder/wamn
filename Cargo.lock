@@ -6987,6 +6987,7 @@ dependencies = [
  "url",
  "uuid",
  "wamn-app",
+ "wamn-digest",
 ]
 
 [[package]]
@@ -7114,6 +7115,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-nats",
+ "base64 0.22.1",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -7128,6 +7130,7 @@ dependencies = [
  "rustls",
  "secrecy",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "sqlx",
  "tempfile",

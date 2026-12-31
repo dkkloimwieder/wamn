@@ -13,7 +13,8 @@ use crate::host_wire::{
     ApiServiceCreateRequest, ApiServiceCreateResult, AppChoice, AppDeployRequest, AppDeployResult,
     AppMineResult, AppRollbackRequest, AppStopRequest, CaptureGapCloseRequest,
     ConnectionActivateRequest, ConnectionAppRequest, ConnectionAuthorizeRequest,
-    ConnectionAuthorizeResult, ConnectionCopyRequest, ConnectionGetResult, ConnectionListResult,
+    ConnectionAuthorizeResult, ConnectionCopyRequest, ConnectionFinishAuthorizationRequest,
+    ConnectionFinishAuthorizationResult, ConnectionGetResult, ConnectionListResult,
     ConnectionSetCredentialRequest, ConnectionStatusResult, ConnectionSummary, ConnectionTest,
     ConnectionTestRequest, ConnectionWriteRequest, ControlMineRequest, ControlMineResult,
     DeclaredRefusal, EdgeDeviceCreateRequest, EdgeDeviceCreateResult, EdgeDeviceRevokeRequest,
@@ -482,6 +483,7 @@ host_routes! {
         &[
             TransactionInvariant("connection_inactive", None),
             TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            CREDENTIAL_KEY_UNAVAILABLE,
             TransactionInvariant("deployment_in_progress", None),
             TransactionInvariant("immutable_field", None),
             TransactionInvariant("invalid_input", None),
@@ -490,6 +492,18 @@ host_routes! {
             PermissionDenied,
             TransactionInvariant("referenced", None),
             TransactionInvariant("unsupported_auth_type", None),
+        ];
+    ConnectionFinishAuthorization(CONNECTION_FINISH_AUTHORIZATION, ConnectionFinishAuthorizationRequest, ConnectionFinishAuthorizationResult):
+        Control, "connection.finish_authorization", Command, "POST", ProjectAdmin,
+        &[
+            TransactionInvariant("authorization_unknown", Some("This authorization is unknown, used or expired. Start the authorization again.")),
+            TransactionInvariant("connection_changed", Some("The connection changed after this authorization started. Start the authorization again.")),
+            TransactionInvariant("provider_refused", Some("The provider refused the authorization.")),
+            TransactionInvariant("exchange_failed", Some("The authorization could not be completed. Start the authorization again.")),
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("invalid_input", None),
+            CREDENTIAL_KEY_UNAVAILABLE,
+            PermissionDenied,
         ];
     ConnectionTest(CONNECTION_TEST, ConnectionTestRequest, ConnectionTest):
         Control, "connection.test", Command, "POST", ProjectAdmin,
@@ -1079,6 +1093,19 @@ fn wire_item(member: &str, value: Value, keyed: bool) -> Value {
 mod tests {
     use super::*;
     use crate::host_operations::NUMBER_SEQUENCE_SET;
+
+    #[test]
+    fn finish_authorization_omits_absent_members_and_rejects_null() -> serde_json::Result<()> {
+        let route = host_operations::CONNECTION_FINISH_AUTHORIZATION;
+        for (present, absent) in [("code", "error"), ("error", "code")] {
+            let mut input = json!({"state": "", (present): ""});
+            let request = route.parse(&input)?;
+            assert!(serde_json::to_value(request)?.get(absent).is_none());
+            input[absent] = Value::Null;
+            assert!(route.parse(&input).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn device_apps_default_to_empty_and_use_application_names() -> serde_json::Result<()> {

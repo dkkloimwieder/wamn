@@ -21,8 +21,6 @@ wamn-key.workspace = true
 wamn-digest.workspace = true
 anyhow.workspace = true
 base64.workspace = true
-hmac.workspace = true
-sha2.workspace = true
 oauth2.workspace = true
 bytes.workspace = true
 uuid = { workspace = true, features = ["v4", "v7"] }
@@ -55,6 +53,8 @@ wamn-http = { workspace = true }
 wamn-authentication = { workspace = true }
 
 [dev-dependencies]
+hmac.workspace = true
+sha2.workspace = true
 nkeys.workspace = true
 testcontainers.workspace = true
 object_store.workspace = true

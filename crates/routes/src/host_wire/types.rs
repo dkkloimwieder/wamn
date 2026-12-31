@@ -568,10 +568,52 @@ pub struct ConnectionAuthorizeRequest {
     pub name: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionAuthorizeResult {
     pub authorization_url: String,
+}
+
+impl std::fmt::Debug for ConnectionAuthorizeResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionAuthorizeResult")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionFinishAuthorizationRequest {
+    pub state: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub code: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionFinishAuthorizationRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionFinishAuthorizationRequest")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionFinishAuthorizationResult {
+    pub project: String,
+    pub env: String,
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

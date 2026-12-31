@@ -1192,9 +1192,6 @@ The owner runs step 1. The agent runs steps 2 through 7.
    )
    ```
 
-   After Helm ownership is in place, set `org="$ORG"`.
-   [Create the OAuth state signing Secret](deployment.md#org-oauth-state-key) in that org namespace.
-
 5. Make sure that `PATH` selects a `wamn` build with the `env create` file fix from commit `254f3d2f3`.
    That build must also include the `org create` fix from commit `b200044b0`.
    Like `wamn platform rollout`, `wamn org create` reads the org chart from the pinned platform bundle.
@@ -1251,7 +1248,6 @@ The build commands need the release checkout root, and `wamn platform deploy`, `
 The Docker configuration under `DOCKER_CONFIG` listed only the gcloud credential helper.
 The platform values file sets `gcp.buckets.web` to `wamn-dev-web`.
 For a first install, add `--system-database new` to the deploy command.
-Before rollout, [prepare the OAuth state key](deployment.md#org-oauth-state-key) for each existing org.
 
 ```bash
 pnpm install --offline

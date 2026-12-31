@@ -106,7 +106,7 @@ Spot checks on main, to show this group is still open: the wait is still called 
 | Decision or finding | The open point |
 | --- | --- |
 | 1, host shutdown and two hosts | The cluster test, and the three points ruled on its result. Beads `wamn-5irew`, `wamn-in5yf`, `wamn-0vdmr` and `wamn-ma497` describe the same handover. `wamn-ma497` merged on 2026-12-29, and its open point about event messages is `wamn-12e7l`. The acceptance branch already changes it (`838c9f3ca`, `ed2385a2f`). Check each bead against A1's result before any new work (I). |
-| 14, forged OAuth callback | The signed state is built (`9cbee453e`). The browser binding is open. It is built with the platform UI connection screens (group F). Its two points (CLI handoff, lifetime of two flows at once) are settled when that build is scoped. |
+| 14, forged OAuth callback | Part 1 is built (epic `wamn-1yvn7`). The console finishes sign-in without a separate cookie or signed state. The `console` browser journey covers this flow. It passed on kind on 2026-12-31, and `smoke` passed there on the same day. No run on GCP and no real outside provider yet. |
 | 21, what `mgmt` carries | Done on main at `b9b103cd5`. |
 | 23, control assumes one pod | A read of control and the web proxy for two pods. Not an owner decision. |
 | 24, `apps/` folder, integration catalog | Nothing open. A build. Durable integration state (24.3) moved to group G. |
@@ -163,7 +163,7 @@ This is the repository plan's Epic 7. It was the open epic when the benchmarks b
 | The example application uses a connection | Owner direction 2026-10-31 | Not started. `apps/wamn_inventory/wamn.k` declares none (F). |
 | Inventory application leftovers | `wamn-q4i6i.22` to `.27` | Open, P3. |
 | Environment and project activation and deactivation routes return compute Jobs. The CLI and platform UI wait for them. | Owner ruling 2026-12-14, `wamn-5ekrd` | Merged on 2026-12-29 (epic `wamn-cfykv`: `wamn-cfykv.1`, `wamn-sl4zc`, `wamn-mbdzv`, `wamn-028kp`, `wamn-cfykv.2`, `wamn-cfykv.3`). One kind journey passed, `project_deactivation_refuses_access_and_preserves_its_sibling`. Not run on GCP. |
-| Connection screens in the platform UI, with the OAuth browser binding of decision 14 | Owner decision 2026-12-14; decision 14 | Not built. |
+| Connection screens in the console, with the OAuth sign-in of decision 14 | Owner decision 2026-12-30, decision 14, `wamn-wnwmx` | Part 1 merged on 2026-12-31 (epic `wamn-1yvn7`). Users can list connections, view details and events, test, deactivate and start or finish authorization. Part 1 includes the `console` browser journey. It passed on kind on 2026-12-31, and `smoke` passed there on the same day. No run on GCP and no real outside provider yet. Part 2 adds forms to create, edit, set the credential, activate and copy (`wamn-951lc`). Until then the console shows the CLI commands. |
 
 Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of its web client, the issue tracker MVP (`wamn-xfq4y`) and the object store on kind (`wamn-mvndj`).
 
@@ -672,25 +672,23 @@ Then run one approved product journey from emission through upload to read.
 
 ### 14. A forged OAuth callback (slice 4 CP-02)
 
-**Ruled.** Control signs the OAuth `state` when it creates it and checks the signature on `/oauth/callback` before any database or Kubernetes work.
+**Ruled on 2026-12-30.** The OAuth sign-in finishes in the console. The user who started the authorization is signed in there, and control finds the pending row by `state` and by the caller. This replaces the signed `state` of `9cbee453e` and the planned browser cookie.
 
-**Built:** the signed state, in `9cbee453e`. The browser binding is open.
+**Built** on branch `connection-screens` (epic `wamn-1yvn7`).
 
-The shipped CLI starts the flow without a browser binding. `connection.authorize` is an authenticated route for a project admin. Until the binding exists, someone who holds the authorization URL can authorize their own provider account into the connection that the admin selected. Owner decision 2026-12-14: build the cookie binding with the platform UI connection screens.
+- The redirect address stays `https://mgmt.<org>.<domain>/oauth/callback`. On the management host, web serves the console there. On an application host it answers 404.
+- The control route `connection.finish_authorization` takes `state` and either `code` or `error`. It applies the normal admission for the environment that `state` names.
+- Another caller gets the same answer as for an unknown `state`.
+- PKCE, the ten-minute limit, single use, the generation check, the lease, the admin check just before the save, and the connection events stay.
+- The console keeps the returned values in memory and removes them from the address bar. It finishes only after a click, with a warning.
+- The CLI still prints the provider address. The user finishes in the console, signed in as the same user.
+- Two authorizations at once each have their own pending row, so both can finish.
+- Only a principal of type `user` can be a project admin, and such a user signs in with a password. So every caller who can start an authorization can also sign in to the console.
+- The Secret `wamn-oauth-state`, its mount and its checks are gone. `wamn-oauth` stays, because it encrypts the PKCE verifier, the credentials and the tokens.
 
-- The row in the project database stays the authority for the exchange.
-- One signing key per org, in a Kubernetes Secret, read when control starts. All pods share it.
-- A rotation replaces the Secret and restarts control. A connect flow in progress fails and the admin starts it again. No overlap period.
-- Ordinary binary rollouts reuse the same signing key. A deliberate key change requires a coordinated completed restart before replacement flows are started; interrupted pending flows remain an accepted availability cost. A `[current, previous]` list on only newly rolled pods would not give zero interruption, because old pods cannot verify newly signed states. Staged overlap is additional work only if uninterrupted rotation becomes a requirement.
-- No rate limit is added.
-- Why this option: it is the only one where a forged request costs no system, Kubernetes or project database work. The first two parts of `state` are public in any authorize URL (I).
-- Prior art: RFC 6749 section 10.12 requires the client to protect its callback against forged requests, usually with a `state` value bound to the user's session. A signed `state` is described in an individual draft, not a standard.
+**Why.** The session of the console binds the authorization to its user, so no second binding is necessary. A forged request needs the session of a project admin before it costs project database or Kubernetes work, so CP-02 is closed without a signature. The main session cookie stays `SameSite=Strict`: the page loads without it, and the console sends its requests from its own origin. [R4] [R5]
 
-**Completion contract before shipping:** fast signature verification prevents forged-state I/O amplification; it does not itself bind a valid flow to its returning browser. Initiation is project-admin authenticated; the pending row binds principal, connection, generation, encrypted PKCE and expiry. Current callback code deliberately has no browser session and installs a connection credential. Retain pending-row single use and PKCE, and keep the main session cookie `SameSite=Strict`. [R4] [R5] [R6]
-
-The preferred browser binding is a short-lived management-host nonce cookie established during authenticated initiation, whose hash is included in integrity-protected, server-expiring state. A valid `__Host-wamn-oauth-tx` uses `Secure; HttpOnly; SameSite=Lax; Path=/`, **no Domain**, and a short lifetime such as `Max-Age=600`. `Path=/oauth/callback` would invalidate the `__Host-` prefix. Lax supports the current top-level GET return; it does not generally support cross-site POST callbacks. Check state integrity and server-side expiry before external I/O. On cookie-bound returns, check the nonce there too, then enforce pending-row authority. Cookie Max-Age alone is not server-side expiry. This cookie recipe is a WAMN implementation choice, not a recipe mandated by RFC 9700. [R4] [R12]
-
-Assign narrowly scoped transaction-cookie handling to the trusted management OAuth routes. The web proxy removes upstream `Set-Cookie` only on password responses (`services/web/src/lib.rs::proxy_upstream`, `services/web/src/browser_session.rs::respond`). Every other response passes its cookies through, so a transaction cookie that control sets on these routes reaches the browser. Keep the removal on password responses. Prefer the same authenticated management start/continuation for CLI flows. If using first-party confirmation instead, it must match the pending initiating principal and current authority with a protected submission before code exchange and credential commit; a redirect bounce or any unrelated authenticated session is insufficient. Define concurrent-flow lifetime explicitly: replacing one cookie for every start, or clearing it after the first callback, can invalidate another tab's pending flow. Missing/expired/mismatched binding fails with a restart path. CLI handoff and concurrent-flow behavior remain implementation prerequisites, not verified behavior or a claim of a reproduced login takeover. [R4] [R5] [R6]
+**Accepted risk.** An admin can still select Finish after someone else gave consent. The [accepted risks](review-restructure.md#accepted-risks) describe the case.
 
 ### 15. How identity stops (slice 4 CI-08, V-1; slice 6 NEW-1)
 
@@ -812,7 +810,7 @@ Keep the increment convention explicit. With the current boundary, a source even
 - Application hosts keep sign-in, renewal and logout, and the landing page with its three member routes. No admin route is served there.
 - One token audience per org, as today. Keep host-only session cookies: the application and management browser origins have separate cookie sessions. A shared token audience does not create cross-origin browser sign-in. Do not broaden Cookie Domain to restore implicit sharing. Update both discovery and proxy path mapping, and the CLI's control-origin/session reuse. Route-list mistakes remain an authority risk.
 - The broad `/api/<path>` alias to control goes.
-- `/oauth/callback` moves to `mgmt` with control's public origin. Each provider registration uses the new address.
+- `/oauth/callback` moves to `mgmt` with control's public origin. Each provider registration uses the new address. Since 2026-12-30 web serves the console there (decision 14).
 - `mgmt` is reserved as an environment name (`crates/registry/src/env_name.rs`). Today it is a valid name, and an environment named `mgmt` would take the admin hostname.
 - Residual browser trust: applications mounted under the same environment hostname share one origin and browser session. A script in one application can call sibling applications with the user's existing grants; server-side permission checks still apply. The management split isolates administration, not sibling apps. This is a deployment trust assumption, not a newly recorded owner approval. If those apps are mutually untrusted, separate application origins are required; cookie Path does not provide that isolation. App-list/default-app access is only a subset of this residual authority. [R5] [R7]
 
@@ -1353,7 +1351,7 @@ Section 27 records the capture rulings as well as the no-ordering ruling. Implem
 | 11 | Slice 3 DS-04 | None. |
 | 12 | Slice 3 DS-05, V-2 | None. |
 | 13 | Slice 3 NEW-1, V-1 | None. |
-| 14 | Slice 4 CP-02 and OAuth completion | Implement the management transaction-cookie/proxy contract; settle CLI handoff and concurrent-flow lifetime. Preserve the accepted interrupted-flow key-rotation policy. |
+| 14 | Slice 4 CP-02 and OAuth completion | None. Decided 2026-12-30: the console session is the binding. |
 | 15 | Slice 4 CI-08, V-1; slice 6 NEW-1 | None. |
 | 16 | Slice 4 CP-01 | None. |
 | 17 | Slice 7 NEW-5, NEW-2, WF-01 part 2, NEW-4 | None. Decided 2026-12-23 and merged with 18 on 2026-12-23. |
@@ -1487,13 +1485,11 @@ References retain their pinned revisions as listed in â€œHow this was checked.â€
 | [R3] | Linux address-space resource limit; distinguish virtual address space from RSS and container-wide isolation. |
 | [R4] | OAuth Security BCP: redirect-flow and CSRF protections, including conditions on relying on PKCE. |
 | [R5] | WAMN browser-session forwarding, Strict host-only cookies, and unconditional upstream `Set-Cookie` removal in `respond`. |
-| [R6] | Sessionless connection OAuth callback; [pending authorization state and expiry](https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/services/control/src/control_route/oauth_authorization_store.rs). |
 | [R7] | Cookie paths are not browser security isolation; application paths share their origin. |
 | [R8] | Existing project principal types and seeds; [connection deactivation](https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/services/control/src/connections/project/administration.rs). |
 | [R9] | Artifact Registry cleanup and immutable-tag exclusions; [ambiguous repository documentation](https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/docs/operations/gcp.md). |
 | [R10] | DuckDB's supported jemalloc platforms and environment configuration; [v2.0.1 CPU detection and allocator defaults](https://github.com/duckdb/duckdb/blob/v2.0.1/third_party/jemalloc/src/jemalloc.c). The tuning suggestion has not been measured in WAMN. |
 | [R11] | DuckDB extension/file-access settings and configuration locking; [v2.0.1 linked JSON/Parquet configuration](https://github.com/duckdb/duckdb/blob/v2.0.1/extension/extension_config.cmake), [allowlist normalization](https://github.com/duckdb/duckdb/blob/v2.0.1/src/main/config.cpp), and [relative-path resolution](https://github.com/duckdb/duckdb/blob/v2.0.1/src/common/local_file_system.cpp). Qualification checks the packaged binary, not merely the source build defaults. |
-| [R12] | HTTPWG cookie specification draft, sections 4.1.2.7 and 4.1.3.2: SameSite behavior and `__Host-` constraints. |
 | [R13] | Kubernetes Deployment strategy defaults, percentage rounding and minimum readiness delay. Effective cluster settings and application availability remain unverified. |
 | [Q1] | External platform/infrastructure values and generated overrides; [install orchestration](https://github.com/dkkloimwieder/wamn/blob/af783989372519ce75138da03ea74050ec2f1575/crates/platform-install/src/install.rs), [CLI deployment input](https://github.com/dkkloimwieder/wamn/blob/af783989372519ce75138da03ea74050ec2f1575/services/cli/src/platform_verbs.rs), and [GCP deployment instructions](https://github.com/dkkloimwieder/wamn/blob/af783989372519ce75138da03ea74050ec2f1575/docs/operations/deployment.md). |
 | [Q2] | Typed env/project configuration; [no-build apply request](https://github.com/dkkloimwieder/wamn/blob/af783989372519ce75138da03ea74050ec2f1575/services/cli/src/env_requests.rs), [derived PostgreSQL budgets](https://github.com/dkkloimwieder/wamn/blob/af783989372519ce75138da03ea74050ec2f1575/crates/env/src/platform_env.rs), [role limits](https://github.com/dkkloimwieder/wamn/blob/af783989372519ce75138da03ea74050ec2f1575/crates/env/src/roles.rs), and [literal project parameters](https://github.com/dkkloimwieder/wamn/blob/af783989372519ce75138da03ea74050ec2f1575/deploy/charts/project/templates/cluster.yaml). |
@@ -1561,13 +1557,11 @@ References retain their pinned revisions as listed in â€œHow this was checked.â€
 [R3]: https://man7.org/linux/man-pages/man2/getrlimit.2.html
 [R4]: https://www.rfc-editor.org/rfc/rfc9700.html
 [R5]: https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/services/web/src/browser_session.rs
-[R6]: https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/services/control/src/control_route/oauth_callback.rs
 [R7]: https://www.rfc-editor.org/rfc/rfc6265.html#section-4.1.2.4
 [R8]: https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/deploy/sql/project/0001_initial.sql
 [R9]: https://docs.cloud.google.com/artifact-registry/docs/repositories/cleanup-policy
 [R10]: https://duckdb.org/docs/2.0/internals/jemalloc
 [R11]: https://duckdb.org/docs/2.0/operations_manual/securing_duckdb/overview
-[R12]: https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html
 [R13]: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
 [Q1]: https://github.com/dkkloimwieder/wamn/blob/af783989372519ce75138da03ea74050ec2f1575/crates/platform-install/src/platform_install.rs
 [Q2]: https://github.com/dkkloimwieder/wamn/blob/af783989372519ce75138da03ea74050ec2f1575/crates/env/src/env/document/file.rs

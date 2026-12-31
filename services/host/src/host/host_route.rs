@@ -212,6 +212,7 @@ impl HostRouteDelivery {
             | HostOperation::UserRoleList
             | HostOperation::ConnectionWrite
             | HostOperation::ConnectionAuthorize
+            | HostOperation::ConnectionFinishAuthorization
             | HostOperation::ConnectionTest
             | HostOperation::ConnectionCopy
             | HostOperation::ConnectionSetCredential

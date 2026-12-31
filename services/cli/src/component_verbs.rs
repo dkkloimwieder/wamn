@@ -304,7 +304,13 @@ pub async fn connection(args: ConnectionArgs) -> anyhow::Result<()> {
         }
         ConnectionCommand::Test(args) => ("connection.test", args),
         ConnectionCommand::SetCredential(args) => ("connection.set_credential", args),
-        ConnectionCommand::Authorize(args) => ("connection.authorize", args),
+        ConnectionCommand::Authorize(args) => {
+            configuration(args, "connection.authorize").await?;
+            eprintln!(
+                "After you give consent, finish the authorization in the console, signed in as the same user."
+            );
+            return Ok(());
+        }
         ConnectionCommand::Deactivate(args) => ("connection.deactivate", args),
         ConnectionCommand::Activate(args) => ("connection.activate", args),
         ConnectionCommand::Get(args) => ("connection.get", args),

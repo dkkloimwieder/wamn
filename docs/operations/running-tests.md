@@ -262,7 +262,6 @@ Do not use these exceptions for diagnostic wording.
 - [Catalog serialization](../../crates/schema/src/ir.rs), `catalog_without_views_keeps_canonical_bytes`: canonical persisted bytes define identity. [Durable JSON identity](../../crates/digest/src/lib.rs) keeps numeric spelling, signed zero and canonical key order.
 - [SHA-256 vectors](../../crates/digest/src/lib.rs) and [HMAC vectors](../../crates/http/src/authentication.rs): independent encoded vectors define the digest or the signature.
 - Frozen serialized variants, refusal codes, media types, SQLSTATEs, token prefixes and protocol identifiers remain literal comparisons. Their owners include [SQL values](../../crates/scalar/src/lib.rs) and [identity protocols](../../crates/identity-protocol/src).
-- [HTML escaping](../../services/control/src/control_route/oauth_callback.rs): `&lt;script&gt;&quot;&amp;&#39;` encodes the supplied attack text. The unescaped text stays absent.
 - [Manifest loading](../../services/edge/src/release_manifest.rs), `an_unsupported_format_refuses_with_the_frozen_literal`: the loader keeps the serialized refusal literal.
 - [The log viewer](../../web/platform_ui/test/env.test.tsx) displays the supplied log bytes unchanged. The assertions read them from the recorded response.
 
@@ -351,7 +350,7 @@ If `XDG_RUNTIME_DIR` is absent, it uses `~/.local/state/wamn-journey`.
 It records the paths in `target/journey/cluster.json`.
 A missing file or entry fails the test.
 
-Each test calls `journey-inputs` in the `xtask` binary to prepare the org namespace, pull Secret, OAuth state signing Secret and, when logs are on, the log reader Secret.
+Each test calls `journey-inputs` in the `xtask` binary to prepare the org namespace, pull Secret and, when logs are on, the log reader Secret.
 It creates its own org with `wamn org create` and a unique owner email, then opens the owner session.
 It creates the project through `project.create`.
 The test calls `journey-inputs` again to prepare the environment namespace and pull Secret.
@@ -378,6 +377,38 @@ The org and env pods keep their resource requests after deactivation, so each jo
 kind delete cluster --name wamn-local
 cargo xtask journey-cluster --chart <bundle>
 ```
+
+### Console journey
+
+The Rust test `console` drives Chrome through `tests/journey-tests/browser/console.mjs` with `playwright-core`.
+Run these commands from the repository root.
+
+```bash
+pnpm install
+cargo xtask journey-cluster --chart <bundle> --console
+```
+
+`--console` builds the console, publishes it to the local registry and pins its digest in the org chart.
+Without this option, setup stays the same.
+Set `WAMN_CHROME` to the path to Chrome or Chromium. The tests install no browser.
+[Set `WAMN_RESULTS`](#capture-a-run) before the run.
+
+Control refuses private addresses. Start a quick Cloudflare tunnel to the local responder in another terminal.
+Replace `<listen>` with the local address and port.
+
+```bash
+cloudflared tunnel --url http://<listen>
+```
+
+Create a private JSON file with mode `0600`. Set `WAMN_HTTPS_RESPONDER` to its path.
+Use the tunnel host name for `host`, the same local address and port for `listen` and a fresh secret for `token`.
+
+```bash
+cargo test --locked -p wamn-journey-tests --test console -- --ignored
+```
+
+On failure, the test saves a screenshot and console errors in `$WAMN_RESULTS` without query values.
+After the run, stop the tunnel and delete the private file.
 
 ### Database tuning
 

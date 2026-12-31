@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use std::time::Duration;
-use wamn_connection::connection_credentials::{decrypt_credential, read_encrypted_credential};
+use wamn_connection::connection_credentials::read_encrypted_credential;
 use wamn_identity_protocol::PrincipalId;
 use wamn_routes::host_wire::DeclaredRefusal;
 use wamn_routes::host_wire::{ConnectionTest, ConnectionTestRequest};
@@ -195,9 +195,11 @@ impl ControlRoutes<'_> {
                 .credential_envelope(&env)
                 .await
                 .map_err(|_| invalid("credential"))?;
-            saved = decrypt_credential(&envelope, id, &encrypted)
-                .await
-                .map_err(|_| invalid("credential"))?;
+            saved = super::oauth_authorization::decrypt_saved_credential(
+                &env, &envelope, id, &encrypted,
+            )
+            .await
+            .map_err(|_| invalid("credential"))?;
             Some(saved.expose())
         } else {
             request.credential.as_deref()

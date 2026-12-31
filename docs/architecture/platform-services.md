@@ -181,7 +181,7 @@ It calls the registered command of the separate consumer application, then advan
 
 The integration selects its authentication scheme with `auth_type`.
 Control and the environment host use the same environment key for connection credentials and OAuth tokens.
-Control also uses this key for the OAuth verifier. It signs and verifies callback state with a separate org key.
+Control also uses this key for the OAuth verifier.
 In Cloud KMS, the environment key is `<org>--<env>` in the `wamn` key ring.
 Identity alone uses the `platform` key in that ring for session and NATS signing keys.
 

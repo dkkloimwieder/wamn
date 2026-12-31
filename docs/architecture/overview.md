@@ -216,7 +216,7 @@ The host cannot throttle writers that use independent connections outside the ho
 | --- | --- | --- |
 | Control and worker identity copies | Copy users, roles and authority into each project | On access changes and setup, with reconciliation every minute |
 | Control status, service principals and tokens | Administer access without an application workload | Per administrative change, usually infrequent |
-| Control connections and OAuth callbacks | Manage external systems, credentials and authorizations | Per connection change or authorization |
+| Control connections and OAuth authorizations | Manage external systems, credentials and authorizations | Per connection change or authorization |
 | Connector OAuth and connection events | Refresh leases, tokens and outcomes use separate transactions | Per refresh or connection outcome, with bursts during failures |
 | Control maintenance | Expire credentials and write logs, prune history and advance its position | Every minute per active project, in batches |
 | Project setup and application deployment | Install schemas, migrations, grants, maps and package metadata | Once per setup or deployment, potentially large bursts |
@@ -238,7 +238,7 @@ Applications are releases under those project deployments.
 Web uses the Namespace labels and name to derive each app's public host.
 Prod serves at `<org>.<domain>`. An environment without the prod marker serves at `<env>.<org>.<domain>`.
 Each app serves under `/<project>/<app>/` on that host. Application hosts serve the member routes for the landing page.
-The management host `mgmt.<org>.<domain>` serves all control routes and the OAuth callback.
+The management host `mgmt.<org>.<domain>` serves all control routes and the console, which finishes OAuth authorizations.
 Web sends the app's Service DNS name as the upstream Host.
 Environment coordinates contain org and environment.
 Project database coordinates also contain the project.

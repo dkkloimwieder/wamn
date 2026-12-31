@@ -326,7 +326,11 @@ impl TransportError {
     }
 
     pub(crate) fn is_timeout(&self) -> bool {
-        self.type_ == ErrorType::Timeout && self.phase != Phase::ResponseBody
+        self.deadline_exceeded() && !self.is_response_lost()
+    }
+
+    pub(crate) fn deadline_exceeded(&self) -> bool {
+        self.type_ == ErrorType::Timeout
     }
 }
 

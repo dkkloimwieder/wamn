@@ -22,7 +22,7 @@ type Navigation = Parameters<NonNullable<DashboardShellProps["navigation"]>>[0];
 function environmentIcon(route: ShellRoute): IconName {
   if (route === projectPages.workloads) return "grid";
   if (route === projectPages.liveReleases) return "view";
-  if (route === projectPages.edgeDevices) return "controls";
+  if (route === projectPages.edgeDevices || route === projectPages.connections) return "controls";
   return "people";
 }
 
@@ -246,6 +246,7 @@ export function ControlNavigation(props: {
             projectPages.liveReleases,
             projectPages.environmentMembers,
             projectPages.roles,
+            projectPages.connections,
             projectPages.edgeDevices,
           ].filter((route) => props.holds(route.operation, project(), env()))}
         >
