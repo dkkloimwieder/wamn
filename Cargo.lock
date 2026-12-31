@@ -6987,6 +6987,7 @@ dependencies = [
  "url",
  "uuid",
  "wamn-app",
+ "wamn-digest",
 ]
 
 [[package]]

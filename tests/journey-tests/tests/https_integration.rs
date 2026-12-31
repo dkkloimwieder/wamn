@@ -88,7 +88,7 @@ async fn https_integration() -> Result<()> {
     let key = pair.serialize_pem();
     let jwt = JwtBearer::rs256(&pair.public_key_pem(), ISSUER, &config.token_url(), "part")?;
     let result = tokio::select! {
-        result = wamn_http_responder::serve(listener, config.token.clone(), Some(responder), Some(jwt), tokens.clone(), log) => result.context("serve HTTPS responder"),
+        result = wamn_http_responder::serve(listener, config.token.clone(), Some(responder), Some(jwt), None, tokens.clone(), log) => result.context("serve HTTPS responder"),
         result = exercise(&config, &requests, &client, &key, &tokens, &mut failures) => result,
     };
     if failures.is_empty() {
