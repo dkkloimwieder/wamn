@@ -78,10 +78,10 @@ common::journey! {
         let wrong = Uuid::new_v4().to_string();
         let provider = format!("https://{}", config.host);
         let cases = [
-            ("cli", "finish CLI authorization after sign-in", &first),
-            ("other", "refuse a different admin", &second),
-            ("denied", "deny consent", &first),
-            ("wrong", "refuse an invalid client", &first),
+            ("cli", "finish CLI authorization after sign-in", Some(&first)),
+            ("other", "refuse a different admin", Some(&second)),
+            ("denied", "deny consent", None),
+            ("wrong", "refuse an invalid client", None),
         ];
         let connection = "orders";
         for name in std::iter::once(connection).chain(cases.iter().map(|case| case.0)) {
@@ -126,7 +126,7 @@ common::journey! {
                 let answer: Value = serde_json::from_slice(&output.stdout)
                     .map_err(|_| anyhow::anyhow!("invalid CLI authorization response"))?;
                 let url = answer["authorization_url"].as_str().context("missing provider URL")?;
-                step(&mut browser, action, json!({"url":url, "name":name, "user":user.credentials()})).await?;
+                step(&mut browser, action, json!({"url":url, "name":name, "user":user.map(Admin::credentials)})).await?;
                 let (saved, refused): (bool, bool) = sqlx::query_as(
                     "SELECT EXISTS (SELECT FROM platform.oauth_token WHERE connection_id=c.id
                                     AND updated_at <> '-infinity'),

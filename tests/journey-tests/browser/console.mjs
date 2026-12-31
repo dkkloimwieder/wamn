@@ -122,11 +122,12 @@ async function run(action, data) {
       return;
   }
 
-  page = await newPage();
+  // Without a user, the case uses the first session. Identity limits the sign-ins of one user.
+  page = data.user ? await newPage() : await original.context().newPage();
   await page.goto(data.url);
   const denied = action === "deny consent";
   await button(denied ? "Deny" : "Allow");
-  await signIn(data.user);
+  if (data.user) await signIn(data.user);
   await callback();
   if (!denied) await button("Finish");
   switch (action) {
