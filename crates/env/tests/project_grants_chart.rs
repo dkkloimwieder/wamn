@@ -166,6 +166,97 @@ fn the_env_worker_holds_every_project_grant() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires: bin:helm"]
+fn database_instances_check_only_their_cluster_peers() -> anyhow::Result<()> {
+    let triple = Triple::new("sample".parse()?, "dev".parse()?, "reports".parse()?);
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
+    let owner = connection_for(&triple, &"abcdefgh".parse()?, &namespace);
+    let cluster = name::project_cluster(&owner.database);
+    let mut values = wamn_env::platform_env::database_values(
+        &owner,
+        wamn_env::platform_env::HostCapacity::default(),
+        &serde_json::from_value(json!({
+            "instances": 1, "cpu": "1", "memory": "1Gi", "storage": "10Gi",
+        }))?,
+        &PostgresSettings {
+            image: "example.invalid/postgres:test".into(),
+            backup: None,
+        },
+        false,
+    )?;
+    chart_values::set_operation_values(
+        &mut values,
+        &triple,
+        &cluster,
+        &owner.database,
+        std::iter::empty(),
+    )?;
+    let peer = format!("{release}-allow-project-database-peers");
+    let operation = format!("{release}-operation");
+    let selector =
+        json!({"matchLabels": {"cnpg.io/cluster": cluster, "cnpg.io/podRole": "instance"}});
+    let ports = json!([{"port": 8000, "protocol": "TCP"}]);
+    let mut baseline = Vec::new();
+    for instances in [1, 2] {
+        values["cluster"]["instances"] = instances.into();
+        let objects = render(
+            "project",
+            &release,
+            &wamn_kubernetes::helm::org_release_namespace(&namespace),
+            &values,
+        )?;
+        let role = objects
+            .iter()
+            .find(|o| o["kind"] == "Role" && o["metadata"]["name"] == operation)
+            .context("project operation Role")?;
+        let grants: Vec<_> = rules(role)
+            .iter()
+            .flat_map(rights)
+            .filter(|right| right.name.is_some_and(|name| *name == peer))
+            .map(|right| {
+                assert_eq!(right.group, "networking.k8s.io");
+                assert_eq!(right.resource, "networkpolicies");
+                right.verb
+            })
+            .collect();
+        if instances == 1 {
+            assert!(grants.is_empty());
+        } else {
+            assert_eq!(grants, [&json!("get"), &json!("patch")]);
+        }
+        let mut policies: Vec<_> = objects
+            .into_iter()
+            .filter(|o| o["kind"] == "NetworkPolicy")
+            .collect();
+        if instances == 1 {
+            assert!(policies.iter().all(|o| o["metadata"]["name"] != peer));
+            baseline = policies;
+        } else {
+            let index = policies
+                .iter()
+                .position(|o| o["metadata"]["name"] == peer)
+                .context("database peer policy")?;
+            let policy = policies.remove(index);
+            assert_eq!(policies, baseline);
+            assert_eq!(
+                policy["metadata"],
+                json!({"name": peer, "namespace": namespace})
+            );
+            assert_eq!(
+                policy["spec"],
+                json!({
+                    "podSelector": selector, "policyTypes": ["Ingress", "Egress"],
+                    "ingress": [{"from": [{"podSelector": selector}], "ports": ports}],
+                    "egress": [{"to": [{"podSelector": selector}], "ports": ports}],
+                })
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_database_account(object: &Value, account: &str) {
     fn uses_account(value: &Value, account: &str) -> bool {
         match value {

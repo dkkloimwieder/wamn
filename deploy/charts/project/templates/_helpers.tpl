@@ -5,6 +5,7 @@
     "workerToDatabase" (printf "%s-allow-worker-to-project-database" $name)
     "operator" (include "project.operatorPolicy" .Values.operations.cluster)
     "replication" (printf "%s-allow-project-database-replication" $name)
+    "peers" (and .Values.cluster (ge (int .Values.cluster.instances) 2) (printf "%s-allow-project-database-peers" $name))
     "cdcPostgres" (printf "%s-allow-cdc-to-postgres" $name)
     "cdcNats" (printf "%s-allow-cdc-to-nats" $name)
     "objectStorage" (printf "%s-allow-database-to-object-storage" $name)
