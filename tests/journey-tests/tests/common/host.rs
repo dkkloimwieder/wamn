@@ -290,6 +290,18 @@ pub async fn member(
     org: &Org,
     email: &str,
 ) -> anyhow::Result<(wamn_identity_protocol::PrincipalId, String)> {
+    let (principal, token, _) = member_with_password(org, email).await?;
+    Ok((principal, token))
+}
+
+pub async fn member_with_password(
+    org: &Org,
+    email: &str,
+) -> anyhow::Result<(
+    wamn_identity_protocol::PrincipalId,
+    String,
+    secrecy::SecretString,
+)> {
     control(
         org,
         "user.invite",
@@ -298,8 +310,9 @@ pub async fn member(
     .await?;
     let client = &org.cluster.client;
     let (principal, invitation) = super::invitation(client, email).await?;
-    let token = super::session(client, &org.name, email, &principal, &invitation).await?;
-    Ok((principal, token.access_token))
+    let (token, password) =
+        super::session_with_password(client, &org.name, email, &principal, &invitation).await?;
+    Ok((principal, token.access_token, password))
 }
 
 pub(super) async fn identity_client(
