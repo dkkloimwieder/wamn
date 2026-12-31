@@ -78,12 +78,13 @@ export function fields(group: "parameters" | "auth" | "credential", source: Json
       list,
       immutable,
       needed,
+      needsInput: needed && (list || field.minLength !== 0),
       label: typeof field.title === "string" ? field.title : key,
       help: typeof field.description === "string" ? field.description : undefined,
       secret: field.writeOnly === true,
       multiline: list || (field.writeOnly === true && field.contentMediaType === "application/x-pem-file"),
       initial: typeof initial === "string" ? initial : strings(initial).join("\n"),
-      minLength: typeof item.minLength === "number" ? item.minLength : 0,
+      minLength: typeof item.minLength === "number" ? item.minLength : undefined,
       pattern: typeof item.pattern === "string" ? new RegExp(item.pattern, "u") : undefined,
     };
   });
@@ -102,11 +103,11 @@ export function collect(fields: Fields, values: Values, stored?: ObjectValue) {
       delete result[field.key];
       continue;
     }
-    if (!field.list && !text) throw new Error(`${field.label} is required.`);
+    if (!field.list && !text && field.needsInput) throw new Error(`${field.label} is required.`);
     if (
       entries.some(
         (entry) =>
-          (field.minLength > 0 && Array.from(entry).length < field.minLength) ||
+          (field.minLength !== undefined && Array.from(entry).length < field.minLength) ||
           (field.pattern && !field.pattern.test(entry)) ||
           (field.choices.length && !field.choices.includes(entry)),
       )

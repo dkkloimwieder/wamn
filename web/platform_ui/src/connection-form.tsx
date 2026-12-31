@@ -357,7 +357,7 @@ function Editor(props: {
         {(field) => {
           const current = () => values()[field.id] ?? field.initial;
           const update = (text: string) => form.setValue(field.id, text);
-          const needed = field.needed && !optional;
+          const needed = field.needsInput && !optional;
           let control: HTMLInputElement | HTMLTextAreaElement | undefined;
           function remember(node: HTMLInputElement | HTMLTextAreaElement) {
             control = node;
@@ -459,6 +459,9 @@ function Editor(props: {
             </Show>
             <Show when={schema().auth.length > 0}>
               <FormSection label="Authentication parameters" framed>
+                <Show when={props.mode === "edit" && row?.auth_type === "oauth2_authorization_code"}>
+                  <p>If you change an authentication parameter, authorize the connection again.</p>
+                </Show>
                 {inputs(schema().auth)}
               </FormSection>
             </Show>

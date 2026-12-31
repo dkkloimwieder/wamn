@@ -16,6 +16,7 @@ const http = { "primary-authority": "api.example", "tls-verification": "verify-a
 const token_url = "https://login.example/token";
 const jwt = "oauth2_jwt_bearer";
 const oauth = "oauth2_authorization_code";
+const advice = "If you change an authentication parameter, authorize the connection again.";
 const google = "google_service_account";
 const secret = "private-test-material";
 const key = {
@@ -46,11 +47,13 @@ function mount(
   } = {},
 ) {
   const writes: { route: string; value: Record<string, unknown> }[] = [];
+  const types = catalog(options.extra);
   const row = {
     ...request,
     ...defaults,
     authority: "stored.example",
-    integration_type: options.auth === google ? "gcs" : "http",
+    integration_type:
+      types.find((type) => type.auth_types.some((method) => method.code === options.auth))?.code ?? "http",
     auth_type: options.auth ?? "http_basic",
     status: options.disabled ? "disabled" : "active",
     parameters: options.parameters ?? http,
@@ -63,7 +66,6 @@ function mount(
     refresh_status: null,
     expires_at: null,
   };
-  const types = catalog(options.extra);
   const fetch: typeof globalThis.fetch = async (url, init) => {
     const route = new URL(String(url), "http://fixture").pathname.slice("/wamn_control/".length);
     const result = (value: unknown) => Response.json([{ value }]);
@@ -174,6 +176,7 @@ it.each(
 )("creates %s with %s", async (type, method, properties) => {
   const { writes } = mount("create");
   await create(type, method);
+  expect(screen.queryByText(advice)).toBeNull();
   const { auth, credential } = cases[method]!;
   const endpoint = "https://s3.example";
   if (type === "s3") set("Endpoint", endpoint);
@@ -273,14 +276,50 @@ it("refuses to save without the stored system", async () => {
   expect(writes).toEqual([]);
 });
 
+it.each(["create", "edit", "credential"])("sends an empty HTTP Basic password on %s", async (mode) => {
+  const { writes } = mount(mode === "create" ? mode : details + "/" + mode);
+  if (mode === "create") await create("http", "http_basic");
+  await screen.findByLabelText("User name");
+  expect(screen.getByText("Password").parentElement?.textContent).toBe("Password");
+  set("User name", "user");
+  await click(mode === "create" ? "Create connection" : mode === "edit" ? "Save changes" : "Replace credential");
+  await screen.findByRole("link", { name: "Edit" });
+  const credential = JSON.stringify({ username: "user", password: "" });
+  if (mode === "credential") {
+    expect(writes).toEqual([{ route: "connection/set_credential", value: { ...request, credential } }]);
+    return;
+  }
+  const value = {
+    ...request,
+    ...(mode === "create"
+      ? { ...defaults, expected_generation: 0 }
+      : { authority: "stored.example", external_system: null, expected_generation: 7 }),
+    integration_type: "http",
+    auth_type: "http_basic",
+    parameters: http,
+    credential,
+  };
+  expect(writes).toEqual([{ route: "connection/write", value }]);
+});
+
+it.each([
+  ["http_basic", "User name"],
+  ["api_key", "API key"],
+])("refuses an empty %s replacement", async (auth, label) => {
+  const { writes } = mount(details + "/credential", { auth });
+  await click("Replace credential");
+  await screen.findByText(label + " is required.");
+  expect(writes).toEqual([]);
+});
+
 it("requires the rest of a partial credential and preserves absent auth", async () => {
   const { writes } = mount(details + "/edit");
   await screen.findByText("Leave empty to keep the current credential");
-  set("User name", "user");
+  set("Password", secret);
   await click("Save changes");
   await screen.findByRole("alert");
   expect(writes).toEqual([]);
-  set("User name", "");
+  set("Password", "");
   await click("Save changes");
   await screen.findByRole("link", { name: "Edit" });
   expect(writes[0]?.value).toMatchObject({ expected_generation: 7, credential: null });
@@ -498,6 +537,15 @@ it.each([true, false])("tests unsaved values without writing (new credential %s)
     ]),
   ).toBe(true);
 });
+
+it.each([...new Set(catalog().flatMap((type) => type.auth_types.map((method) => method.code)))])(
+  "shows authorization advice only for authorization code edits (%s)",
+  async (auth) => {
+    mount(details + "/edit", { auth });
+    await screen.findByRole("button", { name: "Save changes" });
+    expect(!!screen.queryByText(advice)).toBe(auth === oauth);
+  },
+);
 
 it("omits Test when editing authorization code parameters", async () => {
   mount(details + "/edit", { auth: oauth });

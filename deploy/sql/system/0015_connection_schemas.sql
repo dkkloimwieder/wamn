@@ -64,7 +64,7 @@ WHERE titles ? code;
 WITH credentials(methods, fields) AS (VALUES
     (ARRAY['http_basic'], '{
         "username":{"type":"string","pattern":"^[^:]*$","title":"User name","description":"Enter a user name without a colon."},
-        "password":{"type":"string","writeOnly":true,"title":"Password","description":"Enter the password for this user."}
+        "password":{"type":"string","writeOnly":true,"title":"Password","minLength":0,"description":"Enter the password for this user. The password can be empty."}
     }'::jsonb),
     (ARRAY['api_key'], '{
         "key":{"type":"string","minLength":1,"writeOnly":true,"title":"API key","description":"If sent in a header, the key must be a valid HTTP header value."}

@@ -40,7 +40,14 @@ const basic = auth(
   "http_basic",
   "User name and password",
   {},
-  { username: text("User name", { pattern: "^[^:]*$" }), password: secret("Password") },
+  {
+    username: text("User name", { pattern: "^[^:]*$", description: "Enter a user name without a colon." }),
+    password: {
+      ...secret("Password"),
+      minLength: 0,
+      description: "Enter the password for this user. The password can be empty.",
+    },
+  },
 );
 const http = [
   none,
