@@ -106,7 +106,7 @@ Spot checks on main, to show this group is still open: the wait is still called 
 | Decision or finding | The open point |
 | --- | --- |
 | 1, host shutdown and two hosts | The cluster test, and the three points ruled on its result. Beads `wamn-5irew`, `wamn-in5yf`, `wamn-0vdmr` and `wamn-ma497` describe the same handover. `wamn-ma497` merged on 2026-12-29, and its open point about event messages is `wamn-12e7l`. The acceptance branch already changes it (`838c9f3ca`, `ed2385a2f`). Check each bead against A1's result before any new work (I). |
-| 14, forged OAuth callback | Part 1 is built (epic `wamn-1yvn7`). The console finishes sign-in without a separate cookie or signed state. The `console` browser journey covers this flow. It did not run on kind yet. No run on GCP and no real outside provider yet. |
+| 14, forged OAuth callback | Part 1 is built (epic `wamn-1yvn7`). The console finishes sign-in without a separate cookie or signed state. The `console` browser journey covers this flow. It passed on kind on 2026-12-31, and `smoke` passed there on the same day. No run on GCP and no real outside provider yet. |
 | 21, what `mgmt` carries | Done on main at `b9b103cd5`. |
 | 23, control assumes one pod | A read of control and the web proxy for two pods. Not an owner decision. |
 | 24, `apps/` folder, integration catalog | Nothing open. A build. Durable integration state (24.3) moved to group G. |
@@ -163,7 +163,7 @@ This is the repository plan's Epic 7. It was the open epic when the benchmarks b
 | The example application uses a connection | Owner direction 2026-10-31 | Not started. `apps/wamn_inventory/wamn.k` declares none (F). |
 | Inventory application leftovers | `wamn-q4i6i.22` to `.27` | Open, P3. |
 | Environment and project activation and deactivation routes return compute Jobs. The CLI and platform UI wait for them. | Owner ruling 2026-12-14, `wamn-5ekrd` | Merged on 2026-12-29 (epic `wamn-cfykv`: `wamn-cfykv.1`, `wamn-sl4zc`, `wamn-mbdzv`, `wamn-028kp`, `wamn-cfykv.2`, `wamn-cfykv.3`). One kind journey passed, `project_deactivation_refuses_access_and_preserves_its_sibling`. Not run on GCP. |
-| Connection screens in the console, with the OAuth sign-in of decision 14 | Owner decision 2026-12-30, decision 14, `wamn-wnwmx` | Part 1 is built on branch `connection-screens` (epic `wamn-1yvn7`). Users can list connections, view details and events, test, deactivate and start or finish authorization. Part 1 includes the `console` browser journey. It did not run on kind yet. No run on GCP and no real outside provider yet. Part 2 adds forms to create, edit, set the credential, activate and copy (`wamn-951lc`). Until then the console shows the CLI commands. |
+| Connection screens in the console, with the OAuth sign-in of decision 14 | Owner decision 2026-12-30, decision 14, `wamn-wnwmx` | Part 1 merged on 2026-12-31 (epic `wamn-1yvn7`). Users can list connections, view details and events, test, deactivate and start or finish authorization. Part 1 includes the `console` browser journey. It passed on kind on 2026-12-31, and `smoke` passed there on the same day. No run on GCP and no real outside provider yet. Part 2 adds forms to create, edit, set the credential, activate and copy (`wamn-951lc`). Until then the console shows the CLI commands. |
 
 Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of its web client, the issue tracker MVP (`wamn-xfq4y`) and the object store on kind (`wamn-mvndj`).
 
