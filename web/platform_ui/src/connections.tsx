@@ -1,8 +1,15 @@
 import { createEffect, createSignal, Show } from "solid-js";
 import { AlertDialog, ValueDisplay } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
-import { connectionDetailsPath } from "./address";
-import { connection, controlFields, type ConnectionDetails, type ConnectionEventsResult } from "./control-client";
+import { connectionDetailsPath, connectionsPath } from "./address";
+import {
+  connection,
+  externalSystems,
+  controlFields,
+  type ConnectionDetails,
+  type ConnectionEventsResult,
+} from "./control-client";
+import { testMessage } from "./connection-schema";
 import { createRows, scope } from "./environment-records";
 import { value } from "./outcome";
 import { MissingPage, RecordLink, RecordPage } from "./page";
@@ -11,55 +18,6 @@ import type { ScreenProps } from "./shell";
 
 const fields = controlFields.connection;
 const event = controlFields.connectionEvent;
-
-function Command(props: { title: string; input: object; verb: string; credentialFile?: boolean }) {
-  return (
-    <>
-      <h2>{props.title}</h2>
-      <p>
-        Save this JSON as <code>connection.json</code>. Replace any values in angle brackets.
-      </p>
-      <pre>
-        <code>{JSON.stringify(props.input, null, 2)}</code>
-      </pre>
-      <pre>
-        <code>{`wamn connection ${props.verb} --file connection.json${props.credentialFile ? " --credential-file credential.json" : ""}`}</code>
-      </pre>
-    </>
-  );
-}
-
-function WriteCommand(props: { screen: ScreenProps; row?: ConnectionDetails }) {
-  const input = () => {
-    const row = props.row;
-    return {
-      ...scope(props.screen),
-      name: row ? row.name : "<connection name>",
-      integration_type: row ? row.integration_type : "<integration type>",
-      auth_type: row ? row.auth_type : "<authentication type>",
-      authority: row ? row.authority : "<authority or null>",
-      external_system: row && !row.external_system_id ? null : "<external system name>",
-      parameters: row ? row.parameters : "<parameters object>",
-      log_level: row?.log_level,
-      log_payload: row?.log_payload,
-    };
-  };
-  return (
-    <Show when={props.screen.holds(connection.write.route.operation)}>
-      <Command title={props.row ? "Edit connection" : "Create connection"} verb="write" input={input()} />
-      <Show when={!props.row}>
-        <p>
-          Use null for an unused authority or external system. For authentication other than none, add{" "}
-          <code>--credential-file credential.json</code>.
-          <Show when={props.screen.holds(connection.get.route.operation)}>
-            {" "}
-            To edit a connection, open its details.
-          </Show>
-        </p>
-      </Show>
-    </Show>
-  );
-}
 
 export function Connections(props: ScreenProps) {
   const list = createRows(async () =>
@@ -76,6 +34,14 @@ export function Connections(props: ScreenProps) {
       <Records
         embedded
         title="Connections"
+        create={
+          props.holds(connection.write.route.operation)
+            ? {
+                label: "Create connection",
+                run: () => props.open(connectionsPath(scope(props)) + "/create"),
+              }
+            : undefined
+        }
         rows={list.rows() ?? []}
         refresh={list.refresh}
         rowKey={(row) => row.name}
@@ -98,7 +64,6 @@ export function Connections(props: ScreenProps) {
           ),
         }}
       />
-      <WriteCommand screen={props} />
     </>
   );
 }
@@ -119,12 +84,18 @@ export function Connection(props: ScreenProps & { openProvider?: (url: string) =
   const [pending, setPending] = createSignal(false);
   const [confirming, setConfirming] = createSignal(false);
   const [result, setResult] = createSignal<string>();
+  const [system, setSystem] = createSignal<string>();
   async function refresh() {
     const response = await connection.get(props.transport, [request]);
     if (!load.active()) return;
     if (response.status === "refused" && response.code === "not_found") return setCurrent(null);
     const row = value(response);
-    setCurrent(row.integration_type === "edge" ? null : row);
+    if (row.integration_type === "edge") return setCurrent(null);
+    setCurrent(row);
+    if (row.external_system_id && props.holds(externalSystems.route.operation)) {
+      const systems = value(await externalSystems(props.transport, [scope(props)])).external_systems;
+      if (load.active()) setSystem(systems.find((entry) => entry.id === row.external_system_id)?.name);
+    }
   }
   createEffect(
     () => request,
@@ -149,8 +120,7 @@ export function Connection(props: ScreenProps & { openProvider?: (url: string) =
         { ...request, parameters: row.parameters, credential: null, version: null },
       ]),
     );
-    if (load.active())
-      setResult(answer.ok ? "The test passed." : `The test failed: ${answer.error ?? "no reason given"}.`);
+    if (load.active()) setResult(testMessage(answer));
   }
   async function authorize() {
     const answer = value(await connection.authorize(props.transport, [request]));
@@ -175,6 +145,7 @@ export function Connection(props: ScreenProps & { openProvider?: (url: string) =
       </Show>
       <Show when={current()} keyed>
         {(row) => {
+          const path = connectionDetailsPath(scope(props), row.name);
           const oauth = row.auth_type === "oauth2_authorization_code";
           return (
             <>
@@ -184,6 +155,7 @@ export function Connection(props: ScreenProps & { openProvider?: (url: string) =
                   [fields.name.title, row.name],
                   [fields.integration_type.title, row.integration_type],
                   [fields.auth_type.title, row.auth_type],
+                  ["External system", row.external_system_id ? (system() ?? "Unavailable") : "None"],
                   [fields.status.title, <StateBadge value={row.status} />],
                   [fields.refresh_status.title, row.refresh_status],
                   [fields.expires_at.title, <ValueDisplay value={row.expires_at} format="datetime" />],
@@ -203,11 +175,31 @@ export function Connection(props: ScreenProps & { openProvider?: (url: string) =
                 actions={
                   <>
                     <Show when={props.holds(connection.events.route.operation)}>
-                      <RecordLink screen={props} path={connectionDetailsPath(scope(props), row.name) + "/events"}>
+                      <RecordLink screen={props} path={path + "/events"}>
                         Events
                       </RecordLink>
                     </Show>
+                    <Show when={row.status === "disabled" && props.holds(connection.activate.route.operation)}>
+                      <RecordLink screen={props} path={path + "/activate"}>
+                        Activate
+                      </RecordLink>
+                    </Show>
                     <Show when={row.status === "active"}>
+                      <Show when={props.holds(connection.write.route.operation)}>
+                        <RecordLink screen={props} path={path + "/edit"}>
+                          Edit
+                        </RecordLink>
+                      </Show>
+                      <Show when={row.auth_type !== "none" && props.holds(connection.setCredential.route.operation)}>
+                        <RecordLink screen={props} path={path + "/credential"}>
+                          Replace credential
+                        </RecordLink>
+                      </Show>
+                      <Show when={props.holds(connection.copy.route.operation)}>
+                        <RecordLink screen={props} path={path + "/copy"}>
+                          Copy
+                        </RecordLink>
+                      </Show>
                       <Show when={!oauth && props.holds(connection.test.route.operation)}>
                         <Button disabled={pending()} onClick={() => run(() => test(row))}>
                           Test
@@ -248,17 +240,12 @@ export function Connection(props: ScreenProps & { openProvider?: (url: string) =
                 }
               />
               <Show when={result()}>{(text) => <p role="status">{text()}</p>}</Show>
-              <WriteCommand screen={props} row={row} />
-              <Show when={row.auth_type !== "none" && props.holds(connection.setCredential.route.operation)}>
-                <Command title="Set credential" input={request} verb="set-credential" credentialFile />
-              </Show>
-              <Show when={props.holds(connection.activate.route.operation)}>
-                <Command
-                  title="Activate connection"
-                  input={request}
-                  verb="activate"
-                  credentialFile={row.auth_type !== "none"}
-                />
+              <Show when={row.status === "active"}>
+                <p>
+                  An app can use this connection only after its alias names the connection in the shared{" "}
+                  <code>connections</code> map in the environment file and you run{" "}
+                  <code>wamn env apply --env env.yaml</code>.
+                </p>
               </Show>
             </>
           );

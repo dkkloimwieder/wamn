@@ -26,6 +26,7 @@ import { errorMessage, value } from "./outcome";
 import { outcomeMessage } from "./host-client";
 import { ControlHome, EnvironmentStatus } from "./control-home";
 import { EdgeDevices, EdgeDevice } from "./edge-devices";
+import { ConnectionForm } from "./connection-form";
 import { Connection, ConnectionEvents, Connections } from "./connections";
 import { Roles, Role } from "./roles";
 import { createToggleJobs, type EnvironmentJob } from "./job-status";
@@ -715,6 +716,36 @@ export const controlSections: readonly ShellSection[] = [
       projectPages.role,
       projectPages.connections,
       projectPages.connection,
+      {
+        path: projectPages.connections.path + "/create",
+        label: "Create connection",
+        operation: connection.write.route.operation,
+        component: (props) => <ConnectionForm {...props} mode="create" />,
+      },
+      {
+        path: projectPages.connection.path + "/edit",
+        label: "Edit connection",
+        operation: connection.write.route.operation,
+        component: (props) => <ConnectionForm {...props} mode="edit" />,
+      },
+      {
+        path: projectPages.connection.path + "/credential",
+        label: "Replace credential",
+        operation: connection.setCredential.route.operation,
+        component: (props) => <ConnectionForm {...props} mode="credential" />,
+      },
+      {
+        path: projectPages.connection.path + "/activate",
+        label: "Activate connection",
+        operation: connection.activate.route.operation,
+        component: (props) => <ConnectionForm {...props} mode="activate" />,
+      },
+      {
+        path: projectPages.connection.path + "/copy",
+        label: "Copy parameters",
+        operation: connection.copy.route.operation,
+        component: (props) => <ConnectionForm {...props} mode="copy" />,
+      },
       projectPages.connectionEvents,
       projectPages.edgeDevices,
       projectPages.edgeDevice,

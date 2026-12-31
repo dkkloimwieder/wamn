@@ -4,6 +4,7 @@ import "../src/layout";
 import { Connection, Connections } from "../src/connections";
 import { controlSections } from "../src/projects";
 import type { ScreenProps } from "../src/shell";
+import { catalog } from "./connection-types";
 import { renderControl } from "./fixtures";
 
 const scope = { project: "widgets", env: "dev" };
@@ -55,6 +56,8 @@ function mount(
     if (!init?.body) {
       const input = Object.fromEntries([...address.searchParams].map(([key, value]) => [key, JSON.parse(value)]));
       reads.push([route, input]);
+      if (route === "integration_type/list") return result({ integration_types: catalog() });
+      if (route === "external_system/list") return result({ external_systems: [] });
       if (route === "connection/list") return result({ connections: options.edgeOnly ? [edge] : [edge, row] });
       if (route === "connection/get") {
         if (options.missing) return Response.json([{ error: { code: "not_found", detail: { field: "connection" } } }]);
@@ -115,11 +118,6 @@ function mount(
   return { reads, writes, openProvider };
 }
 
-function commandInput(command: string) {
-  const code = screen.getByText("wamn connection " + command);
-  return JSON.parse(code.closest("pre")!.previousElementSibling!.textContent!);
-}
-
 it("lists non-edge connections and opens their details", async () => {
   const { reads } = mount(list);
   const table = within(await screen.findByRole("table", { name: "Connections" }));
@@ -132,35 +130,33 @@ it("lists non-edge connections and opens their details", async () => {
   fireEvent.click(link);
   await screen.findByText("alex");
   expect(screen.queryByText("Redirect address")).toBeNull();
-  expect(commandInput("write --file connection.json")).toEqual({
-    ...request,
-    parameters,
-    authority: "orders.example",
-    external_system: null,
-    integration_type: "http",
-    auth_type: "basic",
-    log_level: "info",
-    log_payload: false,
-  });
-  expect(commandInput("set-credential --file connection.json --credential-file credential.json")).toEqual(request);
-  expect(commandInput("activate --file connection.json --credential-file credential.json")).toEqual(request);
+  for (const [label, path] of [
+    ["Edit", "edit"],
+    ["Replace credential", "credential"],
+    ["Copy", "copy"],
+  ] as const)
+    expect(screen.getByRole("link", { name: label }).getAttribute("href")).toBe(window.location.pathname + "/" + path);
+  expect(screen.queryByRole("link", { name: "Activate" })).toBeNull();
   expect(reads).toEqual([
     ["connection/list", scope],
     ["connection/get", request],
   ]);
 });
 
-it("omits Set credential when the connection uses no authentication", async () => {
+it("omits Replace credential when the connection uses no authentication", async () => {
   mount(detail, { auth: "none" });
-  await screen.findByText("wamn connection activate --file connection.json");
+  await screen.findByRole("link", { name: "Edit" });
+  expect(screen.queryByRole("link", { name: "Replace credential" })).toBeNull();
   expect(screen.queryByText("Set credential")).toBeNull();
   expect(screen.queryByText(/wamn connection set-credential/)).toBeNull();
 });
 
-it("shows creation instructions when only edge devices exist", async () => {
+it("offers creation when only edge devices exist", async () => {
   mount(list, { edgeOnly: true });
   await screen.findByText(/no connections in this environment/);
-  expect(commandInput("write --file connection.json")).toMatchObject(scope);
+  fireEvent.click(screen.getByRole("button", { name: "Create connection" }));
+  await screen.findByLabelText("Integration type");
+  await waitFor(() => expect(window.location.pathname).toMatch(/projects\/widgets\/dev\/connections\/create$/));
 });
 
 it.each(["scale", "missing"])("rejects details for %s", async (name) => {
@@ -234,6 +230,7 @@ it("hides unheld details and creation links", async () => {
   mount(list, { readOnly: true });
   await screen.findByText(request.name);
   expect(screen.queryByRole("link", { name: request.name })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Create connection" })).toBeNull();
   expect(screen.queryByText(/wamn connection/)).toBeNull();
 });
 
@@ -241,6 +238,7 @@ it.each(["basic", oauth])("hides unheld actions and commands for %s", async (aut
   mount(detail, { auth, readOnly: true });
   await screen.findByText("alex");
   expect(screen.queryByRole("link", { name: "Events" })).toBeNull();
+  expect(screen.queryByRole("link", { name: /^(Edit|Replace credential|Copy|Activate)$/ })).toBeNull();
   expect(screen.queryByRole("button", { name: /^(Test|Authorize|Deactivate)$/ })).toBeNull();
   expect(screen.queryByText(/wamn connection/)).toBeNull();
 });
@@ -249,4 +247,10 @@ it.each([list, detail, detail + "/events"])("keeps an admin of another environme
   const { reads } = mount(path.replace("dev/", "prod/"));
   await screen.findByRole("heading", { name: "No page here" });
   expect(reads).toEqual([]);
+});
+
+it("hides Activate without the route on a disabled connection", async () => {
+  mount(detail, { disabled: true, readOnly: true });
+  await screen.findByText("disabled");
+  expect(screen.queryByRole("link", { name: "Activate" })).toBeNull();
 });
