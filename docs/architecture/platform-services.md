@@ -548,6 +548,10 @@ It stays unready until it can confirm a commit.
 The reader confirms a commit to PostgreSQL only after JetStream acknowledges all its events and all earlier events.
 It continues to read while PostgreSQL processes feedback.
 A replacement resumes at the position that PostgreSQL confirmed. It needs no records from the prior reader.
+Each project has one reader, because PostgreSQL allows one active connection for each replication slot.
+If the node of the reader is lost, Kubernetes removes the reader 30 seconds after it marks the node as lost, and then starts a replacement.
+While the old connection holds the slot, PostgreSQL refuses the replacement, which tries again every ten seconds.
+PostgreSQL ends a connection that sends no reply after `wal_sender_timeout`. CloudNativePG sets it to 5 seconds.
 If PostgreSQL loses that position, the reader stays live but unready until [recovery](../operations/backup-and-recovery.md#recover-a-lost-cdc-slot).
 
 Only control can ask identity to sign or revoke a device login.

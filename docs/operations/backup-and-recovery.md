@@ -198,7 +198,9 @@ Do not use it to start recovery. The operator removes unwanted archives manually
 
 ## Restore the system database
 
-1. Block normal traffic. Stop control.
+1. Block normal traffic. Stop control of every org.
+   In each org namespace, write down the pod count of Deployment `c-<org>`. Then scale it to 0.
+   Wait until no control pod of any org is left. A second pod that still runs can write during the recovery.
    To stop Identity, delete the `identity` Deployment in `platform`. The deploy in step 4 creates it again.
    Do not scale it, because a changed replica count conflicts with the next Helm upgrade.
    Wait for the last Identity pod to stop. Record that time.
@@ -208,9 +210,8 @@ Do not use it to start recovery. The operator removes unwanted archives manually
 2. Verify the source archive and the last available WAL. Confirm that the lost Cluster no longer exists.
    Wait until Kubernetes removes its database Pods, persistent volume claims and volumes. The pooler Pods stay.
 3. Keep the original destination. Set the source and an unused output archive in the platform values.
-   Use only lowercase letters, digits and hyphens in the archive name. Do not use the capital `T` of a timestamp.
-   Deploy reports a wrong name only after the recovery started (`wamn-der5n.37`).
-   If this occurs, delete the new Cluster and its volumes before you deploy with a correct name.
+   Use only lowercase letters, digits, hyphens and periods in the archive name, and at most 56 characters.
+   Do not use the capital `T` of a timestamp. Deploy refuses a wrong name before it changes anything.
 
    ```yaml
    systemDatabase:
@@ -231,9 +232,11 @@ Do not use it to start recovery. The operator removes unwanted archives manually
    All open invitations expire. Users created after the recovery time need [new invitations](../architecture/data-access.md#actors).
 5. Check for database password changes after the recovery time. The restored passwords can differ from the Secrets.
    For each affected control login, run `wamn org create <org> --owner <email>` with the original owner email.
+   The command sets a new password only if the Secret does not fit the restored login. It also starts control again.
    For each affected environment worker, remove only the `password` entry from the `wamn-apply-db` Secret in the environment namespace.
    Then run `wamn env create --env env.yaml` with that environment's file.
-6. Make sure that Identity runs again. Restart control with operator access only. Sign in again.
+6. Make sure that Identity runs again. For each org whose control is still stopped, scale control to its earlier pod count.
+   Keep access limited to operators. Sign in again.
    Compare restored access with independent records. Disable users again if administrators disabled them after the recovery time.
    Review later role changes and revocations.
    Review [edge devices and connections](#credentials-after-recovery) that you revoked or removed after the recovery time.
@@ -245,7 +248,15 @@ Do not use it to start recovery. The operator removes unwanted archives manually
    Run `deploy/sql/restore-check-project.sql` on each listed project database.
    Compare `active` and `version` for each deployment. Keep traffic paused until they match.
    These values do not show the copy of user authority. Control repeats that copy every minute.
-   Read the control logs for `project authority reconciliation failed`. Keep traffic blocked until a full minute passes without this message.
+   To compare it, run the first query on the system database and the second query on each listed project database.
+
+   ```sql
+   SELECT principal_id, version FROM identity.project_authority_version WHERE org = 'acme' ORDER BY principal_id;
+   SELECT principal_id, version FROM platform.user_authority_version ORDER BY principal_id;
+   ```
+
+   Keep traffic blocked until each project database has every row of the first result with the same version.
+   If a row stays different, read the logs of every control pod for `project authority reconciliation failed`.
 8. Run `wamn platform status`. Make sure that project access is correct.
    After the checks pass and the 15-minute wait ends, reopen normal traffic.
 
@@ -279,9 +290,8 @@ Surviving project databases and NATS streams can contain later changes. Check th
    Defer project checks until the databases exist.
 5. Prepare the namespaces of each org and environment with Helm ownership. [Namespace commands](gcp.md#fresh-install-procedure)
    Then run `wamn org create <org> --owner <email>` for each restored organization with its original owner.
-   If the organization had an active project, this command fails after about 6 minutes (`wamn-der5n.38`).
-   The name of the failed Job starts with `wamn-org-invitation-`. The Job needs the project database, which does not exist yet.
-   Control runs at this point. Continue with step 6, and repeat the command in step 9 after the environment apply.
+   This command needs no project database. Control copies the access of the owner to each project database every minute.
+   Until a project database is back, control logs `project authority reconciliation failed` for it. This is expected.
 6. Complete the password and access checks in steps 5 and 6 of system recovery for the available resources.
 7. Run `wamn env create --env env.yaml` for each environment with its original configuration.
    The command installs the environment boundary and publishes the worker login before refresh.
@@ -317,15 +327,15 @@ All five nodes lost power at the same time while writes ran. The agent then dele
 | --- | --- |
 | Create the cluster with 5 nodes | 441 s |
 | Deploy the platform and restore the system database | 354 s |
-| Create the org (failed, `wamn-der5n.38`) | 363 s |
+| Create the org (failed, `wamn-der5n.38`, now fixed) | 363 s |
 | Create the environment (stops at the missing database) | 29 s |
 | Restore the project | 273 s |
 | Create the environment again, apply it and close the capture gap | 66 s |
-| Create the org again | 41 s |
+| Create the org again (not necessary after the fix) | 41 s |
 | Deploy the application | 20 s |
 
 The application answered 22 minutes 43 seconds after the cluster was ready, and 38 minutes 47 seconds after the loss.
-This time includes the failed org creation and 144 seconds for a wrong archive name.
+This time includes the failed org creation and 144 seconds for a wrong archive name. Both faults are fixed, but we did not measure the procedure again.
 The project database lost 60 seconds of writes (61 writes). The system database lost at most 107 seconds of writes (76 writes).
 The users, the project, the connection credential and all older writes were there. Old sessions were refused, and a new sign-in worked.
 A user whose access an administrator removed before the loss stayed without access.
