@@ -66,8 +66,12 @@ spec:
       # The separate postgres authentication database also uses this pool size.
       default_pool_size: {{ div 20 $pods | quote }}
       max_db_connections: {{ $cap | quote }}
-      # An idle backend for a different login still occupies a slot.
+      # An idle backend for a different login still counts toward the limit.
       server_idle_timeout: "5"
+      {{- if eq $family "control" }}
+      # Release the org lock if a control pod disappears between statements.
+      idle_transaction_timeout: "30"
+      {{- end }}
       {{- if ne $family "apply" }}
       max_prepared_statements: "200"
       {{- end }}

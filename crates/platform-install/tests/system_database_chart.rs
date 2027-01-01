@@ -107,7 +107,9 @@ fn system_instances_with_backup_and_recovery() -> anyhow::Result<()> {
             let caps: Vec<_> = ["control", "apply", "applyTransaction"]
                 .map(|family| defaults["postgres"]["pooler"][family]["maxDbConnections"].as_u64())
                 .into();
-            for pooler in poolers(values)? {
+            let rendered = poolers(values)?;
+            let mut timed_poolers = Vec::new();
+            for pooler in &rendered {
                 let spec = &pooler["spec"];
                 let pods = spec["instances"].as_u64().context("Pooler instances")?;
                 assert_eq!(pods, if replicated { 2 } else { 1 });
@@ -127,6 +129,11 @@ fn system_instances_with_backup_and_recovery() -> anyhow::Result<()> {
                     assert_eq!(strategy["type"], "Recreate");
                 }
                 let params = &spec["pgbouncer"]["parameters"];
+                if let Some(timeout) = params.get("idle_transaction_timeout") {
+                    assert_eq!(timeout, "30");
+                    let name = pooler["metadata"]["name"].as_str().context("Pooler name")?;
+                    timed_poolers.push(name);
+                }
                 let limit = |key: &str| -> anyhow::Result<u64> {
                     Ok(params[key].as_str().context("Pooler parameter")?.parse()?)
                 };
@@ -135,6 +142,10 @@ fn system_instances_with_backup_and_recovery() -> anyhow::Result<()> {
                 assert!(caps.contains(&Some(endpoint)));
                 total += endpoint;
             }
+            let name = cluster["metadata"]["name"]
+                .as_str()
+                .context("cluster name")?;
+            assert_eq!(timed_poolers, [format!("{name}-control")]);
             assert_eq!(Some(total), caps.iter().copied().sum());
             assert!(total <= 150);
         }
