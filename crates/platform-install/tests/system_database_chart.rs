@@ -81,6 +81,8 @@ fn system_instances_with_backup_and_recovery() -> anyhow::Result<()> {
             assert_eq!(lease["leaseDurationSeconds"], 6);
             assert_eq!(lease["renewDeadlineSeconds"], 4);
             assert_eq!(lease["retryPeriodSeconds"], 1);
+            let parameters = &spec["postgresql"]["parameters"];
+            assert_eq!(parameters["checkpoint_completion_target"], "0");
             assert_eq!(spec["enablePDB"], replicated);
             assert_eq!(spec["bootstrap"]["recovery"].is_object(), recovery);
             assert_eq!(spec["plugins"].is_array(), backup);
