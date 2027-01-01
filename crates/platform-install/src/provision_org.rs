@@ -3,6 +3,7 @@
 use anyhow::Context as _;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use std::fmt;
+use wamn_kubernetes::env_resources;
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_postgres::advisory_lock::wait_env_lock;
 use wamn_registry::{EnvName, OrgId};
@@ -97,13 +98,18 @@ async fn provision(
     secrets: &KubernetesApi,
 ) -> anyhow::Result<()> {
     crate::platform_database::lock_org_login(connection, org).await?;
-    let login = create_org_control_login(connection, org).await?;
-    wamn_kubernetes::env_resources::publish_login(
+    let published =
+        env_resources::control_verifier_digest(secrets, org.as_str(), CONTROL_SECRET).await?;
+    let Some((login, digest)) = ensure_org(connection, org, published.as_deref()).await? else {
+        return Ok(());
+    };
+    env_resources::publish_login(
         secrets,
         org.as_str(),
         CONTROL_SECRET,
         login.login.as_str(),
         &login.password,
+        &digest,
     )
     .await
     .with_context(|| {
@@ -112,6 +118,20 @@ async fn provision(
              Run `wamn org create {org} --owner <email>` again with the same owner email."
         )
     })
+}
+
+async fn verifier_digest(
+    connection: &mut sqlx::PgConnection,
+    login: &LoginName,
+) -> anyhow::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT encode(sha256(convert_to(rolpassword, 'UTF8')), 'hex')
+         FROM pg_catalog.pg_authid WHERE rolname = $1 AND rolcanlogin AND rolpassword IS NOT NULL",
+    )
+    .bind(login.as_str())
+    .fetch_optional(connection)
+    .await
+    .context("read the control login verifier digest")
 }
 
 /// An org control login and its password.
@@ -135,6 +155,17 @@ pub async fn create_org_control_login(
     connection: &mut sqlx::PgConnection,
     org: &OrgId,
 ) -> anyhow::Result<OrgLogin> {
+    ensure_org(connection, org, None)
+        .await?
+        .map(|(login, _)| login)
+        .context("expected a new control login password")
+}
+
+async fn ensure_org(
+    connection: &mut sqlx::PgConnection,
+    org: &OrgId,
+    published: Option<&str>,
+) -> anyhow::Result<Option<(OrgLogin, String)>> {
     let login = sqlx::query_scalar::<_, String>("SELECT registry.control_login($1)")
         .bind(org.as_str())
         .fetch_one(&mut *connection)
@@ -143,16 +174,29 @@ pub async fn create_org_control_login(
         .parse::<LoginName>()?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(connection).await?;
-    let password = login_password()?;
-    // The Poolers limit total connections, so the login has no individual limit.
-    write_login(&mut tx, &login, &password, wamn_role::CONTROL_ROLE, -1).await?;
+    // Rewriting even the same password would change the SCRAM salt for PgBouncer.
+    let reuse = match published {
+        Some(digest) => verifier_digest(&mut tx, &login).await?.as_deref() == Some(digest),
+        None => false,
+    };
+    let publication = if reuse {
+        None
+    } else {
+        let password = login_password()?;
+        // The Poolers limit total connections, so the login has no individual limit.
+        write_login(&mut tx, &login, &password, wamn_role::CONTROL_ROLE, -1).await?;
+        let digest = verifier_digest(&mut tx, &login)
+            .await?
+            .context("the new control login has no password verifier")?;
+        Some((OrgLogin { login, password }, digest))
+    };
     sqlx::query("INSERT INTO registry.org (id) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(org.as_str())
         .execute(&mut *tx)
         .await
         .context("record the org in registry.org")?;
     tx.commit().await.context("commit org provisioning")?;
-    Ok(OrgLogin { login, password })
+    Ok(publication)
 }
 
 /// Credentials for an environment's system database worker.

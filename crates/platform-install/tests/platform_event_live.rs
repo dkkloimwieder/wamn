@@ -223,3 +223,87 @@ async fn org_provisioning_journals_success_and_early_failure() -> anyhow::Result
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn org_provisioning_reuses_the_login_until_its_verifier_changes() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::{Method, Response, body::Bytes, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use serde_json::{Value, json};
+    use wamn_kubernetes_client::client::{KubernetesApi, secret_entry};
+    use wamn_platform_install::provision_org::provision_org;
+
+    let postgres = start_postgres().await?;
+    let url = wamn_test_infrastructure::identity::system(&postgres).await;
+    let mut observer = database::observer(&postgres, SYSTEM_DATABASE).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let config = kube::Config::new(format!("http://{}", listener.local_addr()?).parse()?);
+    let api = KubernetesApi::from_config(config)?;
+    let (send, mut publications) = tokio::sync::mpsc::unbounded_channel();
+    let mut server = tokio::task::JoinSet::<anyhow::Result<()>>::new();
+    server.spawn(async move {
+        let metadata = std::sync::Mutex::new(json!({"name": "fixture"}));
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let fixture = service_fn(|request: hyper::Request<hyper::body::Incoming>| async {
+                anyhow::ensure!(request.method() == Method::PATCH);
+                let body = request.into_body().collect().await?.to_bytes();
+                let mut patch: Value = serde_json::from_slice(&body)?;
+                let mut stored = metadata.lock().unwrap();
+                if let Some(annotations) = patch.pointer_mut("/metadata/annotations") {
+                    stored["annotations"] = annotations.take();
+                }
+                if patch.get("data").is_some() {
+                    send.send(patch)
+                        .map_err(|_| anyhow::anyhow!("test ended"))?;
+                }
+                let response = json!({"apiVersion":"v1","kind":"Secret","metadata": &*stored});
+                Ok::<_, anyhow::Error>(
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(response.to_string())))?,
+                )
+            });
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), fixture)
+                .await?;
+        }
+    });
+
+    let org = "repeat-org".parse()?;
+    provision_org(url.as_str(), &org, Ok(api.clone())).await?;
+    let published_login = |patch| {
+        serde_json::from_value(patch).map_err(|_| anyhow::anyhow!("invalid control Secret patch"))
+    };
+    let first = published_login(publications.try_recv()?)?;
+    let login = std::str::from_utf8(secret_entry(&first, "username")?)?;
+    let verifier = "SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = $1";
+    let original: String = sqlx::query_scalar(verifier)
+        .bind(login)
+        .fetch_one(&mut observer)
+        .await?;
+
+    provision_org(url.as_str(), &org, Ok(api.clone())).await?;
+    assert!(publications.is_empty());
+    let repeated: String = sqlx::query_scalar(verifier)
+        .bind(login)
+        .fetch_one(&mut observer)
+        .await?;
+    assert!(original == repeated);
+
+    let mut admin = wamn_postgres::connect(url.as_str()).await?;
+    create_org_control_login(&mut admin, &org).await?;
+    provision_org(url.as_str(), &org, Ok(api)).await?;
+    let restored = published_login(publications.try_recv()?)?;
+    assert!(secret_entry(&restored, "username")? == login.as_bytes());
+    let password = std::str::from_utf8(secret_entry(&restored, "password")?)?;
+    assert!(password.as_bytes() != secret_entry(&first, "password")?);
+    let control = postgres.database_url(SYSTEM_DATABASE, login, password)?;
+    wamn_postgres::connect(control.as_str())
+        .await
+        .context("connect with the replacement control login")?;
+    Ok(())
+}
