@@ -127,8 +127,7 @@ async fn handle(
     started_at: i64,
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
-    // SQLx flushes pending transaction rollbacks before returning a session to the pool.
-    let mut database = match inner.pool.acquire().await {
+    let mut connection = match crate::RequestConnection::acquire(&inner.pool).await {
         Ok(database) => database,
         Err(sqlx::Error::PoolTimedOut) => {
             let limit = inner.pool.options().get_acquire_timeout();
@@ -136,9 +135,25 @@ async fn handle(
         }
         Err(_) => return unavailable!("acquire password database connection failed"),
     };
+    let reply = handle_request(inner, state, request, started_at, event, &mut connection).await;
+    if !reply.status().is_server_error() {
+        connection.release();
+    }
+    reply
+}
+
+async fn handle_request(
+    inner: &Inner,
+    state: &State,
+    request: Request<Incoming>,
+    started_at: i64,
+    event: &mut Event,
+    connection: &mut crate::RequestConnection,
+) -> Response<Full<Bytes>> {
+    let database = connection.as_mut();
     if let Some(reply) = admission_reply(
         &password_requests::admit(
-            &mut Issuer(&mut database),
+            &mut Issuer(database),
             &inner.issuer,
             Attempt::Source(event.client_ip()),
         )
@@ -173,12 +188,12 @@ async fn handle(
             let password = match Password::new(request.password) {
                 Ok(value) => value,
                 Err(error) => {
-                    return enrollment_refusal(&mut database, &principal, &error, event).await;
+                    return enrollment_refusal(database, &principal, &error, event).await;
                 }
             };
             if let Some(reply) = admission_reply(
                 &password_requests::admit(
-                    &mut Issuer(&mut database),
+                    &mut Issuer(database),
                     &inner.issuer,
                     Attempt::Enrollment(&principal),
                 )
@@ -187,12 +202,12 @@ async fn handle(
             ) {
                 return reply;
             }
-            match Issuer(&mut database)
+            match Issuer(database)
                 .enroll(&state.work, &principal, &secret, password, event)
                 .await
             {
                 Ok(()) => response(StatusCode::NO_CONTENT, "application/json", Vec::new()),
-                Err(error) => enrollment_refusal(&mut database, &principal, &error, event).await,
+                Err(error) => enrollment_refusal(database, &principal, &error, event).await,
             }
         }
         wire::PASSWORD_SESSION_PATH => {
@@ -217,7 +232,7 @@ async fn handle(
             };
             if let Some(reply) = admission_reply(
                 &password_requests::admit(
-                    &mut Issuer(&mut database),
+                    &mut Issuer(database),
                     &inner.issuer,
                     Attempt::Login(&email),
                 )
@@ -234,7 +249,7 @@ async fn handle(
                 envelope: &inner.envelope,
             };
             match session_exchange::login(
-                &mut Issuer(&mut database),
+                &mut Issuer(database),
                 exchange,
                 &state.work,
                 &email,
@@ -274,7 +289,7 @@ async fn handle(
                 event.outcome = Some(Outcome::EmailInvalid);
                 return invalid();
             };
-            let mut store = Issuer(&mut database);
+            let mut store = Issuer(database);
             if let Some(reply) = admission_reply(
                 &password_requests::admit(&mut store, &inner.issuer, Attempt::Recovery(&email))
                     .await,
@@ -303,17 +318,17 @@ async fn handle(
                     return response(StatusCode::OK, "application/json", serde_json::to_vec(&serde_json::json!({"status":"password_reset", "notification": if notified { "accepted_for_delivery" } else { "unavailable" }})).expect("fixed response"));
                 }
             };
+            let mut delivery = connection.take_for_delivery();
             let completed = password_requests::pad_recovery(async {
-                match password_requests::recover(&mut Issuer(&mut database), &email, &org, event)
-                    .await
-                {
+                let database = delivery.as_mut();
+                match password_requests::recover(&mut Issuer(database), &email, &org, event).await {
                     Ok(token) => {
                         let accepted = state
                             .mail
                             .reset(&org, &email, token.secret(), token.expires_at())
                             .await
                             .is_ok();
-                        authentication_event::finish_delivery(database, token, accepted, event)
+                        authentication_event::finish_delivery(delivery, token, accepted, event)
                             .await;
                     }
                     Err(error) => {
@@ -349,14 +364,8 @@ async fn handle(
                 wire::PASSWORD_LOGOUT_PATH => RenewalAction::Logout,
                 _ => RenewalAction::LogoutAll,
             };
-            match session_exchange::renewal(
-                &mut Issuer(&mut database),
-                exchange,
-                action,
-                &secret,
-                event,
-            )
-            .await
+            match session_exchange::renewal(&mut Issuer(database), exchange, action, &secret, event)
+                .await
             {
                 Ok(Some(session)) => renewable_response(&session),
                 Ok(None) => logged_out(),

@@ -50,8 +50,12 @@ pub(super) async fn append(
         if let Some(connection) = connection {
             return event.append_standalone(connection, outcome).await;
         }
-        let mut connection = inner.pool.acquire().await?;
-        event.append_standalone(&mut connection, outcome).await
+        let mut connection = crate::RequestConnection::acquire(&inner.pool).await?;
+        event
+            .append_standalone(connection.as_mut(), outcome)
+            .await?;
+        connection.release();
+        Ok(())
     })
     .await;
     if matches!(result, Ok(Ok(()))) {
