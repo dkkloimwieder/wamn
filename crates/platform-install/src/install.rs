@@ -432,6 +432,30 @@ fn recovery_requires_a_distinct_archive() {
 
 #[test]
 #[ignore = "requires: bin:helm"]
+fn first_infrastructure_pass_checks_the_destination_archive() -> anyhow::Result<()> {
+    let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/infrastructure");
+    let metadata = read_values(&chart.join("Chart.yaml"))?;
+    let mut entry = json!({
+        "chart":chart, "version":metadata["version"], "name":"wamn-infrastructure",
+        "namespace":PLATFORM, "values":crate::platform_install::infrastructure_values(&[], false)
+    });
+    let limit = 63 - "-backup".len();
+    let database = &mut entry["values"]["systemDatabase"];
+    database["recovery"] = json!({"archive":"Original"});
+    database["archive"] = "a".repeat(limit).into();
+    let render = |entry: &Value| {
+        wamn_test_infrastructure::helm::template(entry, &["templates/network-policies.yaml"])
+    };
+    render(&entry)?;
+    for invalid in ["Capital".to_owned(), "a".repeat(limit + 1)] {
+        entry["values"]["systemDatabase"]["archive"] = invalid.into();
+        assert!(render(&entry).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
 fn system_backup_schedule_follows_the_archive() -> anyhow::Result<()> {
     let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/infrastructure");
     let metadata = read_values(&chart.join("Chart.yaml"))?;
