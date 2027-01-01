@@ -160,18 +160,18 @@ fn console_bundle_preserves_the_source_and_control_image() -> anyhow::Result<()>
     Ok(())
 }
 
-fn deploy_steps(platform_installed: bool) -> &'static [&'static str] {
+fn deploy_arguments(platform_installed: bool) -> &'static [&'static str] {
     if platform_installed {
-        &["logs"]
+        &["--only", "logs"]
     } else {
-        // Deploying the platform also installs the collector.
-        &["infrastructure", "platform"]
+        // One full deploy, as on a real cluster. It also installs the collector.
+        &["--system-database", "new"]
     }
 }
 
 #[test]
 fn installed_platform_still_deploys_logs() {
-    assert!(deploy_steps(true).contains(&"logs"));
+    assert!(deploy_arguments(true).contains(&"logs"));
 }
 
 /// Create or reuse the cluster and platform, then write the outputs file.
@@ -346,26 +346,18 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         && system.is_some_and(|cluster| {
             cluster.data["spec"]["instances"] == args.system_database_instances
         });
-    for &chart in deploy_steps(platform_installed) {
-        let mut command = tokio::process::Command::new(&wamn);
-        command
-            .current_dir(root)
-            .args(["platform", "deploy"])
-            .arg(&platform_values_file)
-            .arg("--chart")
-            .arg(&bundle)
-            .args(["--only", chart])
-            .env("KUBECONFIG", &kubeconfig)
-            .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
-        let infrastructure = chart == "infrastructure";
-        if infrastructure {
-            command.args(["--system-database", "new"]);
-        }
-        process::execute(&mut command).await?;
-        if infrastructure {
-            ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
-        }
-    }
+    ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
+    let mut command = tokio::process::Command::new(&wamn);
+    command
+        .current_dir(root)
+        .args(["platform", "deploy"])
+        .arg(&platform_values_file)
+        .arg("--chart")
+        .arg(&bundle)
+        .args(deploy_arguments(platform_installed))
+        .env("KUBECONFIG", &kubeconfig)
+        .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
+    process::execute(&mut command).await?;
     check_startup(&client, &clusters, args.system_database_instances).await?;
     let observer_password = create_observer(&client).await?;
     let observer_password_file = private.join("observer-password");
