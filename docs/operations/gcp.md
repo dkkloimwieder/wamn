@@ -353,6 +353,8 @@ The teardown keeps these project resources. Set them up once.
 - The Cloud DNS zone `wamn-dev` and its records.
 - The private Cloud DNS zones `wamn-kms`, `wamn-registry` and `wamn-storage` on network `wamn`.
 - The global address, Certificate Manager certificate and map `wamn-edge`, and DNS authorization `wamn-dev`.
+- For org `dkk`: the Certificate Manager certificate, map entry and DNS authorization `org-dkk`, the CNAME `_acme-challenge.dkk.wamn.dev.` and the A records `dkk.wamn.dev.` and `mgmt.dkk.wamn.dev.`.
+- The Cloud KMS keys `platform` and `dkk--prod` in key ring `wamn`, with their grants. The deploy commands created them on 2027-01-01.
 - The registry grants for org and environment namespaces and the web bucket grants for the agent (owner inputs 4 and 9).
 - The Google Sheets API `sheets.googleapis.com`, the BigQuery API `bigquery.googleapis.com` and the BigQuery dataset `wamn_test` in location `US`.
 - The Google service account `wamn-sheets-test`. It has `roles/bigquery.jobUser` on the project and `roles/bigquery.dataEditor` on the dataset `wamn_test`.
@@ -1018,6 +1020,9 @@ The run 14 PostgreSQL parameters were then set by hand on the database cluster o
 These cleanup items are pending. The agent left the resources in place.
 
 - Firewall rule `wamn-edge-health-check`.
+- The images and charts of the GKE check under `us-central1-docker.pkg.dev/wamn-dev/wamn/gcp-proof`.
+- The platform UI of the GKE check in `gs://wamn-dev-web/platform-ui/sha256-0fd674f1936e8bbb4f8d68364727b7364f299d3a5a4381b7be61052d9ed6ce67/`.
+- The two deleted backup buckets of the GKE check. Cloud Storage keeps them recoverable until 2027-01-31.
 - Network `default` and its SSH and RDP firewall rules.
 - The unused Google service account `wamn-otel` and its `roles/iam.workloadIdentityUser` binding for `wamn-dev.svc.id.goog[platform/otel-collector]`.
   The account's `roles/storage.objectCreator` and `roles/storage.legacyBucketReader` bindings on `gs://wamn-dev-otel` are also unused.
