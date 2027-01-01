@@ -1443,6 +1443,9 @@ impl ControlRoutes<'_> {
         target: Admission<'_>,
     ) -> Result<sqlx::Transaction<'c, sqlx::Postgres>, Refusal> {
         let mut transaction = writer.begin().await.map_err(anyhow::Error::from)?;
+        crate::control_sql::lock_org_authority(&mut transaction, self.org)
+            .await
+            .map_err(anyhow::Error::from)?;
         wamn_postgres::bind_transaction_identity(
             &mut transaction,
             caller,

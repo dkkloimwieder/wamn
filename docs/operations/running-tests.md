@@ -314,6 +314,7 @@ Use the file name without `.rs` from `tests/journey-tests/tests` as `<name>`.
 `journey-cluster --system-database-instances <n>` defaults to one instance.
 The chart accepts one or at least three. Changing the count redeploys the platform.
 Setup waits for the requested number of ready system database instances.
+With three or more instances, setup also runs two pods each of the CloudNativePG operator, the barman-cloud plugin and the control of each org.
 Each run replaces the key of the local object store. Before you run the command again on the same cluster, wait until the first system backup is complete.
 If you do not wait, that backup fails, and CloudNativePG starts the next one only at the next scheduled time.
 Run `system_failover` alone on a fresh cluster with three instances. Only `smoke` may run before it.

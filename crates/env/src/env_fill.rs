@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 use wamn_authentication::administration::{AppTarget, read_project_authority};
 use wamn_identity::identity::app;
-use wamn_identity::identity::org::{lock_membership, lock_org_memberships};
+use wamn_identity::identity::org::lock_membership;
 use wamn_identity_protocol::PrincipalId;
 
 /// Reconcile member rows in one project environment from current system authority.
@@ -23,7 +23,6 @@ pub async fn fill(
             .collect();
 
     let mut system = system.begin().await?;
-    lock_org_memberships(&mut system, target.org).await?;
     principals.extend(
         sqlx::query_scalar::<_, Uuid>(
             "SELECT principal_id FROM identity.project_authority_version WHERE org=$1",

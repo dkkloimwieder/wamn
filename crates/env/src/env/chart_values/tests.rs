@@ -1216,7 +1216,7 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
                 },
                 node_roles,
             )?;
-            let objects = template_chart("project", &release, &namespace, &values)?;
+            let mut objects = template_chart("project", &release, &namespace, &values)?;
             let cluster = objects
                 .iter()
                 .find(|object| object["kind"] == "Cluster")
@@ -1226,6 +1226,29 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
                 cluster["spec"]["affinity"]["enablePodAntiAffinity"].as_bool(),
                 (instances > 1).then_some(true)
             );
+            let reader_name = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
+            let reader = objects
+                .iter_mut()
+                .find(|object| {
+                    object["kind"] == "Deployment" && object["metadata"]["name"] == reader_name
+                })
+                .expect("reader Deployment");
+            // Remove only the expected tolerations so every other placement is still checked.
+            let tolerations = reader["spec"]["template"]["spec"]
+                .as_object_mut()
+                .unwrap()
+                .remove("tolerations")
+                .unwrap();
+            let tolerations = tolerations.as_array().unwrap();
+            assert_eq!(tolerations.len(), 2);
+            for reason in ["unreachable", "not-ready"] {
+                assert!(tolerations.contains(&json!({
+                    "key": format!("node.kubernetes.io/{reason}"),
+                    "operator": "Exists",
+                    "effect": "NoExecute",
+                    "tolerationSeconds": 30,
+                })));
+            }
             let expected = if node_roles {
                 role_placement("Cluster", "database")
             } else {
@@ -1386,6 +1409,21 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
             .any(|port| port["name"] == liveness["port"])
     );
     assert_eq!(deployment["spec"]["replicas"], 1);
+    assert_eq!(deployment["spec"]["strategy"]["type"], "Recreate");
+    let tolerations = deployment["spec"]["template"]["spec"]["tolerations"]
+        .as_array()
+        .expect("reader tolerations");
+    for key in [
+        "node.kubernetes.io/unreachable",
+        "node.kubernetes.io/not-ready",
+    ] {
+        assert!(tolerations.iter().any(|t| {
+            t["key"] == key
+                && t["operator"] == "Exists"
+                && t["effect"] == "NoExecute"
+                && t["tolerationSeconds"] == 30
+        }));
+    }
     values["cdcReader"]["pause"] = true.into();
     let paused = template_chart("project", &release, &namespace, &values)?;
     let reader = paused

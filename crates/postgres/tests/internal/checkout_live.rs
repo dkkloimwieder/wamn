@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use sqlx::PgConnection;
 use wamn_identity_protocol::AuthorityClass;
-use wamn_test_infrastructure::containers::start_postgres;
+use wamn_test_infrastructure::containers::{relay, start_postgres};
 use wamn_test_infrastructure::database;
 
 use crate::WamnPostgres;
@@ -15,6 +15,30 @@ use crate::pool::{CredentialProvider, Object, ResolvedCredential};
 mod pool_checkout;
 
 use pool_checkout::{STATEMENT_TIMEOUT_MS, build_test_pool, terminate_idle_backend};
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn one_acquire_recovers_when_both_idle_connections_stop_replying() -> anyhow::Result<()> {
+    let postgres = start_postgres().await?;
+    let mut url = url::Url::parse(postgres.admin_url())?;
+    let online = relay(&mut url).await;
+    let pool = crate::pool(url.as_str(), 2).await?;
+    let mut first = pool.acquire().await?;
+    let mut second = pool.acquire().await?;
+    first.return_to_pool().await;
+    second.return_to_pool().await;
+    assert_eq!(pool.num_idle(), 2);
+
+    online.send(false)?;
+    online.send(true)?;
+    // The ping limit is one second. The acquire timeout is five.
+    let mut connection = tokio::time::timeout(Duration::from_secs(3), pool.acquire()).await??;
+    let answer: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *connection)
+        .await?;
+    assert_eq!(answer, 1);
+    Ok(())
+}
 
 #[tokio::test]
 #[ignore = "requires: docker"]

@@ -1,4 +1,10 @@
 provider: gcp
+cloudnative-pg:
+  replicaCount: 2
+plugin-barman-cloud:
+  replicaCount: 2
+control:
+  replicas: 2
 platformDomain: wamn.dev
 registry: us-central1-docker.pkg.dev/wamn-dev/wamn
 # Set objectStore.egress to replace the GCS defaults for restricted APIs and GKE metadata.

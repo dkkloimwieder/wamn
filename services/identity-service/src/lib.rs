@@ -11,6 +11,8 @@ use sqlx::Connection as _;
 use sqlx::PgConnection as Client;
 mod authentication_event;
 pub mod cli;
+#[cfg(test)]
+mod database_recovery;
 pub mod mail;
 mod nats;
 mod password;
@@ -46,6 +48,7 @@ use wamn_identity::identity::session_keys::{
 };
 use wamn_identity::session_exchange::DEFAULT_KEY_ROTATION;
 use wamn_identity_protocol::issuer::JWKS_PATH;
+use wamn_identity_protocol::keys::SessionJwks;
 use wamn_identity_protocol::nats::{REFRESH_ACCOUNT_PATH, REVOKE_DEVICE_PATH, SIGN_DEVICE_PATH};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::platform_domain::PlatformDomain;
@@ -152,7 +155,44 @@ struct Inner {
     event_permits: Arc<Semaphore>,
     pool: sqlx::PgPool,
     envelope: wamn_envelope::encryption::Envelope,
-    database: Mutex<Database>,
+    database: Mutex<Option<Database>>,
+}
+
+// Cancellation must release the pool permit without waiting for another server reply.
+struct RequestConnection(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+
+impl RequestConnection {
+    async fn acquire(pool: &sqlx::PgPool) -> Result<Self, sqlx::Error> {
+        Ok(Self(Some(pool.acquire().await?)))
+    }
+
+    fn take_for_delivery(&mut self) -> Self {
+        Self(self.0.take())
+    }
+
+    fn release(mut self) {
+        if let Some(mut connection) = self.0.take() {
+            // SQLx also pings on return, outside the acquire timeout.
+            let returning = connection.return_to_pool();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(IO_TIMEOUT, returning).await;
+            });
+        }
+    }
+}
+
+impl AsMut<Client> for RequestConnection {
+    fn as_mut(&mut self) -> &mut Client {
+        self.0.as_deref_mut().expect("request owns a connection")
+    }
+}
+
+impl Drop for RequestConnection {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            drop(connection.detach());
+        }
+    }
 }
 
 pub(crate) struct Database {
@@ -209,19 +249,28 @@ impl Inner {
         .map_err(|_| IdentityServiceError::new("signing key rotation timed out"))?
     }
 
-    async fn database(
-        &self,
-    ) -> Result<tokio::sync::MutexGuard<'_, Database>, IdentityServiceError> {
-        let mut database = self.database.lock().await;
-        self.reopen(&mut database).await?;
-        Ok(database)
-    }
-
-    async fn reopen(&self, database: &mut Database) -> Result<(), IdentityServiceError> {
-        if database.client.ping().await.is_err() {
-            *database = connect_database(&self.connection).await?;
-        }
-        Ok(())
+    /// Read the public keys. The connection stays out of its place until the read succeeds.
+    async fn read_jwks(&self) -> Result<SessionJwks, ()> {
+        let mut stored = self.database.lock().await;
+        let mut database = if let Some(mut database) = stored.take()
+            && database
+                .client
+                .ping()
+                .await
+                .inspect_err(|error| tracing::warn!(%error, "identity database ping failed"))
+                .is_ok()
+        {
+            database
+        } else {
+            connect_database(&self.connection)
+                .await
+                .map_err(|error| tracing::warn!(%error))?
+        };
+        let keys = session_jwks(&mut database.client, &self.issuer)
+            .await
+            .map_err(|error| tracing::warn!(%error, "read public signing keys failed"))?;
+        *stored = Some(database);
+        Ok(keys)
     }
 }
 
@@ -273,7 +322,7 @@ impl IdentityService {
             request_permits: Arc::new(Semaphore::new(REQUEST_LIMIT as usize)),
             event_permits: Arc::new(Semaphore::new(authentication_event::PENDING_APPENDS)),
             pool,
-            database: Mutex::new(database),
+            database: Mutex::new(Some(database)),
         });
         if inner.nats.is_some() {
             tokio::spawn(nats::refresh_accounts(Arc::downgrade(&inner)));
@@ -387,54 +436,36 @@ impl IdentityService {
         {
             response(StatusCode::NOT_FOUND, "text/plain", b"not found\n".to_vec())
         } else {
-            let open_failed = |error: IdentityServiceError| tracing::warn!(%error);
-            let read_failed = |error| tracing::warn!(%error, "read public signing keys failed");
+            let read = tokio::time::timeout(IO_TIMEOUT, self.inner.read_jwks());
             match request.uri().path() {
-                "/readyz" => match tokio::time::timeout(IO_TIMEOUT, async {
-                    let mut database = self.inner.database().await.map_err(open_failed)?;
-                    session_jwks(&mut database.client, &self.inner.issuer)
-                        .await
-                        .map_err(read_failed)
-                })
-                .await
-                {
+                "/readyz" => match read.await {
                     Ok(Ok(_)) => response(StatusCode::OK, "text/plain", b"ok\n".to_vec()),
                     Ok(Err(())) => unavailable(),
                     Err(_) => unavailable!(limit = ?IO_TIMEOUT, "readiness timed out"),
                 },
-                JWKS_PATH => {
-                    match tokio::time::timeout(IO_TIMEOUT, async {
-                        let mut database = self.inner.database().await.map_err(open_failed)?;
-                        session_jwks(&mut database.client, &self.inner.issuer)
-                            .await
-                            .map_err(read_failed)
-                    })
-                    .await
-                    {
-                        Ok(Ok(keys)) => match serde_json::to_vec(&keys) {
-                            Ok(bytes) => {
-                                let mut response =
-                                    response(StatusCode::OK, "application/json", bytes);
-                                response.headers_mut().insert(
-                                    "cache-control",
-                                    format!(
-                                        "public, max-age={}",
-                                        wamn_identity::identity::session_keys::JWKS_CACHE_SECONDS
-                                    )
-                                    .parse()
-                                    .expect("constant cache policy"),
-                                );
-                                response
-                                    .headers_mut()
-                                    .insert("age", "0".parse().expect("constant origin age"));
-                                response
-                            }
-                            Err(error) => unavailable!(%error, "encode JWKS failed"),
-                        },
-                        Ok(Err(())) => unavailable(),
-                        Err(_) => unavailable!(limit = ?IO_TIMEOUT, "read JWKS timed out"),
-                    }
-                }
+                JWKS_PATH => match read.await {
+                    Ok(Ok(keys)) => match serde_json::to_vec(&keys) {
+                        Ok(bytes) => {
+                            let mut response = response(StatusCode::OK, "application/json", bytes);
+                            response.headers_mut().insert(
+                                "cache-control",
+                                format!(
+                                    "public, max-age={}",
+                                    wamn_identity::identity::session_keys::JWKS_CACHE_SECONDS
+                                )
+                                .parse()
+                                .expect("constant cache policy"),
+                            );
+                            response
+                                .headers_mut()
+                                .insert("age", "0".parse().expect("constant origin age"));
+                            response
+                        }
+                        Err(error) => unavailable!(%error, "encode JWKS failed"),
+                    },
+                    Ok(Err(())) => unavailable(),
+                    Err(_) => unavailable!(limit = ?IO_TIMEOUT, "read JWKS timed out"),
+                },
                 _ => response(StatusCode::NOT_FOUND, "text/plain", b"not found\n".to_vec()),
             }
         };

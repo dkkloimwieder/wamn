@@ -36,6 +36,8 @@ The system database uses `systemDatabase.backup.cadence` and `systemDatabase.bac
 The defaults are `0 0 2 * * *` and `14d`.
 Platform deploy supplies the resolved bucket in `systemDatabase.bucket` to the infrastructure chart.
 The ScheduledBackup name is `<archive>-backup`. The first archive name is the Cluster name.
+Use a lowercase RFC 1123 subdomain of at most 56 characters for `systemDatabase.archive`.
+CloudNativePG uses the schedule name as a label value, which permits 63 characters.
 Each new archive starts an immediate backup. Helm removes the schedule when you disable backups.
 For recovery, use the [system database restore procedure](../../../docs/operations/backup-and-recovery.md#restore-the-system-database).
 
@@ -46,6 +48,10 @@ Only provider `gcp` adds the `gcp` JSON entry to `wamn-org-inputs`.
 Set `gcp.projectId` and `gcp.projectNumber` together. The number must be a string that matches `^[1-9][0-9]*$`.
 The entry contains `projectId`, `projectNumber` and `region`. The chart derives the region from `gcp.zone` with the same helper as the collector.
 Use a [gcloud login with access to keys and buckets](../../../docs/operations/gcp.md#operator-permissions).
+
+Set `cloudnative-pg.replicaCount`, `plugin-barman-cloud.replicaCount` and `control.replicas` in the platform values file.
+Each defaults to one pod. The GCP values select two. Pods prefer separate nodes but can share one.
+The platform passes `control.replicas` to each org through `controlReplicas` in `wamn-org-inputs`.
 
 Set `nodeRoles: true` to run project database instances and environment hosts on the nodes of their role.
 The chart then writes `nodeRoles` to `wamn-org-inputs`. The default `false` writes nothing and keeps the default placement. [Node roles](../../../docs/operations/deployment.md#node-roles)

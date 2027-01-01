@@ -211,6 +211,12 @@ pub fn org_values(
             },
         },
     });
+    if inputs.get("controlReplicas").is_some() {
+        let replicas: NonZeroU32 = field(inputs, "controlReplicas")?
+            .parse()
+            .context("decode controlReplicas from wamn-org-inputs")?;
+        values["control"]["replicas"] = replicas.get().into();
+    }
     // The platform chart writes nodeRoles only when it is on.
     if inputs.get("nodeRoles").is_some_and(|value| value == "true") {
         values["control"]["configuration"]["node_roles"] = true.into();

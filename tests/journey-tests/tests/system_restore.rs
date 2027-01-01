@@ -16,6 +16,9 @@ use common::{
     request::{until, wamn},
 };
 use hyper::StatusCode;
+use k8s_openapi::api::{apps::v1::Deployment, core::v1::Pod};
+use kube::Api;
+use kube::api::{DeleteParams, ListParams};
 use serde_json::json;
 use wamn_registry::name;
 
@@ -51,10 +54,14 @@ common::journey! {
         };
         // The recovery procedure stops control first and starts it again after the deploy.
         let control = name::control_resource(&org.name);
-        let scale_control = async |replicas| {
-            common::scale_deployment(&cluster.client, org.name.as_str(), &control, replicas, COMMAND_DEADLINE).await
-        };
-        scale_control(0).await?;
+        let deployments = Api::<Deployment>::namespaced(cluster.client.clone(), org.name.as_str());
+        let pods = Api::<Pod>::namespaced(cluster.client.clone(), org.name.as_str());
+        let selector = ListParams::default().labels(&format!("app.kubernetes.io/name={control}"));
+        deployments.delete(&control, &DeleteParams::foreground()).await?;
+        until(COMMAND_DEADLINE, "control Deployment and pod deletion", async || {
+            Ok((deployments.get_metadata_opt(&control).await?.is_none()
+                && pods.list_metadata(&selector).await?.items.is_empty()).then_some(()))
+        }).await?;
         wait_archived(cluster.observe_system().await?).await?;
         lose_database(cluster, PLATFORM, SYSTEM_CLUSTER).await?;
         refused_output(deploy()).await?;
@@ -66,7 +73,8 @@ common::journey! {
             common::run(command).await.map(drop)
         };
         recover().await?;
-        scale_control(1).await?;
+        let (command, _) = cluster.org_create_command(&org.name);
+        common::run(command).await?;
         ensure!(org.renewal_status().await? == StatusCode::UNAUTHORIZED, "restored session still renews");
         org.sign_in(&email, &password).await?;
         require_access(env).await?;

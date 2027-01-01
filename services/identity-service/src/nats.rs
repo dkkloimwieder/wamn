@@ -435,10 +435,19 @@ async fn refresh_pending(inner: &Inner, state: &State) -> Result<(), nats::Error
             .map_err(|source| nats::Error::new("connect for NATS limit refresh", source))
     };
     let pending = {
-        let mut db = inner.pool.acquire().await.map_err(|source| {
-            nats::Error::new("acquire connection for NATS refresh scan", source)
-        })?;
-        key_store::accounts_to_refresh(&mut db, &inner.issuer, &state.authority).await?
+        let mut db = crate::RequestConnection::acquire(&inner.pool)
+            .await
+            .map_err(|source| {
+                nats::Error::new("acquire connection for NATS refresh scan", source)
+            })?;
+        let accounts = tokio::time::timeout(
+            IO_TIMEOUT,
+            key_store::accounts_to_refresh(db.as_mut(), &inner.issuer, &state.authority),
+        )
+        .await
+        .map_err(|source| nats::Error::new("NATS refresh scan timed out", source))??;
+        db.release();
+        accounts
     };
     for (org, env) in pending {
         let org = org

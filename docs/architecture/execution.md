@@ -1481,10 +1481,13 @@ Password buffers erase their owned bytes on drop. Diagnostics redact passwords a
 
 The host and control each use an explicit issuer, HTTPS JWKS address, exact org audience, EdDSA allowlist, and a nonempty CA bundle.
 It does not discover endpoints, follow redirects, use ambient proxies, or add ambient trust roots.
-Each verifier stores the complete JWKS in its local Moka cache. An unknown key ID triggers a rate-limited refresh from the configured address.
+Each verifier caches the complete JWKS and refreshes it halfway through its lifetime, even without traffic.
+Known keys remain usable during a refresh until they expire. After a failure, the verifier waits one second before retrying while the keys remain fresh.
+An unknown key ID triggers a rate-limited refresh from the configured address.
 
 Key freshness is bounded to 300 seconds from request start, including the response's HTTP `Age`.
-The cache permits one fetch per issuer at a time, with starts at least one second apart.
+Each verifier runs one fetch at a time. A request can start a fetch only if at least one second has passed since the last fetch began.
+Requests waiting for keys share the same result even if the first request disconnects.
 A fetch permits five seconds and 65,536 response bytes.
 A stale set refuses authentication even for a previously known key.
 Final admission cannot extend freshness after slow permission reads.

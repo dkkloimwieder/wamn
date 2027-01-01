@@ -53,6 +53,7 @@ No confirmed write was lost.
 
 On GKE, the loss of a node takes longer, because a lost VM sends no reply and no reset to its clients.
 We measured these times on 2027-01-01 with GKE `1.36.6-gke.1146000` and five `e2-standard-2` nodes.
+This was before the changes in [pod counts and the loss of a node](#pod-counts-and-the-loss-of-a-node). We did not measure the times again.
 Each test cut the power of one VM at once. The times start at the power cut. The last four rows show how long each function was down.
 
 | Measurement | a: system primary | b, run 1: system primary, control and the database operator | b, run 2: the same | c: project primary |
@@ -73,16 +74,50 @@ A lost NATS member started again on another node.
 These points explain the differences:
 
 - In test a, the lost node also ran the change reader. In run 1 of test b, it also ran the standby of the project database.
-- CloudNativePG, the `barman-cloud` plugin and control each run one pod. If the lost node had that pod, Kubernetes starts a new pod on another node.
+- CloudNativePG, the `barman-cloud` plugin and control each ran one pod. If the lost node had that pod, Kubernetes started a new pod on another node.
   In these tests, the new pod came between 98 s and 200 s, when Google replaced the VM and the old node object disappeared.
-  Without a replacement, the default toleration keeps the old pod for 300 s after Kubernetes marks the node as unreachable.
-- Without the operator, no failover starts (`wamn-der5n.35`).
-  Without the plugin, the operator starts no failover for any Cluster with backups (`wamn-der5n.36`).
-- Identity keeps one database connection open. After the loss of the primary, identity stayed not ready for 78 s to 141 s after the new primary was there (`wamn-der5n.33`).
+- Without the operator, no failover started (`wamn-der5n.35`).
+  Without the plugin, the operator started no failover for any Cluster with backups (`wamn-der5n.36`).
+- Identity used a dead database connection again. Identity stayed not ready for 78 s to 141 s after the new primary was there (`wamn-der5n.33`).
 - PostgreSQL sends a change event only after the standby has the write (`synchronized_standby_slots`).
   With two instances, the loss of the standby stops the change events until a standby is back. Application writes continue, and no event is lost.
 
 With 3 or more instances, each system Pooler runs two pods. Each `postgres.pooler.*.maxDbConnections` cap covers the whole endpoint.
+
+### Pod counts and the loss of a node
+
+Set these pod counts in the platform values. The default of each is 1, and `values-gcp.yaml` sets 2.
+
+| Value | Pods | If the only pod is on the lost node |
+| --- | --- | --- |
+| `cloudnative-pg.replicaCount` | CloudNativePG operator | No database failover starts until a new pod runs. |
+| `plugin-barman-cloud.replicaCount` | Backup plugin | The operator starts no failover for a Cluster with backups until a new pod runs. |
+| `control.replicas` | Control of each org | Control does not answer until a new pod runs. |
+
+Kubernetes prefers different nodes for the pods of each Deployment, but two pods can run on one node.
+Without a second pod, the default toleration keeps the old pod for 300 seconds after Kubernetes marks the node as lost.
+With two pods, one operator pod leads, and the other takes over when the lease of the first ends. Each plugin pod answers calls.
+After the loss of a plugin pod, the operator can still wait up to 30 seconds on each open connection to that pod. We did not test this on GKE.
+
+Control uses a rolling update that keeps the old pod until a new pod is ready.
+`wamn org create` and `wamn platform rollout` keep the password of the control login if the Secret still fits it.
+To force a new password, remove the annotation `wamn.dev/control-verifier-sha256` from the control login Secret. Then run `wamn org create` again.
+To apply a changed `control.replicas`, run `wamn platform deploy` and then `wamn platform rollout`.
+The rollout skips an org that has no active environment (`wamn-der5n.40`). For such an org, run `wamn org create` again.
+An existing install keeps its own copy of the values. Add the three values to that file.
+
+The [change reader](../architecture/platform-services.md#events) always runs one pod, because PostgreSQL allows one active reader for each replication slot.
+Kubernetes removes it 30 seconds after it marks the node as lost, and then starts a new reader on another node.
+The change events of that project wait in PostgreSQL until the new reader runs.
+No event is lost while the waiting changes stay below `max_slot_wal_keep_size`. Above this limit, PostgreSQL ends the replication slot, and the reader reports a [capture gap](backup-and-recovery.md#recover-a-lost-cdc-slot).
+
+Identity runs two pods. It never uses a database connection again after a failure or a timeout.
+Control and the hosts refresh the public keys of identity at half of their lifetime.
+If identity does not answer, they accept valid access tokens that a known key signed.
+This ends when the keys expire, at most 300 seconds after the last refresh began.
+After that, they answer HTTP 503 until identity answers again.
+
+### NATS members
 
 NATS runs three members, including on kind. Each member runs JetStream.
 On kind, each NATS member pod requests 70 millicores of CPU, for a total of 210 millicores across all three pods.
@@ -832,6 +867,7 @@ It used 3 system database instances, one org, one environment, one project with 
 
 The 30 WAMN and operator pods requested 4,130m CPU and 7,440 MiB memory. The 54 GKE system pods requested 2,946m CPU and 5,915 MiB memory.
 After the loss of one node, all pods fit on the other four nodes.
+These numbers are from before the second pods of the operator, the plugin and control. Each second pod requests 100m CPU and 256 MiB more.
 
 ### Node roles
 

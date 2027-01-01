@@ -2,7 +2,16 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "required": ["provider"],
+  "definitions": {
+    "operator": {
+      "type": "object",
+      "required": ["replicaCount"],
+      "properties": {"replicaCount": {"type": "integer", "minimum": 1}}
+    }
+  },
   "properties": {
+    "cloudnative-pg": {"$ref": "#/definitions/operator"},
+    "plugin-barman-cloud": {"$ref": "#/definitions/operator"},
     "provider": {
       "type": "string",
       "enum": [
@@ -18,7 +27,13 @@
     "systemDatabase": {
       "type": "object",
       "properties": {
-        "instances": {"type": "integer", "minimum": 1}
+        "instances": {"type": "integer", "minimum": 1},
+        "archive": {
+          "description": "CloudNativePG labels each Backup with the ScheduledBackup name, including -backup.",
+          "type": ["string", "null"],
+          "maxLength": 56,
+          "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$"
+        }
       }
     },
     "postgres": {

@@ -3,7 +3,7 @@ use super::{Admission, ControlRoutes, EnvTarget, Refusal};
 use serde_json::Value;
 use sqlx::{Connection as _, PgConnection};
 use wamn_app::app_config::AppConfig;
-use wamn_app::native_routes::{parse, parse_route};
+use wamn_app::native_routes::{DeliveryError, parse, parse_route};
 use wamn_authentication::administration::{
     AdministrationError, AdministrationRefusal, GrantAuthority, GrantChange, activate_role,
     app_users, create_role, deactivate_role, mutate_grant, permission_rows, roles,
@@ -263,14 +263,12 @@ async fn apply(
 
 fn administration_refusal(error: AdministrationError) -> Refusal {
     match error {
-        AdministrationError::Refused(refusal) => declared(&refusal),
+        AdministrationError::Refused(refusal) => role_refusal(&refusal),
         AdministrationError::Failed(error) => Refusal::Failed(error.into()),
     }
 }
 
-/// The code and detail that the contract of the route declares for one
-/// refusal. `field` names the input member the refusal is about.
-fn declared(refusal: &AdministrationRefusal) -> Refusal {
+fn role_refusal(refusal: &AdministrationRefusal) -> Refusal {
     let refusal = match refusal {
         AdministrationRefusal::AdminTakesNoPermission
         | AdministrationRefusal::AdminCreated
@@ -284,6 +282,9 @@ fn declared(refusal: &AdministrationRefusal) -> Refusal {
         AdministrationRefusal::RoleNotFound { .. } => DeclaredRefusal::RoleNotFound {
             field: "role".into(),
         },
+        AdministrationRefusal::InvalidOperation => {
+            return Refusal::Delivery(DeliveryError::InvalidPayload("/operation".into()));
+        }
         AdministrationRefusal::NotGrantable { .. } => DeclaredRefusal::OperationNotGrantable {
             field: "operation".into(),
         },

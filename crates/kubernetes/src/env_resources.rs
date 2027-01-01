@@ -44,16 +44,39 @@ pub async fn patch_login_password(
         .with_context(|| format!("Secret {namespace}/{name} patch returned no resource version"))
 }
 
-/// The chart creates the Secret. The SQL Job writes the login and password to it together.
+const CONTROL_VERIFIER: &str = "wamn.dev/control-verifier-sha256";
+
+/// Read only the chart-created Secret's metadata with the SQL Job's patch access.
+pub async fn control_verifier_digest(
+    api: &KubernetesApi,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<Option<String>> {
+    let secrets = Api::<Secret>::namespaced(api.client(), namespace);
+    let metadata = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        secrets.patch_metadata(name, &PatchParams::default(), &Patch::Merge(json!({}))),
+    )
+    .await?
+    .with_context(|| format!("read metadata of Secret {namespace}/{name}"))?;
+    Ok(metadata
+        .metadata
+        .annotations
+        .and_then(|mut annotations| annotations.remove(CONTROL_VERIFIER)))
+}
+
+/// Publish the control login and the digest of its stored verifier together.
 pub async fn publish_login(
     api: &KubernetesApi,
     namespace: &str,
     name: &str,
     login: &str,
     password: &str,
+    verifier_digest: &str,
 ) -> anyhow::Result<()> {
     let secrets = Api::<Secret>::namespaced(api.client(), namespace);
     let patch = json!({
+        "metadata": {"annotations": {(CONTROL_VERIFIER): verifier_digest}},
         "data": {"username": STANDARD.encode(login), "password": STANDARD.encode(password)},
     });
     tokio::time::timeout(
