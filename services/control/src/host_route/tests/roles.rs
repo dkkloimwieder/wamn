@@ -195,6 +195,21 @@ async fn dev_admin_changes_only_dev_and_can_revoke_without_workloads() -> anyhow
         "system rows changed"
     );
     f.grant_reader(&dev).await?;
+    let refusal = f
+        .try_role(
+            &dev,
+            PermissionGrant,
+            json!({"role":"reader","operation":"platform_fixture:counter/create"}),
+        )
+        .await?
+        .unwrap_err();
+    let Refusal::Delivery(error) = refusal else {
+        anyhow::bail!("expected an invalid permission request");
+    };
+    let (status, body) = wamn_app::native_routes::http_result(route(PermissionGrant), Err(error));
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "schema-invalid");
+    assert_eq!(body["error"]["data"]["pointer"], "/operation");
     let mut reader = observe(&dev).await?;
     assert!(
         held_grants(&principal_grants(&mut reader, &f.member).await?)

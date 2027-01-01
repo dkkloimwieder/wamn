@@ -1,6 +1,8 @@
 //! Postgres application administration under the caller's transaction.
 
-use super::{AdministrationError, AppTarget, AppUserRow, PermissionGrantOutcome};
+use super::{
+    AdministrationError, AdministrationRefusal, AppTarget, AppUserRow, PermissionGrantOutcome,
+};
 use crate::identity_error::{IdentityError, IdentityErrorType};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
@@ -224,13 +226,21 @@ pub(super) async fn insert_permission(
     client: &mut PgConnection,
     role: &str,
     reference: &str,
-) -> Result<PermissionGrantOutcome, IdentityError> {
+) -> Result<PermissionGrantOutcome, AdministrationError> {
     let result = sqlx::query(PERMISSION_SQL)
         .bind(role)
         .bind(reference)
         .execute(client)
         .await
-        .map_err(|error| database_error(&error))?;
+        .map_err(|error| {
+            if error.as_database_error().and_then(|db| db.constraint())
+                == Some("permission_reference_check")
+            {
+                AdministrationError::Refused(AdministrationRefusal::InvalidOperation)
+            } else {
+                AdministrationError::Failed(database_error(&error))
+            }
+        })?;
     Ok(PermissionGrantOutcome {
         rows_added: result.rows_affected(),
     })

@@ -28,6 +28,8 @@ pub enum AdministrationRefusal {
     NotProjectRole { role: String },
     /// The role is unavailable for the operation.
     RoleNotFound { role: String },
+    /// The operation reference has an invalid form.
+    InvalidOperation,
     /// The operation is fixed to `admin` or to every member (§2.5).
     NotGrantable { reference: String },
     /// The environment has no application user with the id.
@@ -63,6 +65,7 @@ impl fmt::Display for AdministrationRefusal {
             Self::RoleNotFound { role } => {
                 write!(formatter, "role {role} is unavailable for this operation")
             }
+            Self::InvalidOperation => formatter.write_str("invalid operation reference"),
             Self::NotGrantable { reference } => write!(
                 formatter,
                 "{reference} is fixed to admin or to every member, so no role takes it"
