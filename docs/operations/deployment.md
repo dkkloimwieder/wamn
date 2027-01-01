@@ -37,7 +37,20 @@ Replication cannot cover cluster or region loss or undo a mistaken delete.
 Use [backups](backup-and-recovery.md) for cluster loss or a mistaken delete. Recovery stays within one region.
 
 Plan a change from 1 to 3 for a quiet time. Writes wait until the first standby follows the primary.
-We have not measured this wait.
+In two runs on kind, the longest wait of a write was 16.7 seconds and 18.5 seconds. We have not measured this wait on GKE.
+
+The `system_failover` journey deletes the pod of the primary without a grace period. We measured these times on kind in two runs, on one computer:
+
+| Measurement | Run 1 | Run 2 |
+| --- | --- | --- |
+| Another instance is the primary | 24 s | 27 s |
+| Control writes fail | 22 s | 28 s |
+| Sign-in fails | 16 s | 24 s |
+| Three instances are ready again | not reached (`wamn-rnp3y`, fixed) | 51 s |
+
+The times start at the deletion, except the two failure times. These start at the first failed request.
+No confirmed write was lost. We have not measured these times on GKE.
+
 With 3 or more instances, each system Pooler runs two pods. Each `postgres.pooler.*.maxDbConnections` cap covers the whole endpoint.
 
 NATS runs three members, including on kind. Each member runs JetStream.

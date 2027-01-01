@@ -131,20 +131,27 @@ Decisions 8 and 24.4 cover deliverables 1 to 4 in the action list under "Connect
 
 This is the repository plan's Epic 7. It was the open epic when the benchmarks began. 15 of its 26 beads are closed; 11 are open (bead export). Entries marked "no cluster" can be built and checked on kind.
 
-Part 1 of the Google Cloud preparation (`wamn-der5n.29`) is built on branch `gcp-preparation`. It has not merged.
-Part 2 checks the changes on GKE. It needs the owner's authorization for the cluster.
+Part 1 of the Google Cloud preparation (`wamn-der5n.29`) is merged. It contains code only, and nothing ran on GKE yet.
+These checks passed on kind with three system database instances:
+
+- a fresh install and `smoke`
+- `system_failover`, after the fix of `wamn-rnp3y`
+- the change from one to three instances
+- `system_restore`
+
+Part 2 is the check on GKE. It uses five `e2-standard-2` nodes and no separate node pools. It needs the owner's authorization.
 
 | Work | Source | State |
 | --- | --- | --- |
 | A new GKE cluster, created with Dataplane V2 so it enforces NetworkPolicy from the start | T16 | No cluster exists. Needs authorization. |
 | System database backup and recovery | T6 | See [backup and recovery](../operations/backup-and-recovery.md) and `wamn-rjxc3`. |
 | The key table encrypted under a cloud KMS key that outlives the cluster | T6 | Open. |
-| Environment backup access through Workload Identity | T7, `wamn-der5n.16`, `wamn-rpneb` | Built on `gcp-preparation`. Backup, restore and the restricted pod policy still need a check on GKE. |
+| Environment backup access through Workload Identity | T7, `wamn-der5n.16`, `wamn-rpneb` | Merged with part 1. Backup, restore and the restricted pod policy still need a check on GKE. |
 | An Artifact Registry repository per org, its publish identity and the 15-minute push token | T8; `wamn-der5n.15` | Open. |
 | Immutable tags on the registry, and a read of each repository's retention policy | Decision 9; Action list | Ruled. Needs the owner's authorization for the GCP change. |
 | A certificate and DNS records per org | T16; `wamn-der5n.17` | Open. |
 | A certificate, a map entry and DNS for `mgmt.<org>.<domain>` per org, and the new OAuth callback address at each provider | Decision 21; `wamn-wv5ja` | Open. |
-| Edge NetworkPolicy and egress policy on GCP | T16, `wamn-der5n.12` | Built on `gcp-preparation`. No GKE run yet. |
+| Edge NetworkPolicy and egress policy on GCP | T16, `wamn-der5n.12` | Merged with part 1. No GKE run yet. |
 | Host egress to a file store on GCP | `wamn-1f445` | Open. |
 | The mail links per org | `wamn-der5n.22`, `wamn-owlc2` | Merged on 2026-12-29 (`wamn-fmmrt`). The links of invitation and reset mails use `https://<org>.<platformDomain>` (`services/identity-service/src/mail.rs`). `identity.inviteUrl` is removed. In one kind journey, identity started with the new settings from the chart, and the setup used the invitation link from the mail. Not run on GCP. |
 | Prior-release upgrade test | DEP-03, 27.4; `wamn-der5n.28` | Missing. Built at the first production install, when the migrations freeze (owner decision 2026-12-19). |

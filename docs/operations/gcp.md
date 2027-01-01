@@ -409,9 +409,9 @@ The table lists the effective `us-central1` limits on 2026-12-11.
 | `DISKS_TOTAL_GB` | 200 GiB |
 
 E2 uses the shared regional `CPUS` quota. Read the global `CPUS_ALL_REGIONS` limit as well.
-The [three role pools](#node-pools-for-node-roles) need 44 of the 48 regional `CPUS` and 300 GB of boot disks.
+The [three role pools](#node-pools-for-node-roles) are for the benchmarks only. They need 44 of the 48 regional `CPUS` and 300 GB of boot disks.
 The three JetStream stores add 60 GB to the quota usage. With three default nodes still active, these disks use 510 GB.
-On a fresh cluster, [resize the default pool to zero](#node-pools-for-node-roles) before platform deployment.
+On a fresh benchmark cluster, [resize the default pool to zero](#node-pools-for-node-roles) before platform deployment.
 Allow quota for the database, resolver claims, and other attached disks.
 Both `pd-balanced` and `pd-ssd` count against `SSD_TOTAL_GB`. Standard disks count against `DISKS_TOTAL_GB`. [Compute Engine quotas](https://docs.cloud.google.com/compute/resource-usage)
 
@@ -883,7 +883,8 @@ gcloud container clusters update wamn --project=wamn-dev --zone=us-central1-a \
 
 ### Node pools for node roles
 
-Use one E2 node pool for each node role. [Node roles](deployment.md#node-roles)
+These pools use 44 CPUs and are for the benchmarks only. Every other cluster keeps its nodes in `default-pool` with `nodeRoles: false`.
+For a benchmark, use one E2 node pool for each node role. [Node roles](deployment.md#node-roles)
 
 | Pool | Nodes | Machine type | Label | Taint |
 | --- | --- | --- | --- | --- |
@@ -907,7 +908,7 @@ gcloud container node-pools create database --cluster=wamn --project wamn-dev --
   --node-labels=wamn.dev/role=database --node-taints=wamn.dev/role=database:NoSchedule
 ```
 
-On a fresh cluster, create the role pools and wait for their nodes to be Ready.
+On a fresh benchmark cluster, create the role pools and wait for their nodes to be Ready.
 Before creating platform claims, resize `default-pool` to zero.
 
 ```bash
@@ -962,7 +963,7 @@ Before the delete, the cluster had GKE 1.36.4-gke.2377003 on the regular channel
 | `default-pool` | 0 | `e2-standard-2` | None | None |
 
 Each pool used a 50 GB `pd-balanced` boot disk per node, the `wamn-nodes` service account and `GKE_METADATA`. Autoscaling was off.
-The regional CPU quota is 48. The pools use 44 CPUs. Before you create `database`, resize `default-pool` to 0.
+The regional CPU quota is 48. The pools use 44 CPUs and are for the benchmarks only. Before you create `database`, resize `default-pool` to 0.
 
 Use `CLOUDSDK_CONFIG=~/.config/gcloud-wamn-agent` and your own kubeconfig. Run `gcloud auth list` first.
 Create the cluster with the command in [Create the GKE cluster](#create-the-gke-cluster). Then run these commands in order.
@@ -1083,7 +1084,7 @@ Loopback registries use HTTP.
 The 2026-12-06 run reached control through the public Gateway. The collector wrote a trace object.
 Production policies outside this run still need cloud testing.
 Use the prepared chart bundle and the cloud credentials described above.
-For a fresh cluster, finish [node pool setup](#node-pools-for-node-roles) before deploying the platform.
+For a fresh benchmark cluster, finish [node pool setup](#node-pools-for-node-roles) before deploying the platform.
 
 Follow the deployment steps to set `registryEgress` and install the prepared bundle. [Google Cloud platform](deployment.md#google-cloud-platform)
 The infrastructure chart installs cert-manager.
