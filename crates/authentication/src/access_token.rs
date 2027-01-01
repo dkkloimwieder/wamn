@@ -1,15 +1,14 @@
 //! Verify RFC 9068 access tokens against one configured issuer.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{Method, StatusCode, header};
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, JwkSet, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
-use moka::sync::Cache;
-use tokio::sync::Mutex;
-use tokio::time::Instant;
+use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::time::{Instant, timeout_at};
 use wamn_http_client::{EmptyTrustBundle, HttpClient, TrustConfigurationError};
 use wamn_identity_protocol::issuer::JWKS_PATH;
 use wamn_identity_protocol::records::AccessTokenClaims;
@@ -25,10 +24,28 @@ pub const MAX_KEY_LIFETIME: Duration = Duration::from_secs(300);
 /// One verifier and its cache of the issuer's complete public key set.
 #[derive(Debug)]
 pub struct AccessTokenVerifier {
-    source: Box<dyn KeySource>,
+    source: Arc<dyn KeySource>,
     validation: Validation,
-    keys: Cache<(), Arc<FetchedKeys>>,
-    last_fetch: Mutex<Option<Instant>>,
+    cache: Arc<Mutex<KeyCache>>,
+    refresh: Arc<Notify>,
+    worker: OnceLock<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for AccessTokenVerifier {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.get() {
+            worker.abort();
+        }
+    }
+}
+
+type FetchResult = Result<Arc<FetchedKeys>, Arc<AccessTokenError>>;
+
+#[derive(Debug, Default)]
+struct KeyCache {
+    keys: Option<Arc<FetchedKeys>>,
+    last_fetch: Option<Instant>,
+    pending: Option<broadcast::Sender<FetchResult>>,
 }
 
 #[derive(Debug)]
@@ -156,7 +173,7 @@ impl AccessTokenVerifier {
             return Err(AccessTokenErrorStage::Configuration
                 .refusal("an audience and the EdDSA algorithm are required"));
         }
-        let source = Box::new(key_source(endpoint)?);
+        let source = Arc::new(key_source(endpoint)?);
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.set_issuer(&[issuer]);
         validation.set_audience(&[audience]);
@@ -166,11 +183,9 @@ impl AccessTokenVerifier {
         Ok(Self {
             source,
             validation,
-            keys: Cache::builder()
-                .max_capacity(1)
-                .time_to_live(MAX_KEY_LIFETIME)
-                .build(),
-            last_fetch: Mutex::new(None),
+            cache: Arc::default(),
+            refresh: Arc::default(),
+            worker: OnceLock::new(),
         })
     }
 
@@ -250,32 +265,105 @@ impl AccessTokenVerifier {
         Ok(token)
     }
 
-    fn fresh_keys(&self) -> Option<Arc<FetchedKeys>> {
-        self.keys
-            .get(&())
-            .filter(|keys| Instant::now() < keys.fresh_until)
-    }
-
     async fn keys_for(&self, kid: &str) -> Result<Arc<FetchedKeys>, AccessTokenError> {
-        let has_key = |keys: &Arc<FetchedKeys>| keys.document.find(kid).is_some();
-        if let Some(keys) = self.fresh_keys().filter(has_key) {
-            return Ok(keys);
+        let mut cache = self.cache.lock().await;
+        let now = Instant::now();
+        let fresh = cache.keys.as_ref().filter(|keys| now < keys.fresh_until);
+        if let Some(keys) = fresh.filter(|keys| keys.document.find(kid).is_some()) {
+            return Ok(Arc::clone(keys));
         }
-        // Only one refresh runs at a time. Keep the attempt deadline even on failure.
-        let mut last_fetch = self.last_fetch.lock().await;
-        let started = Instant::now();
-        if last_fetch.is_some_and(|last| started.duration_since(last) < FETCH_INTERVAL) {
-            return self.fresh_keys().ok_or_else(|| {
-                AccessTokenErrorStage::KeyFetch.refusal("JWKS refresh is rate limited")
+        // Each attempt has its own channel so a later fetch cannot replace its result.
+        let mut result = if let Some(pending) = &cache.pending {
+            pending.subscribe()
+        } else {
+            if cache
+                .last_fetch
+                .is_some_and(|last| now - last < FETCH_INTERVAL)
+            {
+                return fresh.map(Arc::clone).ok_or_else(|| {
+                    AccessTokenErrorStage::KeyFetch.refusal("JWKS refresh is rate limited")
+                });
+            }
+            let (pending, result) = broadcast::channel(1);
+            cache.pending = Some(pending);
+            self.worker.get_or_init(|| {
+                tokio::spawn(refresh_keys(
+                    Arc::downgrade(&self.cache),
+                    Arc::clone(&self.source),
+                    Arc::clone(&self.refresh),
+                ))
             });
+            self.refresh.notify_one();
+            result
+        };
+        drop(cache);
+        let keys = result
+            .recv()
+            .await
+            .map_err(|source| AccessTokenErrorStage::KeyFetch.caused_by("wait for JWKS", source))?
+            .map_err(|error| error.stage.caused_by(error.context, error))?;
+        if Instant::now() >= keys.fresh_until {
+            return Err(AccessTokenErrorStage::KeyFetch.refusal("JWKS is stale"));
         }
-        if let Some(keys) = self.fresh_keys().filter(has_key) {
-            return Ok(keys);
-        }
-        *last_fetch = Some(started);
-        let keys = Arc::new(self.source.fetch(started).await?);
-        self.keys.insert((), Arc::clone(&keys));
         Ok(keys)
+    }
+}
+
+async fn refresh_keys(
+    cache: Weak<Mutex<KeyCache>>,
+    source: Arc<dyn KeySource>,
+    refresh: Arc<Notify>,
+) {
+    let mut next = None;
+    loop {
+        if let Some(deadline) = next {
+            let _ = timeout_at(deadline, refresh.notified()).await;
+        } else {
+            refresh.notified().await;
+        }
+        let started = {
+            let Some(state) = cache.upgrade() else { return };
+            let mut state = state.lock().await;
+            let now = Instant::now();
+            // A request can wake us at the same time as the timer.
+            if state.pending.is_none() {
+                if next.is_none_or(|deadline| now < deadline) {
+                    continue;
+                }
+                if state
+                    .keys
+                    .as_ref()
+                    .is_none_or(|keys| now >= keys.fresh_until)
+                {
+                    next = None;
+                    continue;
+                }
+                state.pending = Some(broadcast::channel(1).0);
+            }
+            state.last_fetch = Some(now);
+            now
+        };
+        let result = source.fetch(started).await.map(|mut keys| {
+            keys.fresh_until = keys.fresh_until.min(started + MAX_KEY_LIFETIME);
+            Arc::new(keys)
+        });
+        let Some(state) = cache.upgrade() else { return };
+        let mut state = state.lock().await;
+        let retry = Instant::now() + FETCH_INTERVAL;
+        next = match &result {
+            Ok(keys) => {
+                state.keys = Some(Arc::clone(keys));
+                Some(started + ((keys.fresh_until - started) / 2).max(FETCH_INTERVAL))
+            }
+            Err(_) => state
+                .keys
+                .as_ref()
+                .filter(|keys| retry < keys.fresh_until)
+                .map(|_| retry),
+        };
+        if let Some(pending) = state.pending.take() {
+            let _ = pending.send(result.map_err(Arc::new));
+        }
     }
 }
 
@@ -450,12 +538,17 @@ mod tests {
     struct Issuer {
         keys: Mutex<Option<Vec<jsonwebtoken::jwk::Jwk>>>,
         fetches: AtomicUsize,
+        lifetime: Duration,
+        delay: Duration,
     }
 
     #[async_trait::async_trait]
     impl KeySource for Arc<Issuer> {
         async fn fetch(&self, started: Instant) -> Result<FetchedKeys, AccessTokenError> {
             self.fetches.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             let keys = self
                 .keys
                 .lock()
@@ -464,15 +557,25 @@ mod tests {
                 .ok_or_else(|| AccessTokenErrorStage::KeyFetch.refusal("JWKS unavailable"))?;
             Ok(FetchedKeys {
                 document: JwkSet { keys },
-                fresh_until: started + MAX_KEY_LIFETIME,
+                fresh_until: started + self.lifetime,
             })
         }
     }
 
     fn issuer(keys: Option<Vec<jsonwebtoken::jwk::Jwk>>) -> (Arc<Issuer>, AccessTokenVerifier) {
+        timed_issuer(keys, MAX_KEY_LIFETIME, Duration::ZERO)
+    }
+
+    fn timed_issuer(
+        keys: Option<Vec<jsonwebtoken::jwk::Jwk>>,
+        lifetime: Duration,
+        delay: Duration,
+    ) -> (Arc<Issuer>, AccessTokenVerifier) {
         let issuer = Arc::new(Issuer {
             keys: Mutex::new(keys),
             fetches: AtomicUsize::new(0),
+            lifetime,
+            delay,
         });
         let verifier = AccessTokenVerifier::new(
             ISSUER,
@@ -713,6 +816,65 @@ mod tests {
                 .await
                 .unwrap_err()
                 .key_fetch_failed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_starts_halfway_through_the_lifetime_and_keeps_serving_valid_keys() {
+        let key = signing_key("current");
+        let lifetime = Duration::from_secs(20);
+        let delay = Duration::from_secs(4);
+        let (issuer, verifier) = timed_issuer(Some(vec![key.jwk]), lifetime, delay);
+        let started = Instant::now();
+        verifier.keys_for(key.kid).await.unwrap();
+        let halfway = started + lifetime / 2;
+        tokio::time::sleep_until(halfway - FETCH_INTERVAL).await;
+        assert_eq!(issuer.fetches.load(Ordering::SeqCst), 1);
+        tokio::time::sleep_until(halfway + FETCH_INTERVAL).await;
+        assert_eq!(issuer.fetches.load(Ordering::SeqCst), 2);
+        let cached = verifier.keys_for(key.kid).await.unwrap();
+        assert_eq!(cached.fresh_until, started + lifetime);
+        let refreshed = verifier.keys_for("unknown").await.unwrap();
+        let refresh_start = refreshed.fresh_until - lifetime;
+        assert!((halfway..halfway + FETCH_INTERVAL).contains(&refresh_start));
+        assert_eq!(issuer.fetches.load(Ordering::SeqCst), 2);
+        drop(verifier);
+        tokio::time::sleep(lifetime).await;
+        assert_eq!(issuer.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiters_share_a_failed_fetch_even_if_the_first_request_leaves() {
+        let (issuer, verifier) = timed_issuer(None, MAX_KEY_LIFETIME, FETCH_TIMEOUT);
+        let started = Instant::now();
+        let first = verifier.keys_for("current");
+        assert!(tokio::time::timeout(FETCH_INTERVAL, first).await.is_err());
+        let (one, two) = tokio::join!(verifier.keys_for("current"), verifier.keys_for("other"));
+        assert!(one.is_err_and(|error| error.key_fetch_failed()));
+        assert!(two.is_err_and(|error| error.key_fetch_failed()));
+        assert!((FETCH_TIMEOUT..FETCH_TIMEOUT + FETCH_INTERVAL).contains(&started.elapsed()));
+        assert_eq!(issuer.fetches.load(Ordering::SeqCst), 1);
+        *issuer.keys.lock().unwrap() = Some(vec![signing_key("current").jwk]);
+        verifier.keys_for("current").await.unwrap();
+        assert_eq!(issuer.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_refreshes_retry_without_extending_key_freshness() {
+        let key = signing_key("current");
+        let lifetime = Duration::from_secs(10);
+        let (issuer, verifier) = timed_issuer(Some(vec![key.jwk]), lifetime, Duration::ZERO);
+        verifier.keys_for(key.kid).await.unwrap();
+        *issuer.keys.lock().unwrap() = None;
+        tokio::time::sleep(lifetime / 2 + FETCH_INTERVAL * 2).await;
+        assert!(issuer.fetches.load(Ordering::SeqCst) >= 3);
+        verifier.keys_for(key.kid).await.unwrap();
+        tokio::time::advance(lifetime / 2).await;
+        assert!(
+            verifier
+                .keys_for(key.kid)
+                .await
+                .is_err_and(|error| error.key_fetch_failed())
         );
     }
 
