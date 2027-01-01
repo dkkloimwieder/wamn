@@ -75,6 +75,23 @@ spec:
         - podSelector:
             matchLabels: {{ $cluster | toJson }}
       ports: [{port: 5432, protocol: TCP}]
+{{- with $policy.peers }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ . }}, namespace: {{ include "project.namespace" $ | quote }}}
+spec:
+  # The primary checks its peers when it cannot reach the Kubernetes API server.
+  podSelector: &instances
+    matchLabels: {cnpg.io/cluster: {{ $.Values.cluster.name }}, cnpg.io/podRole: instance}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{podSelector: *instances}]
+      ports: &status [{port: 8000, protocol: TCP}]
+  egress:
+    - to: [{podSelector: *instances}]
+      ports: *status
+{{- end }}
 {{- if $reader }}
 ---
 apiVersion: networking.k8s.io/v1

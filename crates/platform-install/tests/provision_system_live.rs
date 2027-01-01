@@ -1,6 +1,10 @@
 //! Provision the system database on a disposable PostgreSQL server.
 
-use wamn_platform_install::provision_system::install_system;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use postgres_protocol::escape::{escape_identifier, escape_literal};
+use wamn_platform_install::provision_system::{STREAMING_REPLICA, install_system};
 use wamn_test_infrastructure::{containers::start_postgres, database};
 
 #[tokio::test]
@@ -10,8 +14,27 @@ async fn system_setup_runs_twice_and_keeps_seed_history() -> anyhow::Result<()> 
     let url = database::bootstrap_system(&postgres).await?;
     let mut admin = wamn_postgres::connect(url.as_str()).await?;
     let domain = "example.invalid".parse()?;
-    install_system(&mut admin, postgres.admin_url(), &domain).await?;
-    install_system(&mut admin, postgres.admin_url(), &domain).await?;
+    database::execute(
+        &mut admin,
+        &format!(
+            "CREATE ROLE ungranted LOGIN PASSWORD {}",
+            escape_literal(database::PASSWORD)
+        ),
+    )
+    .await?;
+    let replica = postgres.database_url("postgres", STREAMING_REPLICA, database::PASSWORD)?;
+    let ungranted = postgres.database_url("postgres", "ungranted", database::PASSWORD)?;
+    for _ in 0..2 {
+        install_system(&mut admin, postgres.admin_url(), &domain).await?;
+        wamn_postgres::connect(replica.as_str()).await?;
+        let refused = wamn_postgres::connect(ungranted.as_str())
+            .await
+            .err()
+            .context("ungranted login connected to postgres")?
+            .downcast::<sqlx::Error>()?;
+        let code = refused.as_database_error().and_then(|error| error.code());
+        assert_eq!(code.as_deref(), Some("42501"));
+    }
     let mut client = database::observer(&postgres, wamn_registry::name::SYSTEM_DATABASE).await?;
     let wrong_history: Vec<String> = sqlx::query_scalar(
         "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables
@@ -54,6 +77,48 @@ async fn system_setup_runs_twice_and_keeps_seed_history() -> anyhow::Result<()> 
     .fetch_one(&mut client)
     .await?;
     assert!(recorded_seed);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn system_setup_waits_for_the_replication_login() -> anyhow::Result<()> {
+    let postgres = start_postgres().await?;
+    let url = database::bootstrap_system(&postgres).await?;
+    let mut admin = wamn_postgres::connect(url.as_str()).await?;
+    let mut operator = wamn_postgres::connect(postgres.admin_url()).await?;
+    database::execute(
+        &mut operator,
+        &format!("DROP ROLE {}", escape_identifier(STREAMING_REPLICA)),
+    )
+    .await?;
+    let domain = "example.invalid".parse()?;
+    let create_login = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                     SELECT FROM pg_stat_activity
+                     WHERE datname = 'postgres' AND pid <> pg_backend_pid()
+                       AND state = 'idle' AND xact_start IS NULL
+                       AND query LIKE '%pg_roles%' AND query LIKE '%rolcanlogin%'
+                 ) AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'wamn_pooler_auth')",
+        )
+        .fetch_one(&mut operator)
+        .await?
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        database::ensure_streaming_replica(&mut operator).await
+    };
+    tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::try_join!(
+            install_system(&mut admin, postgres.admin_url(), &domain),
+            create_login
+        )
+    })
+    .await
+    .context("system setup timed out with a delayed replication login")??;
+    let replica = postgres.database_url("postgres", STREAMING_REPLICA, database::PASSWORD)?;
+    wamn_postgres::connect(replica.as_str()).await?;
     Ok(())
 }
 

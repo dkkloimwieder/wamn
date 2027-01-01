@@ -19,13 +19,14 @@ use url::Url;
 pub use wamn_env::platform_env::HostCapacity;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_platform_install::provision_org::OrgLogin;
+use wamn_platform_install::provision_system::STREAMING_REPLICA;
 use wamn_postgres::database::{ConnectionConfig, capture_configuration};
 
 use crate::containers::{
     Postgres, random_password, render_platform_with, start_postgres, validate_database_name,
 };
 
-/// The password that the stand-in gives each declared login.
+/// The password that the stand-in gives each login.
 ///
 /// CloudNativePG gives these logins a client certificate and no password. The
 /// test server accepts only SCRAM passwords, so the stand-in sets one. A grant
@@ -222,10 +223,32 @@ fn managed_role_sql(role: &ManagedRole) -> Result<String> {
     Ok(sql)
 }
 
-/// Stand in for CloudNativePG: run each Cluster bootstrap, create its managed roles,
+/// Create CloudNativePG's replication login once per server.
+pub async fn ensure_streaming_replica(admin: &mut PgConnection) -> Result<()> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = $1)")
+            .bind(STREAMING_REPLICA)
+            .fetch_one(&mut *admin)
+            .await?;
+    if !exists {
+        execute(
+            admin,
+            &format!(
+                "CREATE ROLE {} LOGIN REPLICATION PASSWORD {}",
+                escape_identifier(STREAMING_REPLICA),
+                escape_literal(PASSWORD)
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Run each Cluster bootstrap, create the replication login and managed roles,
 /// then apply each Database resource.
 async fn cloudnative_pg(postgres: &Postgres, resources: &[Resource]) -> Result<()> {
     let mut admin = wamn_postgres::connect(postgres.admin_url()).await?;
+    ensure_streaming_replica(&mut admin).await?;
     for resource in resources {
         let Resource::Cluster { spec } = resource else {
             continue;

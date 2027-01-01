@@ -15,6 +15,12 @@
       "minimum": 1,
       "description": "Initial container CPU request in millicores for environment namespaces on kind."
     },
+    "systemDatabase": {
+      "type": "object",
+      "properties": {
+        "instances": {"type": "integer", "minimum": 1}
+      }
+    },
     "postgres": {
       "type": "object",
       "properties": {

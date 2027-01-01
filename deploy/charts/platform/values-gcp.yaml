@@ -1,11 +1,12 @@
 provider: gcp
 platformDomain: wamn.dev
 registry: us-central1-docker.pkg.dev/wamn-dev/wamn
-# For GCS backups, set only egress. Include the GKE metadata server.
+# Set objectStore.egress to replace the GCS defaults for restricted APIs and GKE metadata.
 objectStore: null
 gcp:
   clusterName: wamn
   projectId: wamn-dev
+  projectNumber: "540250462877"
   zone: us-central1-a
   buckets:
     web: wamn-dev-web

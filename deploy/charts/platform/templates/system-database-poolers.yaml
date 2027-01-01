@@ -1,12 +1,18 @@
 {{- $system := include "wamn-platform.systemDatabase" . | fromJson -}}
 {{- $poolers := include "wamn-platform.systemDatabasePoolers" . | fromJson -}}
 {{- $values := .Values.postgres.pooler -}}
-{{- $total := add $values.control.maxDbConnections $values.apply.maxDbConnections $values.applyTransaction.maxDbConnections -}}
-{{- if gt $total 150 -}}
-{{- fail "System Pooler caps must sum to at most 150 to leave headroom for direct connections." -}}
-{{- end -}}
+{{- $pods := ternary 2 1 $system.replicated -}}
+{{- $total := 0 -}}
 {{- range $family, $name := $poolers.names }}
 {{- $limits := index $values $family }}
+{{- $cap := div $limits.maxDbConnections $pods }}
+{{- if lt $cap 1 }}
+{{- fail (printf "postgres.pooler.%s.maxDbConnections must allow at least one connection per pod." $family) }}
+{{- end }}
+{{- $total = add $total (mul $cap $pods) }}
+{{- if gt $total 150 }}
+{{- fail "System Pooler caps must sum to at most 150 to leave headroom for direct connections." }}
+{{- end }}
 {{- $tls := printf "%s-tls" $name }}
 ---
 apiVersion: postgresql.cnpg.io/v1
@@ -17,10 +23,26 @@ metadata:
 spec:
   cluster: {name: {{ $system.cluster }}}
   type: rw
-  instances: 1
+  instances: {{ $pods }}
+  {{- if $system.replicated }}
+  deploymentStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+  {{- else }}
   deploymentStrategy: {type: Recreate}
+  {{- end }}
   template:
     spec:
+      {{- if $system.replicated }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {cnpg.io/poolerName: {{ $name }}}
+      {{- end }}
       initContainers:
         - name: bootstrap-controller
           resources: {{- toYaml $values.resources | nindent 12 }}
@@ -42,8 +64,8 @@ spec:
       server_tls_sslmode: verify-full
       max_client_conn: {{ $values.maxClientConnections | quote }}
       # The separate postgres authentication database also uses this pool size.
-      default_pool_size: "20"
-      max_db_connections: {{ $limits.maxDbConnections | quote }}
+      default_pool_size: {{ div 20 $pods | quote }}
+      max_db_connections: {{ $cap | quote }}
       # An idle backend for a different login still occupies a slot.
       server_idle_timeout: "5"
       {{- if ne $family "apply" }}

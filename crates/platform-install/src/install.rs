@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use wamn_kubernetes::{Target, deployment_components, org_resources};
 
 use crate::org_install::{PLATFORM, api_destinations};
-use crate::platform_install::{install_infrastructure, install_platform, read_values, upgrade};
+use crate::platform_install::{
+    check_infrastructure, install_infrastructure, install_platform, read_values, upgrade,
+};
 
 const SYSTEM_CLUSTER: &str = "wamn-pg";
 
@@ -45,10 +47,11 @@ pub(crate) fn resolve_bucket(
     namespace: &str,
 ) -> anyhow::Result<String> {
     ensure!(
-        store["egress"]
-            .as_array()
-            .is_some_and(|rules| !rules.is_empty()),
-        "postgres.backup requires a nonempty objectStore.egress"
+        store["egress"].as_array().map_or(
+            matches!(backup.storage, deployment_components::BackupStorage::Gcs {}),
+            |rules| !rules.is_empty()
+        ),
+        "postgres.backup requires a nonempty objectStore.egress, or none at all for gcs"
     );
     ensure!(
         !backup.bucket_prefix.is_empty(),
@@ -273,6 +276,12 @@ pub async fn install(
         None
     };
     check_system_database(system_database, &releases, database, cluster.as_ref())?;
+    if releases.needs_system_database() {
+        check_infrastructure(charts, values, &api_server).await?;
+        crate::google::Gcloud::default()
+            .platform(&inputs, &overrides)
+            .await?;
+    }
     let platform = releases.registry_egress.is_some();
     if releases.infrastructure {
         install_infrastructure(installer, charts, values, &api_server, &overrides).await?;
@@ -303,11 +312,12 @@ pub async fn install(
 }
 
 #[test]
-fn backup_requires_egress_and_a_bucket_within_the_size_limit() -> anyhow::Result<()> {
+fn s3_backup_requires_egress_and_a_bucket_within_the_size_limit() -> anyhow::Result<()> {
     let namespace = "sample--prod";
     let mut backup: wamn_kubernetes::deployment_components::PlatformBackup =
         serde_json::from_value(
-            json!({"provider":"gcs","bucketPrefix":"a".repeat(63 - namespace.len() - 1)}),
+            json!({"provider":"s3","bucketPrefix":"a".repeat(63 - namespace.len() - 1),
+                "endpoint":"https://storage.example.invalid","secret":"backup-login"}),
         )?;
     for store in [Value::Null, json!({"egress":[]})] {
         assert!(resolve_bucket(&backup, &store, namespace).is_err());

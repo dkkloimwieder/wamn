@@ -128,6 +128,9 @@
     "apiServer": {
       "$ref": "#/properties/registryEgress"
     },
+    "gcpEdgeEgress": {
+      "$ref": "#/properties/registryEgress"
+    },
     "logs": {
       "type": "object",
       "additionalProperties": false,
@@ -197,6 +200,10 @@
         "projectId": {
           "$ref": "#/definitions/projectId"
         },
+        "projectNumber": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
         "zone": {
           "type": "string",
           "pattern": "^[a-z]+-[a-z]+[0-9]+-[a-z]$"
@@ -221,6 +228,7 @@
       "required": [
         "clusterName",
         "projectId",
+        "projectNumber",
         "zone",
         "buckets"
       ]
@@ -374,6 +382,11 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "instances": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Number of system PostgreSQL instances. Use 1 (default) or 3 or more for synchronous replication."
+        },
         "archive": {"type": ["string", "null"], "minLength": 1},
         "backup": {
           "type": "object",

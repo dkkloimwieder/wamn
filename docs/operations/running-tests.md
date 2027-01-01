@@ -311,9 +311,28 @@ cargo test -p wamn-journey-tests --test rollout -- --ignored
 After `rollout` passes, run each remaining journey target separately.
 For `host_handover`, use the [two-worker procedure](#host-handover) below.
 Use the file name without `.rs` from `tests/journey-tests/tests` as `<name>`.
+`journey-cluster --system-database-instances <n>` defaults to one instance.
+The chart accepts one or at least three. Changing the count redeploys the platform.
+Setup waits for the requested number of ready system database instances.
+Each run replaces the key of the local object store. Before you run the command again on the same cluster, wait until the first system backup is complete.
+If you do not wait, that backup fails, and CloudNativePG starts the next one only at the next scheduled time.
+Run `system_failover` alone on a fresh cluster with three instances. Only `smoke` may run before it.
+
+```bash
+cargo xtask journey-cluster --chart <bundle> --system-database-instances 3
+cargo test -p wamn-journey-tests --test system_failover -- --ignored --nocapture
+```
+
+The journey revokes an org administrator's access and deletes the primary pod while users sign in and control creates projects.
+It checks the new primary, replacement pods, streaming replicas, confirmed writes, renewal of every successful sign-in, continued access refusal and identity and control restarts.
+After setup it waits a minute for the password request limits to reset, then rotates through four users.
+Each loop measures `outage_ms` from the start of the first failed attempt to the start of the attempt following the last failure (zero without failures), with one-second resolution for writes and four-second resolution for sign-ins.
+It prints request gaps, failure counts, promotion and readiness times and container restart counts.
+Set `WAMN_RESULTS` to save these measurements and individual attempts in `$WAMN_RESULTS/system-failover/summary.json`.
+
 Give `backup_restore` and `system_restore` separate, fresh journey clusters. Run each alone.
 `backup_restore` checks the default backup settings and status. It deletes the project database and its volumes, restores the database, then restores it to a specific time.
-`system_restore` checks the system backup, then deletes the system database and its volumes.
+Run `system_restore` also with `--system-database-instances 3`. It checks the system backup, then deletes the system database and its volumes.
 It makes sure that deploy requires a database choice, that restore ends old sessions and that a second deploy keeps the new session.
 It then deletes the project data and makes sure that the Cluster and ObjectStore are gone.
 Recreate the cluster after either test before you run another journey.

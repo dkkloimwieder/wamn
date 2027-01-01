@@ -1,3 +1,6 @@
+{{- define "wamn-platform.gcpRegion" -}}
+{{- regexReplaceAll "-[a-z]$" .Values.gcp.zone "" -}}
+{{- end -}}
 {{- if eq .Values.provider "gcp" }}
 apiVersion: v1
 kind: ConfigMap
@@ -7,6 +10,6 @@ metadata:
 data:
   cluster: {{ .Values.gcp.clusterName | quote }}
   project: {{ .Values.gcp.projectId | quote }}
-  region: {{ regexReplaceAll "-[a-z]$" .Values.gcp.zone "" | quote }}
+  region: {{ include "wamn-platform.gcpRegion" . | quote }}
   bucket: {{ .Values.gcp.buckets.otel | quote }}
 {{- end }}

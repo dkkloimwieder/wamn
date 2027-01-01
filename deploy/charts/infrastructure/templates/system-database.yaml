@@ -14,7 +14,7 @@
 {{- if and $settings.recovery (not $destination) }}
 {{- fail "System recovery requires postgres.backup." }}
 {{- end }}
-{{- if and $destination (not (.Values.objectStore | default dict).egress) }}
+{{- if and $destination (eq $destination.provider "s3") (not (.Values.objectStore | default dict).egress) }}
 {{- fail "postgres.backup requires objectStore.egress" }}
 {{- end }}
 {{- $serverTlsName := $system.serverTls }}
@@ -150,8 +150,14 @@ metadata:
   namespace: {{ $namespace }}
 spec:
   serviceAccountName: {{ $account }}
-  instances: 1
-  enablePDB: false
+  instances: {{ int $system.instances }}
+  enablePDB: {{ $system.replicated }}
+  {{- if $system.replicated }}
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: preferred
+  {{- end }}
   imageName: {{ include "wamn-platform.postgresImage" . | quote }}
   primaryUpdateStrategy: unsupervised
   # Disable the password and keep the instance manager's local peer access.
@@ -193,6 +199,13 @@ spec:
         matchLabels:
           app.kubernetes.io/component: {{ $system.sqlName }}
   postgresql:
+    {{- if $system.replicated }}
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+      failoverQuorum: true
+    {{- end }}
     pg_hba:
       - hostssl {{ $database }} {{ $system.identityRole.name }} all cert
       {{- range $family := keys $poolers.names | sortAlpha }}

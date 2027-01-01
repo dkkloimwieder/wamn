@@ -1,4 +1,3 @@
-{{- if eq .Values.provider "kind" }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: allow-edge-egress, namespace: hosts}
@@ -37,14 +36,20 @@ spec:
           podSelector:
             matchLabels: {k8s-app: kube-dns}
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
-    {{- range .Values.apiServer }}
-    - to: [{ipBlock: {cidr: {{ .cidr | quote }}}}]
-      ports: [{port: {{ .port }}, protocol: TCP}]
+    {{- $destinations := .Values.apiServer }}
+    {{- if eq .Values.provider "gcp" }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: node-local-dns}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    {{- $destinations = concat $destinations (required "Set gcpEdgeEgress." .Values.gcpEdgeEgress) }}
     {{- end }}
     {{- with and (.Values.objectStore | default dict).address .Values.objectStore }}
-    {{- range .egress }}
+    {{- $destinations = concat $destinations .egress }}
+    {{- end }}
+    {{- range $destinations }}
     - to: [{ipBlock: {cidr: {{ .cidr | quote }}}}]
       ports: [{port: {{ .port }}, protocol: TCP}]
     {{- end }}
-    {{- end }}
-{{- end }}

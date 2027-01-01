@@ -28,6 +28,31 @@ The system SQL Job requires `credential_root` in `database.json` in the `wamn-sy
 If the field is missing, upgrade infrastructure with `--only infrastructure` from the same bundle before the platform upgrade.
 Run the infrastructure install when you change the kind value `envDefaultCpuMillicores`. The infrastructure release writes this value for new environments.
 
+`systemDatabase.instances` defaults to 1. Use 1 or at least 3. Both charts reject 2, even on the first install pass.
+With 3 instances on separate nodes, the database can lose one node or pod without losing a confirmed write.
+You can upgrade nodes one at a time. The scheduler prefers separate nodes.
+The primary waits for any one standby to confirm each write. CloudNativePG uses a quorum for failover and a disruption budget for planned maintenance.
+If two of the three instances fail at once, writes wait.
+Replication cannot cover cluster or region loss or undo a mistaken delete.
+Use [backups](backup-and-recovery.md) for cluster loss or a mistaken delete. Recovery stays within one region.
+
+Plan a change from 1 to 3 for a quiet time. Writes wait until the first standby follows the primary.
+In two runs on kind, the longest wait of a write was 16.7 seconds and 18.5 seconds. We have not measured this wait on GKE.
+
+The `system_failover` journey deletes the pod of the primary without a grace period. We measured these times on kind in two runs, on one computer:
+
+| Measurement | Run 1 | Run 2 |
+| --- | --- | --- |
+| Another instance is the primary | 24 s | 27 s |
+| Control writes fail | 22 s | 28 s |
+| Sign-in fails | 16 s | 24 s |
+| Three instances are ready again | not reached (`wamn-rnp3y`, fixed) | 51 s |
+
+The times start at the deletion, except the two failure times. These start at the first failed request.
+No confirmed write was lost. We have not measured these times on GKE.
+
+With 3 or more instances, each system Pooler runs two pods. Each `postgres.pooler.*.maxDbConnections` cap covers the whole endpoint.
+
 NATS runs three members, including on kind. Each member runs JetStream.
 On kind, each NATS member pod requests 70 millicores of CPU, for a total of 210 millicores across all three pods.
 Each project has a [Data change stream and a Topic stream](../architecture/platform-services.md#events). Both use three replicas. Consumers inherit the three replicas from their stream.
@@ -656,7 +681,8 @@ For the first org and environment, start at step 1. Return here at step 3. [GKE 
 <a id="gke-platform-values"></a>
 
 On the first install, copy the GCP values file to `platform-gcp.yaml`. [GCP values](../../deploy/charts/platform/values-gcp.yaml)
-On upgrades, keep `platform-gcp.yaml`. Update the mail fields in that file.
+Set `gcp.projectId` and `gcp.projectNumber` together. Quote the project number as a string of digits without a leading zero.
+On upgrades, keep `platform-gcp.yaml`. Add `gcp.projectNumber` if it is missing. Update the mail fields in that file.
 Set `registryEgress` to the restricted address range and port for Artifact Registry on GKE.
 
 ```yaml
@@ -681,6 +707,7 @@ export HELM_REGISTRY_CONFIG='/absolute/path/to/docker/config.json'
 export WAMN_RELEASE_CHART='<published OCI digest reference>'
 ```
 
+Before deploy, select a `gcloud` login with the [permissions for keys and backup buckets](gcp.md#operator-permissions).
 Install infrastructure first so that it creates the `platform` namespace.
 
 ```bash
@@ -1729,7 +1756,7 @@ Applications on one hostname share a browser session. Administrators sign in sep
 The Google Cloud edge uses a GKE Gateway. [Gateway commands](gcp.md#inspect-the-edge-gateway)
 On non-GCP clusters, the infrastructure chart installs the default ingress controller. The ingress terminates TLS with the serving certificate from cert-manager.
 The Rust front owns response headers and proxies password requests to identity over HTTPS.
-Edge egress stays open on GCP so that the proxy can reach its web bucket.
+On GCP, the edge reaches its web bucket through the restricted Google API range. Set up [private DNS](gcp.md#private-dns-zones) first.
 The edge keeps `/api` for native file requests and removes it for other API requests.
 It makes sure of the identity certificate, as it does in kind.
 
@@ -2007,9 +2034,10 @@ The registry rules allow control, the environment worker, and hosts to reach tho
 The environment and project charts allow connections to their host group and database. The edge accepts ingress from Traefik on installations that use Traefik.
 The infrastructure chart denies ingress by default in `platform` and allows traffic to the system database and its operators.
 The platform chart allows specific callers of its shared services.
-`wamn platform deploy` discovers Kubernetes API addresses for the CloudNativePG webhook and for edge egress on kind.
-On kind, edge egress allows org and env host groups, org control, identity, DNS, and the Kubernetes API.
-If `objectStore` is set, edge egress also allows its listed CIDR blocks and TCP ports.
+`wamn platform deploy` discovers Kubernetes API addresses for the CloudNativePG webhook and for edge egress.
+The edge can reach org and environment host groups, org control, identity, the collector, DNS and the Kubernetes API.
+If you set `objectStore.address`, edge egress also allows the listed CIDR blocks and TCP ports.
+On GCP, the edge can also reach NodeLocal DNSCache, the metadata server and Cloud Storage on TCP port 443 through `199.36.153.4/30`.
 Application deploy adds a public IPv4 egress policy for the TCP ports of that release's wasm integration authorities and HTTP connections.
 A bound `gcs` connection adds port 443.
 The rule excludes the platform's fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.

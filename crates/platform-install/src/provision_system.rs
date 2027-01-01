@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use sqlx::{Connection as _, PgConnection as Client, migrate::Migrator};
 use tokio::time::Instant;
 
-use wamn_postgres::connection_readiness::{connect_with_retry, wait_group_role};
+use wamn_postgres::connection_readiness::{connect_with_retry, wait_group_role, wait_role};
 use wamn_postgres::database::ConnectionConfig;
 use wamn_postgres::{ROLE_BOOTSTRAP_LOCK_KEY, migrations, record_history_sql};
 use wamn_registry::name::SYSTEM_DATABASE;
@@ -17,6 +17,9 @@ use crate::sql;
 const SYSTEM_MIGRATIONS: Migrator = sqlx::migrate!("../../deploy/sql/system");
 
 const SYSTEM_LOCK_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// CloudNativePG creates this login after PostgreSQL starts, so its CONNECT grant must wait.
+pub const STREAMING_REPLICA: &str = "streaming_replica";
 
 const CONTROL_GRANTS_SQL: &str = include_str!("../../../deploy/sql/control-grants.sql");
 const IDENTITY_ISSUER_BOOTSTRAP_GRANTS_SQL: &str =
@@ -91,7 +94,8 @@ async fn recover_at(client: &mut Client, archive: &str, minutes: i64) -> anyhow:
     Ok(())
 }
 
-/// Install the control store and Pooler authentication, then record the platform domain.
+/// Install the control store, Pooler authentication and replica access to postgres,
+/// then record the platform domain.
 pub async fn install_system(
     client: &mut Client,
     pooler_input: &str,
@@ -125,6 +129,7 @@ async fn record_platform_domain(
 }
 
 async fn install_pooler_auth(admin: &mut Client) -> anyhow::Result<()> {
+    wait_role(admin, &STREAMING_REPLICA.parse()?).await?;
     let mut transaction = admin
         .begin()
         .await

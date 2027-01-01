@@ -1,6 +1,7 @@
 //! Platform, org, and env installation workflows.
 
 pub mod env_install;
+mod google;
 pub mod install;
 pub mod org;
 pub mod org_install;

@@ -14,6 +14,9 @@
   (printf "%s-allow-host-to-trace-collector" $host)
   (printf "%s-allow-host-to-project-databases" $host) }}
 {{- $projectPolicies := list $policies.databaseClients $policies.workerToDatabase $policies.operator $policies.replication $policies.objectStorage }}
+{{- with $policies.peers }}
+{{- $projectPolicies = append $projectPolicies . }}
+{{- end }}
 {{- $readerPolicies := list $policies.cdcPostgres $policies.cdcNats }}
 apiVersion: v1
 kind: ServiceAccount

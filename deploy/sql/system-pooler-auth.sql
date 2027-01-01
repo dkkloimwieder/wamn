@@ -39,5 +39,7 @@ REVOKE ALL ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON SCHEMA wamn_pooler FROM PUBLIC, wamn_pooler_auth;
 REVOKE ALL ON FUNCTION wamn_pooler.lookup_login(text, text) FROM PUBLIC, wamn_pooler_auth;
 GRANT CONNECT ON DATABASE postgres TO wamn_pooler_auth;
+-- An old primary connects to postgres before it rejoins the cluster.
+GRANT CONNECT ON DATABASE postgres TO streaming_replica;
 GRANT USAGE ON SCHEMA wamn_pooler TO wamn_pooler_auth;
 GRANT EXECUTE ON FUNCTION wamn_pooler.lookup_login(text, text) TO wamn_pooler_auth;

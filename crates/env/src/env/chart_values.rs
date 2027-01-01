@@ -60,15 +60,19 @@ pub(super) fn project_values<'a>(
 /// Allow the database to reach storage only for backup or recovery.
 ///
 /// # Errors
-/// Returns an error when a destination has no egress rules.
+/// Returns an error when S3 has no egress rules, or when the list is empty.
 pub fn set_backup_egress(values: &mut Value, store: Option<&Value>) -> anyhow::Result<()> {
-    if !values["cluster"]["backup"].is_null() {
-        let rules = store
-            .and_then(|store| store["egress"].as_array())
-            .filter(|rules| !rules.is_empty())
-            .context("PostgreSQL backup requires objectStore.egress")?;
-        values["networkPolicy"]["objectStorage"] = json!(rules);
+    let backup = &values["cluster"]["backup"];
+    if backup.is_null() {
+        return Ok(());
     }
+    values["networkPolicy"]["objectStorage"] = match store
+        .and_then(|store| store["egress"].as_array())
+    {
+        Some(rules) if !rules.is_empty() => json!(rules),
+        None if backup["provider"] == "gcs" => wamn_platform_install::org::gcp_api_destinations(),
+        _ => anyhow::bail!("PostgreSQL backup requires objectStore.egress"),
+    };
     Ok(())
 }
 
