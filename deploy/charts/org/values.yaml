@@ -8,6 +8,7 @@ networkPolicy:
   registry: []
 registry: localhost:5001
 control:
+  replicas: 1
   credentialJobUid: ""
   image: ""
   resources:

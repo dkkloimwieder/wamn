@@ -1386,6 +1386,21 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
             .any(|port| port["name"] == liveness["port"])
     );
     assert_eq!(deployment["spec"]["replicas"], 1);
+    assert_eq!(deployment["spec"]["strategy"]["type"], "Recreate");
+    let tolerations = deployment["spec"]["template"]["spec"]["tolerations"]
+        .as_array()
+        .expect("reader tolerations");
+    for key in [
+        "node.kubernetes.io/unreachable",
+        "node.kubernetes.io/not-ready",
+    ] {
+        assert!(tolerations.iter().any(|t| {
+            t["key"] == key
+                && t["operator"] == "Exists"
+                && t["effect"] == "NoExecute"
+                && t["tolerationSeconds"] == 30
+        }));
+    }
     values["cdcReader"]["pause"] = true.into();
     let paused = template_chart("project", &release, &namespace, &values)?;
     let reader = paused

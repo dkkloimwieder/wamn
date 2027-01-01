@@ -56,6 +56,9 @@ data:
   {{- with .Values.hostCoreInstances }}
   hostCoreInstances: {{ printf "%d" (int64 .) | quote }}
   {{- end }}
+  {{- with .Values.control.replicas }}
+  controlReplicas: {{ printf "%d" (int64 .) | quote }}
+  {{- end }}
   postgresImage: {{ include "wamn-platform.postgresImage" . | quote }}
   {{- with .Values.postgres.backup }}
   {{- if and (eq .provider "s3") (not ($.Values.objectStore | default dict).egress) }}

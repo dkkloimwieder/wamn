@@ -1,10 +1,98 @@
-//! The org install reads the host core instance limit that the platform chart writes.
+//! Platform settings passed to the infrastructure and org charts.
 
 use std::path::Path;
 
 use serde_json::Value;
 use wamn_platform_install::org::{Provider, org_values};
 use wamn_test_infrastructure::containers::{PLATFORM_CHART, render_platform_with};
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn operators_and_control_prefer_separate_nodes() -> anyhow::Result<()> {
+    use serde_json::json;
+    use wamn_platform_install::install::infrastructure_overrides;
+    use wamn_test_infrastructure::helm::template;
+
+    // Helm merges maps across values files and replaces lists and scalars.
+    fn merge_values(base: &mut Value, overrides: Value) {
+        match (base, overrides) {
+            (Value::Object(base), Value::Object(overrides)) => {
+                for (name, value) in overrides {
+                    merge_values(base.entry(name).or_insert(Value::Null), value);
+                }
+            }
+            (base, value) => *base = value,
+        }
+    }
+
+    let charts = Path::new(PLATFORM_CHART).parent().unwrap();
+    let infrastructure = charts.join("infrastructure");
+    let org = charts.join("org");
+    let version = |chart: &Path| -> anyhow::Result<Value> {
+        let mut metadata: Value =
+            serde_saphyr::from_slice(&std::fs::read(chart.join("Chart.yaml"))?)?;
+        Ok(metadata["version"].take())
+    };
+    let triple = wamn_registry::Triple::new("acme".parse()?, "prod".parse()?, "billing".parse()?);
+    let database =
+        wamn_postgres::database::connection_for(&triple, &"abcd1234".parse()?, "acme--prod");
+    for (file, count) in [("values-kind.yaml", 1), ("values-gcp.yaml", 2)] {
+        let mut values: Value =
+            serde_saphyr::from_slice(&std::fs::read(Path::new(PLATFORM_CHART).join(file))?)?;
+        let mut entry = json!({
+            "chart":infrastructure, "version":version(&infrastructure)?,
+            "name":"wamn-infrastructure", "namespace":"platform", "values":values
+        });
+        let overrides = infrastructure_overrides(&[], &values)?;
+        merge_values(&mut entry["values"], overrides);
+        let operators = template(
+            &entry,
+            &[
+                "charts/cloudnative-pg/templates/deployment.yaml",
+                "charts/plugin-barman-cloud/templates/deployment.yaml",
+            ],
+        )?;
+        let digest = "a".repeat(64);
+        values["appChart"] = format!("oci://registry.example/wamn/app@sha256:{digest}").into();
+        values["systemSql"]["image"] = format!("registry.example/control@sha256:{digest}").into();
+        values["registryEgress"] = json!([{"cidr":"192.0.2.1/32","port":443}]);
+        let platform = render_platform_with(values, &["templates/org-provisioning.yaml"])?;
+        let inputs = &platform
+            .iter()
+            .find(|o| o["metadata"]["name"] == "wamn-org-inputs")
+            .unwrap()["data"];
+        let provider = Provider::from_inputs(inputs)?;
+        let values = org_values(inputs, provider, &database, &triple.org, &[])?;
+        let objects = template(
+            &json!({
+                "chart":org, "version":version(&org)?, "name":"wamn-org",
+                "namespace":wamn_kubernetes::helm::org_release_namespace(triple.org.as_str()),
+                "values":values
+            }),
+            &["templates/control.yaml"],
+        )?;
+        let control = objects.iter().find(|o| o["kind"] == "Deployment").unwrap();
+        let strategy = &control["spec"]["strategy"];
+        assert_eq!(strategy["type"], "RollingUpdate");
+        assert_eq!(strategy["rollingUpdate"]["maxSurge"], 1);
+        assert_eq!(strategy["rollingUpdate"]["maxUnavailable"], 0);
+        for deployment in operators.iter().chain([control]) {
+            let spec = &deployment["spec"];
+            assert_eq!(spec["replicas"], count);
+            let affinity = &spec["template"]["spec"]["affinity"]["podAntiAffinity"];
+            assert!(affinity["requiredDuringSchedulingIgnoredDuringExecution"].is_null());
+            let preferences = affinity["preferredDuringSchedulingIgnoredDuringExecution"]
+                .as_array()
+                .unwrap();
+            assert!(preferences.iter().any(|preference| {
+                let term = &preference["podAffinityTerm"];
+                term["topologyKey"] == "kubernetes.io/hostname"
+                    && term["labelSelector"] == spec["selector"]
+            }));
+        }
+    }
+    Ok(())
+}
 
 /// Helm reads a value as a float, so a large count must still render as an integer.
 #[test]

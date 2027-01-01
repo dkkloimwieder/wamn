@@ -312,6 +312,9 @@ identity:
       memory: 128Mi
     limits:
       memory: 512Mi
+control:
+  # Null keeps the org chart default.
+  replicas: null
 edge:
   image: ""
   # Edge pods. Each pod serves any request, so any count of 1 or more is correct.
