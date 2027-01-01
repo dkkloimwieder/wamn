@@ -108,7 +108,7 @@ Spot checks on main, to show this group is still open: the wait is still called 
 | 1, host shutdown and two hosts | The cluster test, and the three points ruled on its result. Beads `wamn-5irew`, `wamn-in5yf`, `wamn-0vdmr` and `wamn-ma497` describe the same handover. `wamn-ma497` merged on 2026-12-29, and its open point about event messages is `wamn-12e7l`. The acceptance branch already changes it (`838c9f3ca`, `ed2385a2f`). Check each bead against A1's result before any new work (I). |
 | 14, forged OAuth callback | Part 1 is built (epic `wamn-1yvn7`). The console finishes sign-in without a separate cookie or signed state. The `console` browser journey covers this flow. It passed on kind on 2026-12-31, and `smoke` passed there on the same day. No run on GCP and no real outside provider yet. |
 | 21, what `mgmt` carries | Done on main at `b9b103cd5`. |
-| 23, control assumes one pod | Control is read and corrected for two pods (`wamn-der5n.39`, 2027-01-01). The kind run with two control pods and a read of the web proxy are open. |
+| 23, control assumes one pod | Control is read and corrected for two pods (`wamn-der5n.39`, 2027-01-01). The kind run with two control pods passed on the same day. A read of the web proxy is open. |
 | 24, `apps/` folder, integration catalog | Nothing open. A build. Durable integration state (24.3) moved to group G. |
 | 26, configuration without a build | Nothing open. A build. |
 | RET-01, stream retention | Not an owner decision. Document the limit and measure it, as 27.2 says. |
@@ -152,7 +152,7 @@ Shown on GKE:
 
 - The identity key table opened after the restore of the lost cluster, with its key in Cloud KMS. This key outlived the cluster.
 
-The check found faults. Epic `wamn-der5n.39` corrects them in code, and no cluster ran the corrections yet:
+The check found faults. Epic `wamn-der5n.39` corrects them in code. The corrections ran on kind on 2027-01-01, but not on GKE:
 
 - Identity stayed not ready after the loss of the primary (`wamn-der5n.33`), and control then refused calls (`wamn-der5n.34`).
 - `wamn org create` failed during the restore of a lost cluster if a project was active (`wamn-der5n.38`).
@@ -881,7 +881,13 @@ Keep the increment convention explicit. With the current boundary, a source even
 - A repeated `wamn org create` changed the control password while the old pods still ran. It now keeps a password that still fits the login.
 - The loop and an invitation, and the loop and a role revoke, could lock rows in opposite order. They now use the same order.
 
-Not run with two control pods on a cluster yet. The web proxy is not read for two pods.
+**Run with two control pods on 2027-01-01.** `smoke`, `system_failover` and `console` passed on one kind cluster at `7ea5d20ee`. The cluster had three system database instances and two pods each for control, identity, the CloudNativePG operator and the backup plugin.
+
+- In `system_failover`, no control or identity pod restarted, and no confirmed write was lost.
+- The new primary was ready 33 s after the loss. Writes failed for 46 s and sign-in for 44 s. In the run before, with one control pod, the times were 27 s, 28 s and 24 s.
+- The longer time came from PostgreSQL. A commit waits for one standby, and the standby needed 22 s to follow the new primary (`wamn-der5n.39.7`).
+
+Still open: the code of the web proxy is not read for two control pods. `system_restore` did not run again after its change to the new restore steps.
 
 ### 24. The `apps/` folder, the integration catalog, durable integration state and connection diagnostics
 
