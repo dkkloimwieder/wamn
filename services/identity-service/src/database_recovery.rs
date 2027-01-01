@@ -1,39 +1,9 @@
 //! Database recovery when established TCP connections stop carrying replies.
 
 use super::*;
-use tokio::net::TcpStream;
-use tokio::sync::watch;
 use tokio::time::timeout;
+use wamn_test_infrastructure::containers::relay;
 use wamn_test_infrastructure::database::{PASSWORD, system};
-
-async fn relay(url: &mut url::Url) -> watch::Sender<bool> {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream = url.socket_addrs(|| None).unwrap()[0];
-    url.set_port(Some(listener.local_addr().unwrap().port()))
-        .unwrap();
-    let (online, state) = watch::channel(true);
-    tokio::spawn(async move {
-        loop {
-            let (mut client, _) = listener.accept().await.unwrap();
-            let mut state = state.clone();
-            let forward = *state.borrow_and_update();
-            tokio::spawn(async move {
-                if forward {
-                    let mut server = TcpStream::connect(upstream).await.unwrap();
-                    tokio::select! {
-                        biased;
-                        _ = state.changed() => {}
-                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
-                    }
-                }
-                // Only new connections recover. Keep this socket open until teardown.
-                while state.changed().await.is_ok() {}
-                drop(client);
-            });
-        }
-    });
-    online
-}
 
 async fn get(service: &IdentityService, path: &str) -> StatusCode {
     let (client, server) = tokio::io::duplex(8192);

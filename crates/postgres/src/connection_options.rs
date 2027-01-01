@@ -11,7 +11,7 @@ use sqlx::{
 };
 
 use tokio::net::lookup_host;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::database::{ConnectionConfig, credential_directory};
 
@@ -217,6 +217,16 @@ pub async fn pool(input: &str, max_connections: u32) -> anyhow::Result<sqlx::PgP
     Ok(sqlx::postgres::PgPoolOptions::new()
         .max_connections(max_connections)
         .acquire_timeout(CONNECT_TIMEOUT)
+        .test_before_acquire(false)
+        .before_acquire(|connection, _| {
+            Box::pin(async move {
+                match timeout(Duration::from_secs(1), connection.ping()).await {
+                    Ok(Ok(())) => Ok(true),
+                    // SQLx logs the error and closes hard. Ok(false) closes gracefully.
+                    _ => Err(std::io::Error::other("idle database ping failed").into()),
+                }
+            })
+        })
         .connect_lazy_with(connect_options(input).await?))
 }
 

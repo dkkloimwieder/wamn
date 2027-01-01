@@ -15,6 +15,8 @@ use testcontainers::{
     core::{CmdWaitFor, ExecCommand, IntoContainerPort as _, WaitFor},
     runners::AsyncRunner as _,
 };
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use url::Url;
 
 /// The platform chart directory used by the test fixtures.
@@ -123,6 +125,37 @@ impl fmt::Debug for Postgres {
             .field("container_id", &self.container.id())
             .finish_non_exhaustive()
     }
+}
+
+/// Route the URL through a relay. Sending false stalls connections until teardown.
+/// Sending true restores forwarding for new connections only.
+pub async fn relay(url: &mut Url) -> watch::Sender<bool> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = url.socket_addrs(|| None).unwrap()[0];
+    url.set_port(Some(listener.local_addr().unwrap().port()))
+        .unwrap();
+    let (online, state) = watch::channel(true);
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut state = state.clone();
+            let forward = *state.borrow_and_update();
+            tokio::spawn(async move {
+                if forward {
+                    let mut server = TcpStream::connect(upstream).await.unwrap();
+                    tokio::select! {
+                        biased;
+                        _ = state.changed() => {}
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
+                    }
+                }
+                // Only new connections recover. Keep this socket open until teardown.
+                while state.changed().await.is_ok() {}
+                drop(client);
+            });
+        }
+    });
+    online
 }
 
 /// Start a fresh Postgres server and authenticate over verified TLS.
