@@ -3,7 +3,7 @@
 use sqlx::{PgConnection, PgPool, types::Json};
 use uuid::Uuid;
 use wamn_identity_protocol::PrincipalId;
-use wamn_registry::{EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix};
+use wamn_registry::{EnvName, OrgId, ProjectId, instance_suffix::InstanceSuffix};
 use wamn_routes::host_wire::{
     EnvListResultEnvState, UserAccessEnv, UserAccessProject, UserAccessRequest,
 };
@@ -127,35 +127,6 @@ pub(crate) async fn status_mirrors(
     .collect()
 }
 
-/// List active project databases with applied configuration.
-pub(crate) async fn configured_project_deployments(
-    pool: &PgPool,
-    org: &OrgId,
-) -> Result<Vec<(Triple, InstanceSuffix)>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT project, env, instance_suffix FROM registry.project_env
-         WHERE org=$1 AND active AND schema_mode IS NOT NULL ORDER BY project, env",
-    )
-    .bind(org.as_str())
-    .fetch_all(pool)
-    .await?;
-    deployment_coordinates(org, rows)
-}
-
-fn deployment_coordinates(
-    org: &OrgId,
-    rows: Vec<(String, String, String)>,
-) -> Result<Vec<(Triple, InstanceSuffix)>, sqlx::Error> {
-    rows.into_iter()
-        .map(|(project, env, instance)| {
-            let project = wamn_postgres::decode_text(project, 0)?;
-            let env = wamn_postgres::decode_text(env, 1)?;
-            let instance = wamn_postgres::decode_text(instance, 2)?;
-            Ok((Triple::new(org.clone(), env, project), instance))
-        })
-        .collect()
-}
-
 /// Count memberships in a project environment under the current transaction identity.
 ///
 /// # Errors
@@ -239,22 +210,22 @@ pub(crate) async fn login_matches_org(
         .await
 }
 
-/// Serialize first-owner requests across control processes for this organization.
+/// Order authority checks and writes across control pods before locking memberships.
 ///
 /// # Errors
 /// Returns an error if the transaction lock cannot be acquired.
-pub(crate) async fn lock_first_owner(
+pub(crate) async fn lock_org_authority(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org: &OrgId,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("wamn:first-owner:{org}"))
+        .bind(format!("wamn:org-authority:{org}"))
         .execute(&mut **transaction)
         .await?;
     Ok(())
 }
 
-/// Read the owner role status and the transaction actor.
+/// Read the owner role status.
 ///
 /// # Errors
 /// Returns an error if the role rows cannot be read.
@@ -263,10 +234,9 @@ pub(crate) async fn org_role_holders(
     org: &OrgId,
     role: &str,
     email: &str,
-) -> Result<(bool, bool, Uuid), sqlx::Error> {
+) -> Result<(bool, bool), sqlx::Error> {
     sqlx::query_as(
-        "SELECT count(*) > 0, COALESCE(bool_or(p.email = $3), false),
-                wamn_authority.current_principal_id()
+        "SELECT count(*) > 0, COALESCE(bool_or(p.email = $3), false)
            FROM identity.org_role r LEFT JOIN identity.principal p ON p.id = r.principal_id
           WHERE r.org = $1 AND r.role = $2",
     )

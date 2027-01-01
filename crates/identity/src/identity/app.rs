@@ -109,6 +109,12 @@ async fn apply_authority(
     let Some(authority) = change.authority else {
         return user::disable_project_user(target, principal).await;
     };
+    let user = AppUser {
+        principal_id: principal,
+        email: &authority.email,
+        display_name: &authority.display_name,
+    };
+    write_user(target, issuer, user).await?;
     if change.clear_roles {
         sqlx::query("DELETE FROM platform.user_role WHERE user_id = $1")
             .bind(Uuid::from(*principal))
@@ -116,11 +122,5 @@ async fn apply_authority(
             .await
             .map_err(|error| database_error(&error))?;
     }
-    let user = AppUser {
-        principal_id: principal,
-        email: &authority.email,
-        display_name: &authority.display_name,
-    };
-    write_user(target, issuer, user).await?;
     project_administration(target, principal, authority.admin).await
 }

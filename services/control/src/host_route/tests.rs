@@ -92,6 +92,65 @@ async fn restore_inactive_env_over_newer_active_copy() -> anyhow::Result<()> {
     restore_env_status(false).await
 }
 
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn first_owner_recorded_before_restore_gets_admin_on_retention() -> anyhow::Result<()> {
+    use wamn_identity::identity::create_or_reuse_user;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+    use wamn_test_infrastructure::{database, identity};
+
+    let system = database::system().await?;
+    let mut admin = system.admin().await?;
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    sqlx::raw_sql(
+        "INSERT INTO registry.project (org, id) VALUES ('acme', 'alpha');
+         SELECT registry.provision_env('acme', 'dev');
+         INSERT INTO registry.project_env (org, env, project, instance_suffix, schema_mode)
+         VALUES ('acme', 'dev', 'alpha', 'a1b2c3d4', 'migrate');",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let email = "owner@example.invalid";
+    let user = create_or_reuse_user(&mut tx, email, "Owner").await?;
+    tx.commit().await?;
+
+    let org = "acme".parse()?;
+    let login = &system.control_login;
+    let url = system.login_url(login.login.as_str(), &login.password)?;
+    let writer = Writer::new(url.to_string(), wamn_postgres::connect(url.as_str()).await?);
+    let status =
+        crate::control_route::users::record_first_owner(&writer, &org, email, &user.principal_id)
+            .await?;
+    assert_eq!(status, hyper::StatusCode::NO_CONTENT);
+
+    let control = wamn_postgres::pool(url.as_str(), 1).await?;
+    identity::project(&system.postgres, "alpha_dev").await;
+    let login = system
+        .postgres
+        .database_url("alpha_dev", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
+    crate::retention::identities(
+        &control,
+        &org,
+        &system.identity_issuer,
+        &mut crate::retention::HistoryPositions::default(),
+        |triple, instance| {
+            let login = login.as_str().parse().map_err(anyhow::Error::from);
+            std::future::ready((triple, instance, login))
+        },
+    )
+    .await?;
+    let mut observer = database::observer(&system.postgres, "alpha_dev").await?;
+    let active_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM platform.\"user\" u JOIN platform.user_role r ON r.user_id=u.id
+         WHERE u.id=$1 AND u.type='user' AND u.active AND r.role_name='admin')",
+    )
+    .bind(uuid::Uuid::from(user.principal_id))
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(active_admin);
+    Ok(())
+}
+
 async fn restore_env_status(active: bool) -> anyhow::Result<()> {
     use crate::control_sql::status_mirrors;
     use wamn_env::env_org::set_env_status;
@@ -675,6 +734,116 @@ async fn activity_test_org(
     .await?;
     seed.commit().await?;
     Ok((database, control_url.to_string(), principal))
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn two_control_pods_cannot_revoke_both_org_admins() -> anyhow::Result<()> {
+    use sqlx::Connection as _;
+    use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
+    use wamn_app::native_routes::{DeliveryError, Refusal};
+    use wamn_identity::identity::{create_or_reuse_user, org::invite_member};
+    use wamn_identity_protocol::records::MemberGrants;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+    use wamn_routes::{HostOperation, HostRouteSet};
+
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    wamn_test_infrastructure::identity::system(&postgres).await;
+    let org: OrgId = "mutual-revoke".parse()?;
+    let (database, control_url, first) =
+        activity_test_org(&postgres, name::SYSTEM_DATABASE, &org).await?;
+    let mut admin = wamn_postgres::connect(database.as_str()).await?;
+    let mut seed = provisioning_transaction(&mut admin).await?;
+    let second = create_or_reuse_user(&mut seed, "second@example.invalid", "Second")
+        .await?
+        .principal_id;
+    invite_member(
+        &mut seed,
+        &second,
+        &org,
+        &MemberGrants {
+            org_admin: true,
+            ..MemberGrants::default()
+        },
+    )
+    .await?;
+    seed.commit().await?;
+
+    let pod = async |database| {
+        let issuer = "https://identity.example.invalid";
+        let verifier = AccessTokenVerifier::new(
+            issuer,
+            &format!("{issuer}/.well-known/jwks.json"),
+            &name::org_audience(&org),
+            &["EdDSA".into()],
+            |_| Ok(PublicKeys(json!({"keys": []}))),
+        )?;
+        control_delivery(
+            database,
+            org.clone(),
+            issuer,
+            ControlRouteAuthenticator::new(verifier),
+        )
+        .await
+    };
+    let (a, _server_a) = pod(control_url.clone()).await?;
+    let (b, _server_b) = pod(control_url).await?;
+    let (id, attachment) = HostRouteSet::Control
+        .attachments()
+        .find(|(_, attachment)| attachment.route.operation == HostOperation::OrgAdminRevoke)
+        .context("org admin revoke route")?;
+    let revoke = async |pod: &HostRouteDelivery, caller, target: PrincipalId| {
+        let caller = AuthenticatedCaller::new(
+            id.clone(),
+            caller,
+            CredentialType::Session,
+            false,
+            HashSet::new(),
+            None,
+        );
+        pod.handle(attachment, &caller, json!({"principal_id": target}))
+            .await
+    };
+
+    let mut held = admin.begin().await?;
+    crate::control_sql::lock_org_authority(&mut held, &org).await?;
+    let release = async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+            )
+            .fetch_one(&mut *held)
+            .await?;
+            if waiting == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        held.commit().await
+    };
+    let (left, right, released) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            revoke(&a, first, second),
+            revoke(&b, second, first),
+            release
+        )
+    })
+    .await?;
+    released?;
+    let winner = match (left, right) {
+        (Ok(_), Err(Refusal::Delivery(DeliveryError::PermissionDenied(_)))) => first,
+        (Err(Refusal::Delivery(DeliveryError::PermissionDenied(_))), Ok(_)) => second,
+        _ => anyhow::bail!("expected one successful revoke and one permission denial"),
+    };
+    let remaining: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT principal_id FROM identity.org_role WHERE org=$1 AND role=$2")
+            .bind(org.as_str())
+            .bind(wamn_identity::control_admission::ORG_ADMIN_ROLE)
+            .fetch_all(&mut admin)
+            .await?;
+    assert_eq!(remaining, [uuid::Uuid::from(winner)]);
+    Ok(())
 }
 
 #[tokio::test]

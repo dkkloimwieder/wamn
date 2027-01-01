@@ -218,10 +218,6 @@ pub(crate) async fn first_owner(
     email: &str,
 ) -> anyhow::Result<hyper::StatusCode> {
     use hyper::StatusCode;
-    use wamn_authentication::administration::{AppTarget, read_project_authority};
-    use wamn_identity::control_admission::ORG_ADMIN_ROLE;
-    use wamn_identity::identity::org::lock_membership;
-    use wamn_identity_protocol::PlatformComponent;
 
     let display_name = email.trim().split('@').next().unwrap_or_default();
     let display_name = &display_name[..display_name.floor_char_boundary(200)];
@@ -229,23 +225,38 @@ pub(crate) async fn first_owner(
         return Ok(StatusCode::BAD_REQUEST);
     }
 
-    let identity = &handlers.identity;
-    let user = match create_identity(identity, email, display_name).await {
+    let user = match create_identity(&handlers.identity, email, display_name).await {
         Ok(user) => user,
         Err(Refusal::Declared(_)) => return Ok(StatusCode::BAD_REQUEST),
         Err(Refusal::Failed(error)) => return Err(error),
         Err(Refusal::Delivery(_)) => unreachable!("identity creation does not route requests"),
     };
-    let org = &handlers.org;
-    let mut writer = handlers.writer.lock().await?;
+    let status =
+        record_first_owner(&handlers.writer, &handlers.org, email, &user.principal_id).await?;
+    if status == StatusCode::NO_CONTENT && !user.enrolled {
+        handlers.identity.invite(&user.principal_id).await?;
+    }
+    Ok(status)
+}
+
+pub(crate) async fn record_first_owner(
+    writer: &crate::writer::Writer,
+    org: &wamn_registry::OrgId,
+    email: &str,
+    principal: &PrincipalId,
+) -> anyhow::Result<hyper::StatusCode> {
+    use hyper::StatusCode;
+    use wamn_identity::control_admission::ORG_ADMIN_ROLE;
+
+    let mut writer = writer.lock().await?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut writer).await?;
+    crate::control_sql::lock_org_authority(&mut tx, org).await?;
     let registered = crate::control_sql::login_matches_org(&mut tx, org).await?;
     if !registered {
         return Ok(StatusCode::FORBIDDEN);
     }
-    crate::control_sql::lock_first_owner(&mut tx, org).await?;
-    let (has_owner, same_owner, actor) = crate::control_sql::org_role_holders(
+    let (has_owner, same_owner) = crate::control_sql::org_role_holders(
         &mut tx,
         org,
         ORG_ADMIN_ROLE,
@@ -261,57 +272,17 @@ pub(crate) async fn first_owner(
             org_admin: true,
             ..MemberGrants::default()
         };
-        if let Err(error) = invite_member(&mut tx, &user.principal_id, org, &grants).await {
+        if let Err(error) = invite_member(&mut tx, principal, org, &grants).await {
             if error.refusal() == Some(IdentityRefusal::UserInAnotherOrg) {
                 return Ok(StatusCode::CONFLICT);
             }
             return Err(error.into());
         }
-        let active = crate::control_sql::principal_active(&mut tx, &user.principal_id).await?;
+        let active = crate::control_sql::principal_active(&mut tx, principal).await?;
         if !active {
             return Ok(StatusCode::BAD_REQUEST);
         }
     }
-    let operation = PlatformComponent::Provisioning.principal_name();
-    let actor = PrincipalId::from(actor);
     tx.commit().await?;
-    drop(writer);
-
-    let deployments =
-        crate::control_sql::configured_project_deployments(&handlers.control, org).await?;
-    for (triple, instance) in deployments {
-        let login = handlers.logins.login(&triple, &instance).await?;
-        let authority = {
-            let mut connection = handlers.control.acquire().await?;
-            let mut system =
-                wamn_postgres::provisioning_transaction::provisioning_transaction(&mut connection)
-                    .await?;
-            lock_membership(&mut system, &user.principal_id, org).await?;
-            let authority = read_project_authority(
-                &mut system,
-                AppTarget {
-                    org,
-                    project: &triple.project,
-                    env: &triple.env,
-                },
-                &user.principal_id,
-            )
-            .await?;
-            system.commit().await?;
-            authority
-        };
-        super::write_app(
-            login.into(),
-            &operation,
-            &actor,
-            &user.principal_id,
-            &handlers.issuer,
-            &authority,
-        )
-        .await?;
-    }
-    if !user.enrolled {
-        identity.invite(&user.principal_id).await?;
-    }
     Ok(StatusCode::NO_CONTENT)
 }

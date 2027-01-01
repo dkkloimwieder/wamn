@@ -1,10 +1,15 @@
 //! The serialized control writer and its reconnecting Pooler client.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    ops::{Deref, DerefMut},
+    sync::Arc,
+    time::Duration,
+};
 
 use sqlx::{Connection as _, PgConnection};
 use tokio::{
-    sync::{MappedMutexGuard, Mutex, MutexGuard},
+    sync::{Mutex, OwnedMutexGuard},
     time::timeout,
 };
 
@@ -13,7 +18,44 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// The client connection that serializes writes through the transaction Pooler.
 pub(crate) struct Writer {
     database: String,
-    connection: Mutex<Option<PgConnection>>,
+    connection: Arc<Mutex<Option<PgConnection>>>,
+}
+
+type WriterLock = OwnedMutexGuard<Option<PgConnection>>;
+
+pub(crate) struct WriterGuard(Option<(WriterLock, PgConnection)>);
+
+impl Deref for WriterGuard {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.as_ref().expect("writer held until drop").1
+    }
+}
+
+impl DerefMut for WriterGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.as_mut().expect("writer held until drop").1
+    }
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        let (mut guard, mut connection) = self.0.take().expect("writer held until drop");
+        // A dropped transaction only queues ROLLBACK. Send it even if no request follows.
+        tokio::spawn(async move {
+            if responsive(&mut connection).await {
+                *guard = Some(connection);
+            }
+        });
+    }
+}
+
+async fn responsive(connection: &mut PgConnection) -> bool {
+    matches!(
+        timeout(CONNECTION_TIMEOUT, connection.ping()).await,
+        Ok(Ok(()))
+    )
 }
 
 impl fmt::Debug for Writer {
@@ -27,24 +69,24 @@ impl Writer {
     pub(crate) fn new(database: String, connection: PgConnection) -> Self {
         Self {
             database,
-            connection: Mutex::new(Some(connection)),
+            connection: Arc::new(Mutex::new(Some(connection))),
         }
     }
 
-    pub(crate) async fn lock(&self) -> anyhow::Result<MappedMutexGuard<'_, PgConnection>> {
-        let mut guard = timeout(CONNECTION_TIMEOUT, self.connection.lock())
-            .await
-            .map_err(|source| WriterError {
-                message: "control writer is busy",
-                source: source.into(),
-            })?;
+    pub(crate) async fn lock(&self) -> anyhow::Result<WriterGuard> {
+        let mut guard = timeout(
+            CONNECTION_TIMEOUT,
+            Arc::clone(&self.connection).lock_owned(),
+        )
+        .await
+        .map_err(|source| WriterError {
+            message: "control writer is busy",
+            source: source.into(),
+        })?;
         if let Some(mut connection) = guard.take()
-            && matches!(
-                timeout(CONNECTION_TIMEOUT, connection.ping()).await,
-                Ok(Ok(()))
-            )
+            && responsive(&mut connection).await
         {
-            return Ok(MutexGuard::map(guard, |stored| stored.insert(connection)));
+            return Ok(WriterGuard(Some((guard, connection))));
         }
 
         // Hold the lock during the reconnect attempt so only one caller can open a writer.
@@ -54,7 +96,7 @@ impl Writer {
                 message: "reconnect control writer",
                 source,
             })?;
-        Ok(MutexGuard::map(guard, |stored| stored.insert(connection)))
+        Ok(WriterGuard(Some((guard, connection))))
     }
 }
 
@@ -74,4 +116,29 @@ impl std::error::Error for WriterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.source.as_ref())
     }
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn dropped_transaction_releases_org_lock_while_writer_is_idle() -> anyhow::Result<()> {
+    use crate::control_sql::lock_org_authority;
+
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let database = postgres.admin_url();
+    let writer = Writer::new(database.into(), wamn_postgres::connect(database).await?);
+    let mut other = wamn_postgres::connect(database).await?;
+    let org = "acme".parse()?;
+    {
+        let mut guard = writer.lock().await?;
+        let mut transaction = guard.begin().await?;
+        lock_org_authority(&mut transaction, &org).await?;
+    }
+    let mut transaction = other.begin().await?;
+    timeout(
+        Duration::from_secs(2),
+        lock_org_authority(&mut transaction, &org),
+    )
+    .await??;
+    transaction.commit().await?;
+    Ok(())
 }
