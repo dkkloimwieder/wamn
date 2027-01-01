@@ -121,8 +121,9 @@ Compare the restored state with independent records.
 
 Use this procedure for a lost or live database. For individual rows, use a [separate Cluster](#restore-to-a-separate-cluster).
 **A restore to a specific time discards every row change after `--to` across the whole project.**
-Plan downtime for the full restore Job. On kind with a small database, the Job took 3 to 4 minutes. On GKE on 2027-01-01, it took 5 minutes 7 seconds.
-A larger database takes longer. The Job also waits for old message IDs to expire in the NATS stream.
+Plan downtime for the full restore Job. On kind with a small database, the Job took 4 to 5 minutes on 2027-01-01. On GKE on the same day, it took 5 minutes 7 seconds.
+A larger database takes longer. The Job also waits 2 minutes until the IDs of old messages expire in the NATS stream.
+If the stream never held a message, the Job skips this wait. For example, this is the case after the loss of the whole cluster with its NATS data.
 
 1. Pause traffic and writers for the project. Keep control available to operators.
 2. Check the archive and recovery window. Choose the latest available WAL or a specific time.
@@ -228,6 +229,8 @@ Do not use it to start recovery. The operator removes unwanted archives manually
    It refuses the deploy if the Cluster did not start from the requested source or writes to a different archive.
    Keep the recovery settings for later deployments.
    Infrastructure starts `platform/wamn-pg` from the archive.
+   With 3 or more instances, the platform install starts when the primary and one standby are ready. The command then waits for all instances.
+   On kind with 3 instances on 2027-01-01, the platform was ready after 158 s, and all instances were ready after 175 s.
    Platform SQL ends sign-in sessions and advances organization status and project authority versions once per new archive.
    All open invitations expire. Users created after the recovery time need [new invitations](../architecture/data-access.md#actors).
 5. For every org, run `wamn org create <org> --owner <email>`. Use the email of an org administrator in the restored state.
