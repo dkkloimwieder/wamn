@@ -47,6 +47,15 @@ The owner granted the agent these project roles. The agent read their permission
 - `roles/iam.serviceAccountUser`
 - `roles/logging.viewer`
 
+On 2027-01-01, the agent account received two more project roles for the GKE check. Both end on 2027-01-08 at 05:00 UTC.
+
+- `roles/storage.admin` with the condition title `part2-storage`, to create the backup buckets
+- `roles/dns.admin` with the condition title `part2-dns`, to create the zone `wamn-storage`
+
+The same step enabled the API `cloudresourcemanager.googleapis.com`.
+The owner allowed the agent to use the owner's gcloud login for these commands, once. This exception is over.
+Google accepted both roles in less than two minutes.
+
 The owner also granted `wamnAgentIam`, `wamnAgentSaCreate`, and `wamnAgentTofuRead`.
 The agent cannot read the permission lists for these custom roles or the project IAM policy.
 
@@ -67,13 +76,13 @@ The agent can read compute quotas, instances, disks, networks, subnets, firewall
 It can read GKE clusters and server configuration, Artifact Registry repositories, KMS key rings, keys and key IAM policies, service accounts, and Certificate Manager resources.
 It can list enabled services and read `wamn-dev` DNS records and the [guard state object](#2-project-resources).
 
-The agent cannot list buckets, quota preferences, Pub/Sub topics, secrets, or custom roles. It cannot read the billing budget, guard function, or scheduler job. It cannot read IAM policies for service accounts, repositories, or the Cloud Run service.
+Without `roles/storage.admin`, the agent cannot list buckets. The agent cannot list quota preferences, Pub/Sub topics, secrets, or custom roles. It cannot read the billing budget, guard function, or scheduler job. It cannot read IAM policies for service accounts, repositories, or the Cloud Run service.
 
 ## Operator permissions
 
 On GCP, `wamn platform deploy` and `wamn env create` run `gcloud` with the operator's active login.
 `wamn platform rollout` needs the same permissions because it repeats environment creation.
-The agent account has no recorded right to create buckets.
+The agent account can create buckets only until 2027-01-08. [Agent roles](#who-runs-these-commands)
 
 | Resource | Permissions for the operator | Predefined role that includes them |
 | --- | --- | --- |
@@ -203,7 +212,7 @@ The owner supplies these external cloud inputs.
 
    Use project number `540250462877` for `wamn-dev`.
    The `gcloud projects describe wamn-dev --project wamn-dev --format 'value(projectNumber)'` command needs the Cloud Resource Manager API.
-   The API is disabled in `wamn-dev`. To use the lookup, enable the API first.
+   The API is enabled in `wamn-dev` since 2027-01-01.
    Set the project number and namespace prefix for the registry grants.
 
    ```bash
@@ -290,7 +299,7 @@ The owner supplies these external cloud inputs.
 8. Read access to `gcp.buckets.web` for the Rust edge.
    The edge chart renders the Kubernetes service account `hosts/wamn-edge`.
    Grant that account `roles/storage.objectViewer` on the web bucket through Workload Identity.
-   Set `NUMBER` as in owner input 4. If you use the project number lookup, enable the Cloud Resource Manager API first.
+   Set `NUMBER` as in owner input 4.
    If the grant is missing, the owner runs this command.
 
    ```bash
@@ -342,8 +351,10 @@ The teardown keeps these project resources. Set them up once.
 - The buckets `wamn-dev-web` and `wamn-dev-backups`.
 - The VPC `wamn`, its subnet `wamn-us-central1` and the node service account `wamn-nodes`.
 - The Cloud DNS zone `wamn-dev` and its records.
-- The private Cloud DNS zones `wamn-kms` and `wamn-registry` on network `wamn`.
+- The private Cloud DNS zones `wamn-kms`, `wamn-registry` and `wamn-storage` on network `wamn`.
 - The global address, Certificate Manager certificate and map `wamn-edge`, and DNS authorization `wamn-dev`.
+- For org `dkk`: the Certificate Manager certificate, map entry and DNS authorization `org-dkk`, the CNAME `_acme-challenge.dkk.wamn.dev.` and the A records `dkk.wamn.dev.` and `mgmt.dkk.wamn.dev.`.
+- The Cloud KMS keys `platform` and `dkk--prod` in key ring `wamn`, with their grants. The deploy commands created them on 2027-01-01.
 - The registry grants for org and environment namespaces and the web bucket grants for the agent (owner inputs 4 and 9).
 - The Google Sheets API `sheets.googleapis.com`, the BigQuery API `bigquery.googleapis.com` and the BigQuery dataset `wamn_test` in location `US`.
 - The Google service account `wamn-sheets-test`. It has `roles/bigquery.jobUser` on the project and `roles/bigquery.dataEditor` on the dataset `wamn_test`.
@@ -522,7 +533,7 @@ As the owner, inspect both zones and their records. Keep matching resources. Run
 )
 ```
 
-**Owner step, not yet run.** Create the private zone `wamn-storage` before you apply the policies.
+Create the private zone `wamn-storage` before you apply the policies. The agent created it on 2027-01-01.
 The edge, backups and web files on Google need private DNS because the policies no longer allow public Cloud Storage addresses.
 This zone changes DNS answers for every client in the `wamn` network.
 That includes the collector and nodes that pull image layers from Cloud Storage.
@@ -618,10 +629,7 @@ gcloud compute networks subnets list --project wamn-dev --network wamn
 
 ### Test private DNS from the cluster
 
-**New check, not yet run.** Check that `storage.googleapis.com` and a bucket hostname under it resolve to the four restricted addresses above.
-Check HTTPS access to `storage.googleapis.com` from the cluster.
-
-The agent ran the following test on 2026-12-06 in cluster `wamn`.
+The agent ran the following test on 2026-12-06 and, with Cloud Storage included, on 2027-01-01 in cluster `wamn`.
 After you create the cluster, run the DNS and HTTPS tests before you deploy the platform.
 Use the agent credentials above.
 Set and export `KUBECONFIG` for cluster `wamn`.
@@ -629,28 +637,32 @@ Use one temporary pod for the DNS lookups and HTTPS requests.
 Stop if a command fails.
 
 ```bash
-kubectl -n default run restricted-api-test --image=curlimages/curl --restart=Never --rm -i \
-  --command -- sh -ec '
-    kms=$(nslookup cloudkms.googleapis.com.)
-    registry=$(nslookup us-central1-docker.pkg.dev.)
-    printf "%s\n" "$kms" "$registry"
-    printf "%s\n" "$registry" | grep -Eq "^us-central1-docker[.]pkg[.]dev[.]?[[:space:]]+canonical name = pkg[.]dev[.]?[[:space:]]*$"
+kubectl -n default run restricted-api-test --image=curlimages/curl --restart=Never --rm -i --quiet \
+  --command -- sh -euc '
+    sleep 3
     expected=$(printf "199.36.153.%s\n" 4 5 6 7)
-    for answer in "$kms" "$registry"
+    while read -r host path status
     do
-      addresses=$(printf "%s\n" "$answer" | awk "/^Name:/ {found=1} found && /^Address:/ {print \$2}" | sort -u)
+      addresses=$(nslookup "$host." | awk "/^Name:/ {found=1} found && /^Address:/ {print \$2}" | sort -u)
       test "$addresses" = "$expected"
-    done
-    format="HTTP %{http_code} ssl_verify %{ssl_verify_result} remote %{remote_ip}"
-    kms_http=$(curl -sS --max-time 15 -o /dev/null -w "$format" https://cloudkms.googleapis.com/)
-    registry_http=$(curl -sS --max-time 15 -o /dev/null -w "$format" https://us-central1-docker.pkg.dev/v2/)
-    printf "%s\n" "$kms_http" "$registry_http"
-    printf "%s\n" "$kms_http" | grep -Eq "^HTTP 404 ssl_verify 0 remote 199[.]36[.]153[.][4-7]$"
-    printf "%s\n" "$registry_http" | grep -Eq "^HTTP 401 ssl_verify 0 remote 199[.]36[.]153[.][4-7]$"
+      answer=$(curl -sS --max-time 15 -o /dev/null \
+        -w "HTTP %{http_code} ssl_verify %{ssl_verify_result} remote %{remote_ip}" "https://$host$path")
+      printf "%s %s\n" "$host" "$answer"
+      printf "%s\n" "$answer" | grep -Eq "^HTTP $status ssl_verify 0 remote 199[.]36[.]153[.][4-7]$"
+    done <<END
+cloudkms.googleapis.com / 404
+us-central1-docker.pkg.dev /v2/ 401
+storage.googleapis.com / 400
+wamn-dns-test.storage.googleapis.com / 404
+END
   '
 ```
 
-The pod ran on a node with a public address.
+Without the first `sleep`, `kubectl` can attach too late and lose the first lines.
+The name `wamn-dns-test` is not a bucket. Its HTTP 404 shows that a bucket hostname reaches Cloud Storage.
+On 2027-01-01, all four names resolved to the four restricted addresses and returned the expected status.
+
+On 2026-12-06, the pod ran on a node with a public address.
 The DNS lookup returned `199.36.153.4`, `199.36.153.5`, `199.36.153.6`, and `199.36.153.7` for `cloudkms.googleapis.com`.
 The lookup returned `pkg.dev` as the CNAME, or DNS alias, for `us-central1-docker.pkg.dev`.
 The name `pkg.dev` returned the same four addresses.
@@ -868,6 +880,7 @@ gcloud container clusters update wamn --project wamn-dev --zone=us-central1-a --
 
 After GKE creates the cluster, the owner grants access to the collector and the edge before platform deployment. [Owner inputs 5 and 8](#1-owner-inputs)
 
+The GKE check of 2027-01-01 used the same command with `--num-nodes=5`. Creation took 431 seconds, with GKE `1.36.6-gke.1146000`.
 On 2026-12-06, cluster creation took 438 seconds. [GKE version and cluster measurements](deployment.md#google-cloud-platform)
 
 ### Cluster logging
@@ -1007,6 +1020,9 @@ The run 14 PostgreSQL parameters were then set by hand on the database cluster o
 These cleanup items are pending. The agent left the resources in place.
 
 - Firewall rule `wamn-edge-health-check`.
+- The images and charts of the GKE check under `us-central1-docker.pkg.dev/wamn-dev/wamn/gcp-proof`.
+- The platform UI of the GKE check in `gs://wamn-dev-web/platform-ui/sha256-0fd674f1936e8bbb4f8d68364727b7364f299d3a5a4381b7be61052d9ed6ce67/`.
+- The two deleted backup buckets of the GKE check. Cloud Storage keeps them recoverable until 2027-01-31.
 - Network `default` and its SSH and RDP firewall rules.
 - The unused Google service account `wamn-otel` and its `roles/iam.workloadIdentityUser` binding for `wamn-dev.svc.id.goog[platform/otel-collector]`.
   The account's `roles/storage.objectCreator` and `roles/storage.legacyBucketReader` bindings on `gs://wamn-dev-otel` are also unused.
@@ -1027,6 +1043,7 @@ kubectl --context=gke_wamn-dev_us-central1-a_wamn get pv \
 
 Record the load balancer resource names from the Gateway.
 Record the edge network endpoint group from the backend health output. [Inspect the edge Gateway](#inspect-the-edge-gateway)
+Record the group of the NATS WebSocket route from the health output of the backend service whose name contains `platform-wamn-nats`.
 Delete the Gateway while the cluster still runs. Then delete the HTTPRoute and Service.
 GKE keeps the network endpoint group while the Service exists. [Prevent leaked network endpoint groups](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/standalone-neg#preventing_leaked_negs)
 
@@ -1034,9 +1051,12 @@ GKE keeps the network endpoint group while the Service exists. [Prevent leaked n
 kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts delete gateway wamn-edge
 kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts delete httproute wamn-edge
 kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts delete service wamn-edge
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform delete httproute wamn-nats
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform delete service wamn-nats
 ```
 
-Wait until the forwarding rule and edge network endpoint group for `wamn-edge` disappear from the lists below.
+The NATS WebSocket route has its own backend service, health check and network endpoint group.
+Wait until the forwarding rule and the network endpoint groups for `wamn-edge` and `wamn-nats` disappear from the lists below.
 Make sure that the other load balancer resources for the Gateway also disappear.
 If this teardown removes the last Gateway that uses the health-check firewall rule, wait for that rule to disappear. [GKE firewall rules](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/firewall-rules)
 
@@ -1058,7 +1078,10 @@ gcloud container clusters delete wamn --project wamn-dev --zone us-central1-a \
 gcloud container clusters list --project wamn-dev --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
 ```
 
-The disks for `wamn-pg-1`, the data and resolver volumes of each `wamn-nats` member, and `otel-collector-queue` stay after the delete.
+The cluster delete also works while all nodes are off. The Gateway controller runs outside the nodes, so it still removes its load balancer resources.
+On 2027-01-01, these resources were gone 159 seconds after the Gateway delete. The cluster delete took 281 seconds.
+
+The disks for each system and project database instance, the data and resolver volumes of each `wamn-nats` member, and `otel-collector-queue` stay after the delete.
 See the recorded volume sizes in [Google Cloud platform](deployment.md#google-cloud-platform).
 Delete only the recorded disks in `wamn-dev`.
 Before each command, set `DISK_NAME` and `DISK_ZONE` to that disk's recorded name and zone.
@@ -1374,6 +1397,8 @@ kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts get httproute wamn-ed
 kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts get healthcheckpolicy wamn-edge -o yaml
 ```
 
+After the Gateway shows `PROGRAMMED`, wait for the first good answer through the public address.
+On 2027-01-01, the Gateway showed `PROGRAMMED` after 127 seconds. TLS connections failed for 87 more seconds.
 Make sure that the Gateway shows `PROGRAMMED` as `True` and that `ADDRESS` matches the reserved `wamn-edge` address.
 Make sure that the route shows `Accepted` and `ResolvedRefs` as `True` in `status.parents[].conditions`.
 Make sure that the HealthCheckPolicy targets the edge Service and uses the probe above.
