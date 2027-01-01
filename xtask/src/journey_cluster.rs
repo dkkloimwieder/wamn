@@ -171,7 +171,7 @@ fn deploy_arguments(platform_installed: bool) -> &'static [&'static str] {
 
 #[test]
 fn installed_platform_still_deploys_logs() {
-    assert!(deploy_arguments(true).contains(&"logs"));
+    assert_eq!(deploy_arguments(true), ["--only", "logs"]);
 }
 
 /// Create or reuse the cluster and platform, then write the outputs file.

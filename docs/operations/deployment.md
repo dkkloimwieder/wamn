@@ -39,7 +39,8 @@ Use [backups](backup-and-recovery.md) for cluster loss or a mistaken delete. Rec
 If a full deploy creates a system database with 3 or more instances, the platform install starts when the primary and one standby are ready.
 Before the command reports success, it waits until all instances are ready. Both waits share a limit of 16 minutes, and the error names the Cluster.
 If the Cluster already exists, or if you use `--only infrastructure`, the command waits for all instances before it continues.
-If a deploy stops early, run the same command again.
+If a deploy stops during these waits, run the same command again.
+If it stops while Helm runs, the release can stay pending, and Helm then refuses the next deploy. The command does not recover this state (`wamn-der5n.43`).
 
 We measured the install on kind with 3 instances on 2027-01-01. Other work ran on the computer during both runs.
 In the run "After", the platform install ran at the same time as the copy for the third instance.
@@ -59,9 +60,10 @@ In the install, this wait fell from 27 s to 0.5 s for the second instance, and f
 Plan a change from 1 to 3 for a quiet time. Writes wait until the first standby follows the primary.
 In two runs on kind, the longest wait of a write was 16.7 seconds and 18.5 seconds. We have not measured this wait on GKE, because the GKE check started with 3 instances.
 
-The primary holds a lease, which is a time-limited claim to be the primary. Another instance takes over when this lease ends.
+The primary holds a lease, which is a time-limited claim to be the primary. After the loss of the primary, another instance can take over only when this lease ends and the quorum allows a failover.
 The system database uses a lease of 6 s, a renewal limit of 4 s and a retry every second. Project databases keep the defaults of 15 s, 10 s and 2 s.
-If a primary cannot renew its lease for a short time, it continues. It stops only if another instance holds the lease.
+If a primary cannot renew its lease for a short time, it continues. It stops if another instance holds the lease.
+If the primary reaches neither the Kubernetes API nor the other instances, Kubernetes restarts it.
 An existing install uses the new values after its primary pod restarts.
 
 The `system_failover` journey deletes the pod of the primary without a grace period. We measured these times on kind, on one computer.
@@ -520,8 +522,9 @@ The published application bundle includes the infrastructure, platform, org, env
 If either the cert-manager or CloudNativePG validating webhook lacks its CA bundle, Helm runs a first infrastructure pass.
 This pass registers their custom resource types and disables trust-manager, Barman Cloud, and the system database templates.
 The installer waits for both CA bundles. Then Helm applies the full infrastructure release and enables trust-manager, Barman Cloud, and the system database.
-If this deploy creates a system database with 3 or more instances, a pass without the database always runs just before the full pass.
-Helm does not wait in the full pass. The installer waits for its Certificates and for the [database instances](#deployment).
+If the system database has backups and the ObjectStore resource type is missing, a pass without the database runs just before the full pass.
+If this deploy creates a system database with 3 or more instances, this pass always runs, and Helm does not wait in the full pass.
+In this case, the installer waits for the Certificates of the release and for the [database instances](#deployment).
 Both passes include the network policy for system database clients.
 Helm keeps the database, its certificates and issuers, and the SQL ConfigMap during a repeated first pass and on infrastructure uninstall.
 The installer waits for the trust-manager webhook CA before it installs the platform chart. The webhook admits the platform's trust Bundles.
