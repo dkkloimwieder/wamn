@@ -121,7 +121,7 @@ Compare the restored state with independent records.
 
 Use this procedure for a lost or live database. For individual rows, use a [separate Cluster](#restore-to-a-separate-cluster).
 **A restore to a specific time discards every row change after `--to` across the whole project.**
-Plan downtime for the full restore Job. On kind with a small database, the Job took 3 to 4 minutes.
+Plan downtime for the full restore Job. On kind with a small database, the Job took 3 to 4 minutes. On GKE on 2027-01-01, it took 5 minutes 7 seconds.
 A larger database takes longer. The Job also waits for old message IDs to expire in the NATS stream.
 
 1. Pause traffic and writers for the project. Keep control available to operators.
@@ -190,6 +190,7 @@ A larger database takes longer. The Job also waits for old message IDs to expire
 
 For a lost database, recovery to the latest WAL can lose about five minutes of writes with healthy archiving.
 An archive interruption increases that interval.
+An orderly delete of the Cluster does not archive the last writes. On GKE, such a delete lost 3 minutes 28 seconds of writes (147 writes).
 Restore purges waiting NATS messages from the project Data change stream. Reconcile pending work with the restored data.
 
 `wamn env deactivate-project acme/prod/fixture --data` removes project data but keeps the archive.
@@ -207,6 +208,9 @@ Do not use it to start recovery. The operator removes unwanted archives manually
 2. Verify the source archive and the last available WAL. Confirm that the lost Cluster no longer exists.
    Wait until Kubernetes removes its database Pods, persistent volume claims and volumes. The pooler Pods stay.
 3. Keep the original destination. Set the source and an unused output archive in the platform values.
+   Use only lowercase letters, digits and hyphens in the archive name. Do not use the capital `T` of a timestamp.
+   Deploy reports a wrong name only after the recovery started (`wamn-der5n.37`).
+   If this occurs, delete the new Cluster and its volumes before you deploy with a correct name.
 
    ```yaml
    systemDatabase:
@@ -262,20 +266,32 @@ Surviving project databases and NATS streams can contain later changes. Check th
 ### Rebuild in dependency order
 
 1. Isolate the lost cluster. Keep public traffic off throughout recovery.
+   On GKE, step 4 creates the Gateway with the same reserved address, so the public address answers again before recovery is complete.
+   The CLI needs this address for steps 8 and 9. WAMN has no setting that admits only operators.
+   Before step 4, restrict access to the address outside WAMN. After step 10, remove this restriction. The GKE check did not test a restriction.
    Identity stopped with the lost cluster. Record the time of that loss for the [system recovery wait](#restore-the-system-database).
 2. Recreate Kubernetes and the [deployment prerequisites](deployment.md), including storage, network policies, DNS and TLS.
+   On GKE, use the [cluster command](gcp.md#create-the-gke-cluster). The certificates, the map, the reserved address, the DNS zones and the key and bucket grants outlive the cluster.
 3. Restore bucket access, key access and operator Secrets before their consumers start.
+   The infrastructure release creates the `platform` namespace. If identity uses Resend, run the deploy of step 4 in two parts.
+   Run it with `--only infrastructure`, create the [Resend Secret](gcp.md#resend), then run it with `--only platform`.
 4. Complete steps 2 through 4 of [system recovery](#restore-the-system-database).
    Defer project checks until the databases exist.
-5. Run `wamn org create <org> --owner <email>` for each restored organization with its original owner.
+5. Prepare the namespaces of each org and environment with Helm ownership. [Namespace commands](gcp.md#fresh-install-procedure)
+   Then run `wamn org create <org> --owner <email>` for each restored organization with its original owner.
+   If the organization had an active project, this command fails after about 6 minutes (`wamn-der5n.38`).
+   The name of the failed Job starts with `wamn-org-invitation-`. The Job needs the project database, which does not exist yet.
+   Control runs at this point. Continue with step 6, and repeat the command in step 9 after the environment apply.
 6. Complete the password and access checks in steps 5 and 6 of system recovery for the available resources.
 7. Run `wamn env create --env env.yaml` for each environment with its original configuration.
    The command installs the environment boundary and publishes the worker login before refresh.
    A missing registered database for an active deployment blocks refresh and apply, even with backups off.
+   In this case, the command prepares the environment, then stops with `Missing database Cluster` and names the next command. Continue with step 8.
    You can still stop the environment with `wamn env deactivate acme/prod/fixture`.
    The worker stops hosts and readers without creating the missing database.
    Refresh of an inactive environment also stops compute. Stop recovery for other errors.
-8. [Restore each lost project](#restore-one-project-database) that has a usable archive.
+8. For each org, set `WAMN_CONTROL_URL` and [sign in again](deployment.md#sign-in-with-the-cli), because recovery ended all sessions.
+   [Restore each lost project](#restore-one-project-database) that has a usable archive.
    Check retained deployments before you select them for apply. Restore them before reactivation.
 
    Some projects have no archive. Examples include development projects and projects with backups off.
@@ -286,10 +302,33 @@ Surviving project databases and NATS streams can contain later changes. Check th
 
    Repeat environment creation to complete any interrupted refresh.
 9. Run `wamn env apply --env env.yaml` for active environments.
-   For each new database, redeploy the applications and reload their data from other sources.
-   Verify deployments and resynchronize applications.
+   The new cluster has no application workloads, also if you restored the database. Until you deploy an application again, its address returns HTTP 404.
+   Deploy each package from the [package list](#find-the-last-deployed-packages).
+   For each new database, also reload the data from other sources.
+   After the applications run, resynchronize them and close the capture gap of each restored project.
+   Verify deployments.
 10. Complete all deferred checks. Make sure that sign-in works.
     To restore public traffic, complete steps 7 and 8 of system recovery.
+
+On 2027-01-01, the agent followed this procedure on GKE with one org, one environment and one small project.
+All five nodes lost power at the same time while writes ran. The agent then deleted the cluster.
+
+| Step | Time |
+| --- | --- |
+| Create the cluster with 5 nodes | 441 s |
+| Deploy the platform and restore the system database | 354 s |
+| Create the org (failed, `wamn-der5n.38`) | 363 s |
+| Create the environment (stops at the missing database) | 29 s |
+| Restore the project | 273 s |
+| Create the environment again, apply it and close the capture gap | 66 s |
+| Create the org again | 41 s |
+| Deploy the application | 20 s |
+
+The application answered 22 minutes 43 seconds after the cluster was ready, and 38 minutes 47 seconds after the loss.
+This time includes the failed org creation and 144 seconds for a wrong archive name.
+The project database lost 60 seconds of writes (61 writes). The system database lost at most 107 seconds of writes (76 writes).
+The users, the project, the connection credential and all older writes were there. Old sessions were refused, and a new sign-in worked.
+A user whose access an administrator removed before the loss stayed without access.
 
 Each database can lose about five minutes of writes with healthy archiving.
 Recovery points can differ across databases. Waiting NATS messages disappear with the NATS volumes.

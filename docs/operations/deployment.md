@@ -37,7 +37,7 @@ Replication cannot cover cluster or region loss or undo a mistaken delete.
 Use [backups](backup-and-recovery.md) for cluster loss or a mistaken delete. Recovery stays within one region.
 
 Plan a change from 1 to 3 for a quiet time. Writes wait until the first standby follows the primary.
-In two runs on kind, the longest wait of a write was 16.7 seconds and 18.5 seconds. We have not measured this wait on GKE.
+In two runs on kind, the longest wait of a write was 16.7 seconds and 18.5 seconds. We have not measured this wait on GKE, because the GKE check started with 3 instances.
 
 The `system_failover` journey deletes the pod of the primary without a grace period. We measured these times on kind in two runs, on one computer:
 
@@ -49,7 +49,38 @@ The `system_failover` journey deletes the pod of the primary without a grace per
 | Three instances are ready again | not reached (`wamn-rnp3y`, fixed) | 51 s |
 
 The times start at the deletion, except the two failure times. These start at the first failed request.
-No confirmed write was lost. We have not measured these times on GKE.
+No confirmed write was lost.
+
+On GKE, the loss of a node takes longer, because a lost VM sends no reply and no reset to its clients.
+We measured these times on 2027-01-01 with GKE `1.36.6-gke.1146000` and five `e2-standard-2` nodes.
+Each test cut the power of one VM at once. The times start at the power cut. The last four rows show how long each function was down.
+
+| Measurement | a: system primary | b, run 1: system primary, control and the database operator | b, run 2: the same | c: project primary |
+| --- | --- | --- | --- | --- |
+| Kubernetes marks the node as not ready | 57 s | 51 s | 51 s | 51 s |
+| Google starts the VM again | 180 s | 126 s | 225 s | 180 s |
+| Another instance is the primary | 81 s | 150 s | 243 s | 195 s |
+| All pods are ready again | 225 s | 231 s | 351 s | 265 s |
+| Sign-in | 156 s | 224 s | 340 s | single failures until 40 s |
+| Control | 86 s, then 35 s | 218 s | 333 s | single failures until 20 s |
+| Application calls | 3 s and 4 s | 0 s | 0 s | 194 s |
+| Change events | 156 s | 172 s | 0 s | 231 s |
+
+No confirmed control write or application write was lost in these tests. Every stored row gave one change event.
+A user whose access an administrator removed just before the power cut never got access again.
+A lost NATS member started again on another node.
+
+These points explain the differences:
+
+- In test a, the lost node also ran the change reader. In run 1 of test b, it also ran the standby of the project database.
+- CloudNativePG, the `barman-cloud` plugin and control each run one pod. If the lost node had that pod, Kubernetes starts a new pod on another node.
+  In these tests, the new pod came between 98 s and 200 s, when Google replaced the VM and the old node object disappeared.
+  Without a replacement, the default toleration keeps the old pod for 300 s after Kubernetes marks the node as unreachable.
+- Without the operator, no failover starts (`wamn-der5n.35`).
+  Without the plugin, the operator starts no failover for any Cluster with backups (`wamn-der5n.36`).
+- Identity keeps one database connection open. After the loss of the primary, identity stayed not ready for 78 s to 141 s after the new primary was there (`wamn-der5n.33`).
+- PostgreSQL sends a change event only after the standby has the write (`synchronized_standby_slots`).
+  With two instances, the loss of the standby stops the change events until a standby is back. Application writes continue, and no event is lost.
 
 With 3 or more instances, each system Pooler runs two pods. Each `postgres.pooler.*.maxDbConnections` cap covers the whole endpoint.
 
@@ -787,6 +818,20 @@ The project apply Job ran for 91 s, and the release deploy Job ran for 29 s.
 The project added three pods that requested 450m CPU and 576 MiB memory in total.
 The host requested 250m CPU and 64 MiB. The CDC reader and the database instance each requested 100m CPU and 256 MiB.
 The three nodes had about 1,162m CPU and 9,526 MiB memory available for more requests.
+
+On 2027-01-01, the GKE check ran on five `e2-standard-2` nodes without node roles.
+It used 3 system database instances, one org, one environment, one project with 2 database instances and the fixture application.
+
+| Node | CPU request | Memory request |
+| --- | --- | --- |
+| `gke-wamn-default-pool-757dc6ff-6vsb` | 1274m (66 percent) | 2,530 MiB (42 percent) |
+| `gke-wamn-default-pool-757dc6ff-bgt5` | 1484m (76 percent) | 2,898 MiB (48 percent) |
+| `gke-wamn-default-pool-757dc6ff-kmgl` | 1594m (82 percent) | 3,013 MiB (50 percent) |
+| `gke-wamn-default-pool-757dc6ff-n7f5` | 1350m (69 percent) | 2,064 MiB (34 percent) |
+| `gke-wamn-default-pool-757dc6ff-rtv7` | 1374m (71 percent) | 2,850 MiB (47 percent) |
+
+The 30 WAMN and operator pods requested 4,130m CPU and 7,440 MiB memory. The 54 GKE system pods requested 2,946m CPU and 5,915 MiB memory.
+After the loss of one node, all pods fit on the other four nodes.
 
 ### Node roles
 

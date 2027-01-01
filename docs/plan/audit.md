@@ -131,7 +131,7 @@ Decisions 8 and 24.4 cover deliverables 1 to 4 in the action list under "Connect
 
 This is the repository plan's Epic 7. It was the open epic when the benchmarks began. 15 of its 26 beads are closed; 11 are open (bead export). Entries marked "no cluster" can be built and checked on kind.
 
-Part 1 of the Google Cloud preparation (`wamn-der5n.29`) is merged. It contains code only, and nothing ran on GKE yet.
+Part 1 of the Google Cloud preparation (`wamn-der5n.29`) is merged. It contains code only.
 These checks passed on kind with three system database instances:
 
 - a fresh install and `smoke`
@@ -139,19 +139,36 @@ These checks passed on kind with three system database instances:
 - the change from one to three instances
 - `system_restore`
 
-Part 2 is the check on GKE. It uses five `e2-standard-2` nodes and no separate node pools. It needs the owner's authorization.
+Part 2, the check on GKE (`wamn-der5n.30`), ran on 2027-01-01 with five `e2-standard-2` nodes and no separate node pools.
+The cluster is deleted again.
+
+Shown on GKE:
+
+- The deploy commands make the keys, buckets and access. A second run of the commands changes no Google resource.
+- Backups of both databases go to separate buckets. Each database account reads only its own bucket.
+- The edge policies hold with Dataplane V2. The load balancer reaches the edge, and a pod in the cluster does not.
+- Three tests cut the power of one node. No confirmed write was lost. [Times](../operations/deployment.md#deployment)
+- A deleted project database and a lost cluster came back from the archives and the KMS keys. [Times and lost writes](../operations/backup-and-recovery.md#rebuild-in-dependency-order)
+
+Open after the check:
+
+- Identity stays not ready after the loss of the primary (`wamn-der5n.33`), and control then refuses calls (`wamn-der5n.34`).
+- `wamn org create` fails during the restore of a lost cluster if a project was active (`wamn-der5n.38`).
+- Failover waits for the single pods of the operator (`wamn-der5n.35`) and of the backup plugin (`wamn-der5n.36`).
+- Smaller faults: `wamn-der5n.31`, `wamn-der5n.32` and `wamn-der5n.37`.
+- Not checked: node pools for node roles, the loss of a region, and host use of Cloud KMS with one OAuth connection (`wamn-dx5sl`).
 
 | Work | Source | State |
 | --- | --- | --- |
-| A new GKE cluster, created with Dataplane V2 so it enforces NetworkPolicy from the start | T16 | No cluster exists. Needs authorization. |
+| A new GKE cluster, created with Dataplane V2 so it enforces NetworkPolicy from the start | T16 | Checked on 2027-01-01 (`wamn-der5n.30`). The cluster is deleted again. |
 | System database backup and recovery | T6 | See [backup and recovery](../operations/backup-and-recovery.md) and `wamn-rjxc3`. |
 | The key table encrypted under a cloud KMS key that outlives the cluster | T6 | Open. |
-| Environment backup access through Workload Identity | T7, `wamn-der5n.16`, `wamn-rpneb` | Merged with part 1. Backup, restore and the restricted pod policy still need a check on GKE. |
+| Environment backup access through Workload Identity | T7, `wamn-der5n.16`, `wamn-rpneb` | Checked on GKE on 2027-01-01 (`wamn-der5n.30.3`, `wamn-der5n.30.5`). |
 | An Artifact Registry repository per org, its publish identity and the 15-minute push token | T8; `wamn-der5n.15` | Open. |
 | Immutable tags on the registry, and a read of each repository's retention policy | Decision 9; Action list | Ruled. Needs the owner's authorization for the GCP change. |
 | A certificate and DNS records per org | T16; `wamn-der5n.17` | Open. |
 | A certificate, a map entry and DNS for `mgmt.<org>.<domain>` per org, and the new OAuth callback address at each provider | Decision 21; `wamn-wv5ja` | Open. |
-| Edge NetworkPolicy and egress policy on GCP | T16, `wamn-der5n.12` | Merged with part 1. No GKE run yet. |
+| Edge NetworkPolicy and egress policy on GCP | T16, `wamn-der5n.12` | Checked on GKE on 2027-01-01 (`wamn-der5n.30.3`). |
 | Host egress to a file store on GCP | `wamn-1f445` | Open. |
 | The mail links per org | `wamn-der5n.22`, `wamn-owlc2` | Merged on 2026-12-29 (`wamn-fmmrt`). The links of invitation and reset mails use `https://<org>.<platformDomain>` (`services/identity-service/src/mail.rs`). `identity.inviteUrl` is removed. In one kind journey, identity started with the new settings from the chart, and the setup used the invitation link from the mail. Not run on GCP. |
 | Prior-release upgrade test | DEP-03, 27.4; `wamn-der5n.28` | Missing. Built at the first production install, when the migrations freeze (owner decision 2026-12-19). |
