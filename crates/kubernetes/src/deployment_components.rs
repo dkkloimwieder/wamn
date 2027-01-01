@@ -6,7 +6,7 @@ use k8s_openapi::api::{
     core::v1::{ConfigMap, PersistentVolumeClaim, Pod, Secret},
 };
 use kube::{
-    Api,
+    Api, ResourceExt as _,
     api::{DeleteParams, DynamicObject, ListParams, Preconditions},
 };
 use serde::{Deserialize, Serialize};
@@ -173,16 +173,19 @@ async fn request<T>(
         .map_err(|error| kube::Error::Service(error.into()))?
 }
 
-fn kept_by_release(object: &kube::api::DynamicObject, release: &str) -> bool {
+fn belongs_to_release(object: &DynamicObject, release: &str) -> bool {
     object
-        .metadata
-        .annotations
-        .as_ref()
-        .is_some_and(|annotations| {
-            let value = |key| annotations.get(key).map(String::as_str);
-            value("meta.helm.sh/release-name") == Some(release)
-                && value("helm.sh/resource-policy") == Some("keep")
-        })
+        .annotations()
+        .get("meta.helm.sh/release-name")
+        .is_some_and(|name| name == release)
+}
+
+fn kept_by_release(object: &DynamicObject, release: &str) -> bool {
+    belongs_to_release(object, release)
+        && object
+            .annotations()
+            .get("helm.sh/resource-policy")
+            .is_some_and(|policy| policy == "keep")
 }
 
 /// Wait until every application workload of the release runs this release on the desired hosts.
@@ -359,18 +362,40 @@ fn instance_ready(pod: &Pod) -> bool {
         })
 }
 
+fn ready_condition(object: &DynamicObject) -> Option<&Value> {
+    object.data["status"]["conditions"]
+        .as_array()?
+        .iter()
+        .find(|condition| condition["type"] == "Ready")
+}
+
+fn current_ready_condition(object: &DynamicObject) -> Option<&Value> {
+    let generation = object.metadata.generation?;
+    ready_condition(object)
+        .filter(|condition| condition["observedGeneration"].as_i64() == Some(generation))
+}
+
 fn cluster_ready(object: &DynamicObject) -> bool {
-    object.metadata.generation.is_some_and(|generation| {
-        object.data["status"]["conditions"]
+    current_ready_condition(object).is_some_and(|condition| condition["status"] == "True")
+}
+
+fn certificate_ready(object: &DynamicObject) -> bool {
+    ready(object)
+        && ready_condition(object).is_some_and(|condition| {
+            condition["observedGeneration"].is_null()
+                || condition["observedGeneration"].as_i64() == object.metadata.generation
+        })
+}
+
+fn primary_and_standby_ready(object: &DynamicObject) -> bool {
+    // Ready can still be false while the remaining standbys start.
+    let status = &object.data["status"];
+    let primary = &status["currentPrimary"];
+    current_ready_condition(object).is_some()
+        && primary.as_str().is_some_and(|name| !name.is_empty())
+        && status["instancesStatus"]["healthy"]
             .as_array()
-            .is_some_and(|conditions| {
-                conditions.iter().any(|condition| {
-                    condition["type"] == "Ready"
-                        && condition["status"] == "True"
-                        && condition["observedGeneration"].as_i64() == Some(generation)
-                })
-            })
-    })
+            .is_some_and(|healthy| healthy.len() >= 2 && healthy.contains(primary))
 }
 
 fn database_clusters(api: &KubernetesApi, namespace: &str) -> Api<DynamicObject> {
@@ -432,14 +457,33 @@ impl Target {
         Ok(deleted)
     }
 
+    /// Wait for the primary and one standby of a new Cluster.
+    pub async fn wait_database_primary_and_standby(
+        &self,
+        cluster: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.wait_database(cluster, timeout, primary_and_standby_ready)
+            .await
+    }
+
     pub async fn wait_database_cluster(
         &self,
         cluster: &str,
         timeout: Duration,
     ) -> anyhow::Result<()> {
+        self.wait_database(cluster, timeout, cluster_ready).await
+    }
+
+    async fn wait_database(
+        &self,
+        cluster: &str,
+        timeout: Duration,
+        ready: fn(&DynamicObject) -> bool,
+    ) -> anyhow::Result<()> {
         let clusters = database_clusters(&self.client, &self.namespace);
         wait_named(&clusters, cluster, timeout, |object| {
-            Ok(object.filter(cluster_ready).map(drop))
+            Ok(object.filter(ready).map(drop))
         })
         .await
     }
@@ -450,19 +494,57 @@ impl Target {
         Ok(request(deployments.get_opt(&name)).await?.is_some())
     }
 
-    pub async fn wait_database_certificates(
-        &self,
-        owner: &str,
-        capture: &str,
-    ) -> anyhow::Result<()> {
-        let certificates = resource(
+    fn certificates(&self) -> Api<DynamicObject> {
+        resource(
             self.client.client(),
             &self.namespace,
             "cert-manager.io",
             "v1",
             "Certificate",
             "certificates",
-        );
+        )
+    }
+
+    /// Wait for all Certificates owned by this release in the target namespace.
+    pub async fn wait_release_certificates(
+        &self,
+        release: &str,
+        deadline: Instant,
+    ) -> anyhow::Result<()> {
+        let certificates = self.certificates();
+        let mut pending = Vec::new();
+        timeout_at(deadline, async {
+            loop {
+                let listed = request(certificates.list(&ListParams::default())).await?;
+                pending.clear();
+                for cert in listed.items {
+                    if belongs_to_release(&cert, release) && !certificate_ready(&cert) {
+                        pending.push(cert.name_any());
+                    }
+                }
+                if pending.is_empty() {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .flatten()
+        .with_context(|| {
+            format!(
+                "wait for Certificates of {}/{release}, pending {:?}",
+                self.namespace, pending
+            )
+        })
+    }
+
+    pub async fn wait_database_certificates(
+        &self,
+        owner: &str,
+        capture: &str,
+    ) -> anyhow::Result<()> {
+        let certificates = self.certificates();
         let wait_certificate = |name| {
             wait_named(&certificates, name, Duration::from_secs(120), |object| {
                 Ok(object.filter(ready).map(drop))
@@ -1002,6 +1084,45 @@ mod tests {
             }))?;
             assert_eq!(instance_ready(&pod), status == "True");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn certificate_readiness_checks_the_generation_when_reported() -> anyhow::Result<()> {
+        let mut cert: DynamicObject = serde_json::from_value(json!({
+            "metadata":{"name":"client","generation":2},
+            "status":{"conditions":[{"type":"Ready","status":"True"}]}
+        }))?;
+        assert!(certificate_ready(&cert));
+        cert.data["status"]["conditions"][0]["observedGeneration"] = json!(1);
+        assert!(!certificate_ready(&cert));
+        cert.data["status"]["conditions"][0]["observedGeneration"] = json!(2);
+        assert!(certificate_ready(&cert));
+        cert.data["status"]["conditions"][0]["status"] = json!("False");
+        assert!(!certificate_ready(&cert));
+        Ok(())
+    }
+
+    #[test]
+    fn early_start_needs_a_healthy_primary_and_standby_for_this_generation() -> anyhow::Result<()> {
+        let mut cluster: DynamicObject = serde_json::from_value(json!({
+            "metadata":{"name":"db","generation":2},
+            "status":{
+                "conditions":[{"type":"Ready","status":"False","observedGeneration":2}],
+                "readyInstances":2,
+                "instancesStatus":{"healthy":["db-2","db-3"]}
+            }
+        }))?;
+        assert!(!primary_and_standby_ready(&cluster));
+        cluster.data["status"]["currentPrimary"] = json!("db-1");
+        assert!(!primary_and_standby_ready(&cluster));
+        cluster.data["status"]["currentPrimary"] = json!("db-2");
+        assert!(primary_and_standby_ready(&cluster));
+        cluster.metadata.generation = Some(3);
+        assert!(!primary_and_standby_ready(&cluster));
+        cluster.metadata.generation = Some(2);
+        cluster.data["status"]["instancesStatus"]["healthy"] = json!(["db-2"]);
+        assert!(!primary_and_standby_ready(&cluster));
         Ok(())
     }
 

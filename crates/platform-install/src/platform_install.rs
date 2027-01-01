@@ -4,6 +4,7 @@ use std::{io::Write, net::IpAddr, path::Path, time::Duration};
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use wamn_kubernetes::{Target, helm, org_resources};
 use wamn_registry::configuration::HOST_HTTP_PORT;
 
@@ -112,13 +113,17 @@ pub(crate) async fn check_infrastructure(
     Ok(())
 }
 
+/// When the caller waits for the Cluster, wait for all other workloads
+/// before adding the database resources in the last pass.
+/// Return the deadline shared by the Certificates and both Cluster waits.
 pub(crate) async fn install_infrastructure(
     target: &Target,
     charts: &Path,
     values: &Path,
     api_server: &[Value],
     overrides: &Value,
-) -> anyhow::Result<()> {
+    overlap: bool,
+) -> anyhow::Result<Option<Instant>> {
     let infrastructure = charts.join("infra");
     let chart_values =
         tempfile::NamedTempFile::new().context("create resolved infrastructure values")?;
@@ -140,8 +145,9 @@ pub(crate) async fn install_infrastructure(
             org_resources::wait_for_webhook_ca(target, CNPG_WEBHOOK, ROLLOUT_TIMEOUT),
         )?;
     }
-    if !overrides["systemDatabase"]["bucket"].is_null()
-        && !wamn_kubernetes::deployment_components::object_store_defined(target).await?
+    if overlap
+        || (!overrides["systemDatabase"]["bucket"].is_null()
+            && !wamn_kubernetes::deployment_components::object_store_defined(target).await?)
     {
         // The plugin templates install the ObjectStore CRD after cert-manager starts.
         let mut plugin = infrastructure_values(api_server, true);
@@ -150,8 +156,29 @@ pub(crate) async fn install_infrastructure(
         upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
     }
     serde_json::to_writer(std::fs::File::create(chart_values.path())?, overrides)?;
-    upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
-    org_resources::wait_for_webhook_ca(target, TRUST_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await
+    let deadline = if overlap {
+        let deadline = Instant::now() + ROLLOUT_TIMEOUT;
+        helm::upgrade(
+            target,
+            &target.namespace,
+            &infrastructure,
+            INFRASTRUCTURE_RELEASE,
+            values,
+            helm::Wait::None,
+            helm::Install::CreateNamespace,
+        )
+        .await
+        .with_context(|| format!("install or upgrade {INFRASTRUCTURE_RELEASE}"))?;
+        target
+            .wait_release_certificates(INFRASTRUCTURE_RELEASE, deadline)
+            .await?;
+        Some(deadline)
+    } else {
+        upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
+        None
+    };
+    org_resources::wait_for_webhook_ca(target, TRUST_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await?;
+    Ok(deadline)
 }
 
 pub(crate) async fn install_platform(
