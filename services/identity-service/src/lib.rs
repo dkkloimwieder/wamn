@@ -253,7 +253,12 @@ impl Inner {
     async fn read_jwks(&self) -> Result<SessionJwks, ()> {
         let mut stored = self.database.lock().await;
         let mut database = if let Some(mut database) = stored.take()
-            && database.client.ping().await.is_ok()
+            && database
+                .client
+                .ping()
+                .await
+                .inspect_err(|error| tracing::warn!(%error, "identity database ping failed"))
+                .is_ok()
         {
             database
         } else {
