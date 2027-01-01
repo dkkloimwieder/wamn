@@ -198,11 +198,11 @@ Do not use it to start recovery. The operator removes unwanted archives manually
 
 ## Restore the system database
 
-1. Block normal traffic. Stop control of every org.
-   In each org namespace, write down the pod count of Deployment `c-<org>`. Then scale it to 0.
+1. Block normal traffic.
+   To stop control, delete Deployment `c-<org>` in each org namespace. Step 5 creates it again.
    Wait until no control pod of any org is left. A second pod that still runs can write during the recovery.
    To stop Identity, delete the `identity` Deployment in `platform`. The deploy in step 4 creates it again.
-   Do not scale it, because a changed replica count conflicts with the next Helm upgrade.
+   Do not scale these Deployments, because a changed replica count conflicts with the next Helm upgrade.
    Wait for the last Identity pod to stop. Record that time.
    Stop all other system database writers.
    The signing key stays the same. Access tokens that Identity issued before recovery stay valid for up to 900 seconds.
@@ -230,13 +230,13 @@ Do not use it to start recovery. The operator removes unwanted archives manually
    Infrastructure starts `platform/wamn-pg` from the archive.
    Platform SQL ends sign-in sessions and advances organization status and project authority versions once per new archive.
    All open invitations expire. Users created after the recovery time need [new invitations](../architecture/data-access.md#actors).
-5. Check for database password changes after the recovery time. The restored passwords can differ from the Secrets.
-   For each affected control login, run `wamn org create <org> --owner <email>` with the original owner email.
-   The command sets a new password only if the Secret does not fit the restored login. It also starts control again.
+5. For every org, run `wamn org create <org> --owner <email>`. Use the email of an org administrator in the restored state.
+   This is the original owner, unless an administrator revoked that access. The command refuses another email.
+   The command creates control again. It sets a new password only if the Secret does not fit the restored login.
+   Check for changes of the environment worker passwords after the recovery time. The restored passwords can differ from the Secrets.
    For each affected environment worker, remove only the `password` entry from the `wamn-apply-db` Secret in the environment namespace.
    Then run `wamn env create --env env.yaml` with that environment's file.
-6. Make sure that Identity runs again. For each org whose control is still stopped, scale control to its earlier pod count.
-   Keep access limited to operators. Sign in again.
+6. Make sure that Identity and the control of every org run again. Keep access limited to operators. Sign in again.
    Compare restored access with independent records. Disable users again if administrators disabled them after the recovery time.
    Review later role changes and revocations.
    Review [edge devices and connections](#credentials-after-recovery) that you revoked or removed after the recovery time.
@@ -289,7 +289,7 @@ Surviving project databases and NATS streams can contain later changes. Check th
 4. Complete steps 2 through 4 of [system recovery](#restore-the-system-database).
    Defer project checks until the databases exist.
 5. Prepare the namespaces of each org and environment with Helm ownership. [Namespace commands](gcp.md#fresh-install-procedure)
-   Then run `wamn org create <org> --owner <email>` for each restored organization with its original owner.
+   Then run `wamn org create <org> --owner <email>` for each restored organization. Use the email of an org administrator in the restored state.
    This command needs no project database. Control copies the access of the owner to each project database every minute.
    Until a project database is back, control logs `project authority reconciliation failed` for it. This is expected.
 6. Complete the password and access checks in steps 5 and 6 of system recovery for the available resources.

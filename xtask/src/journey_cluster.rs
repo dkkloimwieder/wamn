@@ -55,6 +55,8 @@ pub struct Args {
     #[arg(long)]
     console: bool,
     /// Number of PostgreSQL instances in the system Cluster.
+    /// With three or more, run two replicas each of the CloudNativePG operator,
+    /// the barman-cloud plugin and org control.
     #[arg(long, default_value_t = 1)]
     system_database_instances: u32,
 }
@@ -462,6 +464,12 @@ fn platform_values(
     values.extend(storage);
     values.entry("systemDatabase").or_insert_with(|| json!({}))["instances"] =
         json!(system_database_instances);
+    if system_database_instances >= 3 {
+        for chart in ["cloudnative-pg", "plugin-barman-cloud"] {
+            values.entry(chart).or_insert_with(|| json!({}))["replicaCount"] = json!(2);
+        }
+        values.entry("control").or_insert_with(|| json!({}))["replicas"] = json!(2);
+    }
     let defaults: Value = serde_saphyr::from_slice_with_options(
         &std::fs::read(charts.join("values.yaml"))?,
         serde_saphyr::options! { with_snippet: false },
