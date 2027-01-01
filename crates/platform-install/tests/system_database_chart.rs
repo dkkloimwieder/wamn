@@ -77,6 +77,10 @@ fn system_instances_with_backup_and_recovery() -> anyhow::Result<()> {
                 .context("system Cluster")?;
             let spec = &cluster["spec"];
             assert_eq!(spec["instances"], instances);
+            let lease = &spec["primaryLease"];
+            assert_eq!(lease["leaseDurationSeconds"], 6);
+            assert_eq!(lease["renewDeadlineSeconds"], 4);
+            assert_eq!(lease["retryPeriodSeconds"], 1);
             assert_eq!(spec["enablePDB"], replicated);
             assert_eq!(spec["bootstrap"]["recovery"].is_object(), recovery);
             assert_eq!(spec["plugins"].is_array(), backup);

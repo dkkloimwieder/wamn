@@ -151,6 +151,11 @@ metadata:
 spec:
   serviceAccountName: {{ $account }}
   instances: {{ int $system.instances }}
+  # A replica can take over after 6 seconds instead of 15.
+  primaryLease:
+    leaseDurationSeconds: 6
+    renewDeadlineSeconds: 4
+    retryPeriodSeconds: 1
   enablePDB: {{ $system.replicated }}
   {{- if $system.replicated }}
   affinity:
