@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use common::host::{control, member, reapply};
 use common::request::{self, read};
-use common::{Cluster, Env, Org, PLATFORM, Routes, fixture_operation_tokens, response_body, run};
+use common::{Env, Org, PLATFORM, Routes, fixture_operation_tokens, response_body, run};
 use hyper::{Method, StatusCode, header};
 use k8s_openapi::api::core::v1::ConfigMap;
 use kube::Api;
@@ -529,7 +529,7 @@ async fn deploy_tracker(source: &Path, with_web: bool) -> anyhow::Result<Env> {
     let secret_key = std::str::from_utf8(&secret_key)?;
     bind_files(&env, access_key, secret_key).await?;
     let web = if with_web {
-        Some(upload_web(cluster, source, access_key, secret_key).await?)
+        Some(upload_web(&env.org, source, access_key, secret_key).await?)
     } else {
         None
     };
@@ -591,12 +591,12 @@ async fn bind_files(env: &Env, access_key: &str, secret_key: &str) -> anyhow::Re
 }
 
 async fn upload_web(
-    cluster: &Cluster,
+    org: &Org,
     source: &Path,
     access_key: &str,
     secret_key: &str,
 ) -> anyhow::Result<String> {
-    let mut push = cluster.command();
+    let mut push = org.command().await?;
     push.args(["web", "push", "--package"]).arg(source);
     let pushed = run(push)
         .await
@@ -605,7 +605,7 @@ async fn upload_web(
         .split_whitespace()
         .nth(1)
         .context("web push digest")?;
-    let mut upload = cluster.command();
+    let mut upload = org.command().await?;
     upload
         .args([
             "web",
@@ -617,7 +617,7 @@ async fn upload_web(
         ])
         .env(
             "AWS_ENDPOINT",
-            format!("http://{}", cluster.outputs.object_store_address),
+            format!("http://{}", org.cluster.outputs.object_store_address),
         )
         .env("AWS_ALLOW_HTTP", "true")
         .env("AWS_ACCESS_KEY_ID", access_key)

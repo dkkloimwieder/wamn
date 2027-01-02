@@ -89,11 +89,17 @@ impl Cluster {
         let mut command = std::process::Command::new(&outputs.wamn);
         command
             .env("KUBECONFIG", &outputs.kubeconfig)
-            .env("WAMN_REGISTRY_AUTH_FILE", &outputs.registry_auth_file)
-            .env("WAMN_REGISTRY", &outputs.registry)
+            .env_remove("WAMN_REGISTRY_AUTH_FILE")
+            .env_remove("WAMN_REGISTRY")
             .env_remove("WAMN_CONTROL_URL")
             .env_remove("WAMN_TOKEN")
             .env_remove("WAMN_RELEASE_CHART");
+        command
+    }
+
+    pub fn operator_command(&self) -> std::process::Command {
+        let mut command = self.command();
+        command.env("WAMN_REGISTRY_AUTH_FILE", &self.outputs.registry_auth_file);
         command
     }
 
@@ -109,14 +115,14 @@ impl Cluster {
     /// Prepare the org creation command and return the unique owner's email.
     pub fn org_create_command(&self, org: &OrgId) -> (std::process::Command, String) {
         let email = format!("owner-{org}@example.com");
-        let mut command = self.command();
+        let mut command = self.operator_command();
         command.args(["org", "create", org.as_str(), "--owner", &email]);
         (command, email)
     }
 
     /// Prepare the env provisioning command.
     pub fn env_create_command(&self, file: &Path) -> std::process::Command {
-        let mut command = self.command();
+        let mut command = self.operator_command();
         command.args(["env", "create", "--env"]).arg(file);
         command
     }

@@ -1,12 +1,11 @@
 //! Build, push, and upload web clients (docs/operations/web-upload.md).
 
-use std::path::PathBuf;
-
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use wamn_release::web_artifact;
 use wamn_release::web_artifact::upload::{upload_platform_ui, upload_web_artifact};
 
+use crate::operation_verbs::ControlHost;
 use crate::package_verbs::{artifact_registry, package_registry};
 
 /// Web client commands.
@@ -20,7 +19,7 @@ pub struct WebArgs {
 pub enum WebCommand {
     /// Build a package's web client and write web.json beside dist.
     Build(BuildArgs),
-    /// Push a built web client as an immutable OCI artifact.
+    /// Push a built web client to the signed-in org’s registry.
     Push(PushArgs),
     /// Upload a pinned application or platform UI artifact.
     Upload(UploadArgs),
@@ -42,7 +41,8 @@ pub struct PushArgs {
 
 #[derive(Debug, Args)]
 pub struct UploadArgs {
-    /// The web artifact digest, `sha256:` and 64 lowercase hexadecimal digits.
+    /// The web artifact digest in the signed-in org’s registry.
+    /// Use `sha256:` and 64 lowercase hexadecimal digits.
     #[arg(
         long,
         required_unless_present = "platform_ui",
@@ -55,12 +55,13 @@ pub struct UploadArgs {
     /// and Application Default Credentials do.
     #[arg(long)]
     pub bucket: String,
-    /// The platform UI artifact digest, from the prepared chart.
+    /// The platform UI digest from the prepared chart.
+    /// Uses WAMN_REGISTRY and WAMN_REGISTRY_AUTH_FILE.
     #[arg(long, required_unless_present = "web", conflicts_with = "web")]
     pub platform_ui: Option<wamn_digest::Digest>,
 }
 
-pub async fn run(args: WebArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
+pub async fn run(args: WebArgs) -> anyhow::Result<()> {
     match args.command {
         WebCommand::Build(args) => {
             let output =
@@ -72,23 +73,23 @@ pub async fn run(args: WebArgs, registry_auth_file: Option<PathBuf>) -> anyhow::
         WebCommand::Push(args) => {
             let root = web_artifact::artifact_output(&args.package);
             let packed = web_artifact::pack_web_artifact(&root)?;
-            let (registry, _) = package_registry(registry_auth_file)?;
+            let (registry, _) = package_registry(&ControlHost::from_env(None)?).await?;
             let pushed = web_artifact::push_web_artifact(&packed, &registry).await?;
             println!("{} {} {:?}", pushed.tag, pushed.digest, pushed.disposition);
             Ok(())
         }
-        WebCommand::Upload(args) => upload(args, registry_auth_file).await,
+        WebCommand::Upload(args) => upload(args).await,
     }
 }
 
-async fn upload(args: UploadArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
+async fn upload(args: UploadArgs) -> anyhow::Result<()> {
     let uploaded = if let Some(digest) = args.platform_ui {
-        let registry = artifact_registry(registry_auth_file, |origin| {
+        let registry = artifact_registry(crate::package_verbs::registry_auth_file(), |origin| {
             web_artifact::platform_ui::registry_location(origin).0
         })?;
         upload_platform_ui(&registry, &digest, &args.bucket).await?
     } else {
-        let (registry, _) = package_registry(registry_auth_file)?;
+        let (registry, _) = package_registry(&ControlHost::from_env(None)?).await?;
         upload_web_artifact(
             &registry,
             args.web.as_ref().context("upload requires --web")?,

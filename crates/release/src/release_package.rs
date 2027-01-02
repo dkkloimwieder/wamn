@@ -29,7 +29,8 @@ use wamn_digest::bytes_sha256;
 use wamn_oci::package_artifact::{CREATED_ANNOTATION, PulledPackage, Repository, is_dev_tag};
 use wamn_oci::package_artifact::{
     EMPTY_CONFIG, PACKAGE_ARTIFACT_TYPE, PACKAGE_MANIFEST_MEDIA_TYPE, PACKAGE_TAR_MEDIA_TYPE,
-    PackageRegistry, PackedLayer, artifact_layer, encode_artifact_manifest, wasm_layer_matches,
+    PackageRegistry, PackedLayer, RegistryAuthSource, artifact_layer, encode_artifact_manifest,
+    wasm_layer_matches,
 };
 
 const TITLE_ANNOTATION: &str = "org.opencontainers.image.title";
@@ -522,8 +523,7 @@ async fn component_image(
         .map(std::borrow::Cow::into_owned);
     let transport = PackageRegistry {
         artifact_base: artifact_base.to_owned(),
-        credentials: None,
-        registry_auth_file: PathBuf::new(),
+        auth: RegistryAuthSource::Anonymous,
         insecure_registry: registry.insecure_registry,
         oci_ca_paths: registry.oci_ca_paths.clone(),
     };

@@ -490,3 +490,203 @@ fn env_restore_sends_options_and_prints_the_job_result() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+mod registry_access {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::{Response, StatusCode, header, server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use std::cell::Cell;
+    use std::fs;
+
+    async fn exercise(root: &Path, args: &[&str], authenticated: bool) -> anyhow::Result<()> {
+        // Each build must write this file again before the token request.
+        let output = root.join("target/wamn/edge_device/wamn.json");
+        let builds = matches!(args[0], "deploy" | "dev");
+        if builds && output.exists() {
+            fs::remove_file(&output)?;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let url = format!("http://{address}");
+        let mut command = if builds {
+            command(root, &url, args)?
+        } else {
+            let mut command = control_command(root, &url);
+            command.args(args);
+            command
+        };
+        for name in ["PATH", "WAMN_KCL", "HOME"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        command
+            .env("WAMN_REGISTRY", "invalid origin")
+            .env("WAMN_REGISTRY_AUTH_FILE", root.join("missing"))
+            .stderr(Stdio::null());
+        let mut child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()?;
+        let watch = args.contains(&"--watch");
+        let serve = async {
+            for pass in 0..=usize::from(watch) {
+                let issued = Cell::new(false);
+                let reached = Cell::new(false);
+                let password = uuid::Uuid::new_v4().to_string();
+                let service = service_fn(|request: hyper::Request<hyper::body::Incoming>| async {
+                    let path = request.uri().path();
+                    let auth = request.headers().get(header::AUTHORIZATION);
+                    let mut response = Response::builder();
+                    let mut body = bytes::Bytes::new();
+                    if path
+                        == wamn_cli::component_verbs::route("registry_token.issue")?
+                            .path()
+                            .unwrap()
+                    {
+                        assert!(!issued.replace(true));
+                        assert_eq!(request.method(), hyper::Method::POST);
+                        assert!(
+                            auth.is_some_and(
+                                |v| v == &format!("Bearer {}", fixture_session("acme"))
+                            )
+                        );
+                        let input: Value = serde_json::from_slice(
+                            &request.into_body().collect().await?.to_bytes(),
+                        )?;
+                        assert_eq!(input[0]["value"], json!({}));
+                        assert!(!builds || output.is_file());
+                        let mut value = json!({"registry": format!("{address}/org-acme")});
+                        if authenticated {
+                            value["username"] = "publisher".into();
+                            value["password"] = json!(password);
+                            value["expires_at"] = "2099-01-01T00:00:00Z".into();
+                        }
+                        body = serde_json::to_vec(&json!([{"value":value}]))?.into();
+                    } else {
+                        assert!(issued.get());
+                        if path == "/v2/" {
+                            assert!(auth.is_none());
+                            if authenticated {
+                                response = response
+                                    .status(StatusCode::UNAUTHORIZED)
+                                    .header(header::WWW_AUTHENTICATE, "Basic realm=\"registry\"");
+                            }
+                        } else {
+                            assert!(path.starts_with("/v2/org-acme/wamn/packages/manifests/"));
+                            if authenticated {
+                                let encoded = STANDARD.encode(format!("publisher:{password}"));
+                                assert!(auth.is_some_and(|v| v == &format!("Basic {encoded}")));
+                            } else {
+                                assert!(auth.is_none());
+                            }
+                            reached.set(true);
+                            response = response.status(StatusCode::FORBIDDEN);
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(response.body(Full::new(body))?)
+                });
+                while !reached.get() {
+                    let (stream, _) = listener.accept().await?;
+                    http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), &service)
+                        .await?;
+                }
+                if watch && pass == 0 {
+                    fs::remove_file(&output)?;
+                    let file = root.join("env.yaml");
+                    fs::write(&file, fs::read(&file)?)?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            result = tokio::time::timeout(Duration::from_secs(60), serve) => result??,
+            status = child.wait() => anyhow::bail!("{} exited before reaching the registry ({})", args[0], status?),
+        }
+        if watch {
+            child.kill().await?;
+        } else {
+            assert!(!child.wait().await?.success());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reads_and_web_use_the_org_registry() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        let web = wamn_release::web_artifact::artifact_output(&root.join("web_fixture"));
+        fs::create_dir_all(web.join("dist"))?;
+        fs::write(web.join("dist/index.html"), "index")?;
+        fs::write(
+            web.join("web.json"),
+            include_bytes!("../../../test-support/infrastructure/publish/web.json"),
+        )?;
+        let digest = wamn_digest::bytes_sha256(b"web").to_string();
+        exercise(root, &["inspect", "one"], true).await?;
+        exercise(root, &["diff", "one", "two"], false).await?;
+        exercise(root, &["web", "push", "--package", "web_fixture"], true).await?;
+        exercise(
+            root,
+            &[
+                "web",
+                "upload",
+                "--web",
+                &digest,
+                "--bucket",
+                "s3://fixture",
+            ],
+            false,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn publication_requests_access_after_each_build() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(root)
+                .status()?
+                .success()
+        );
+        // Reuse the fixture's empty SQL evidence without building a guest.
+        let source = root.join("edge_device");
+        let cache = ".wamn/describe/describe.json";
+        fs::create_dir_all(source.join(".wamn/describe"))?;
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packages/fixtures/edge_device")
+                .join(cache),
+            source.join(cache),
+        )?;
+        fs::write(
+            source.join("wamn.k"),
+            r#"import manifest
+manifest.Package {
+    package = {id = "edge_device", version = "1.0.0"}
+    custom_operations = {
+        "reading.live" = manifest.ScreenTopic("reading.live") {
+            topics = ["edge_device.reading.*"]
+        }
+    }
+}
+"#,
+        )?;
+        exercise(root, &["deploy", "edge_device", "--app", "a"], true).await?;
+        exercise(root, &["publish", "target/wamn/edge_device"], false).await?;
+        exercise(
+            root,
+            &["dev", "--overlay-root", "edge_device", "--watch"],
+            true,
+        )
+        .await
+    }
+}

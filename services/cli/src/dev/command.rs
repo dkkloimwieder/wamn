@@ -13,6 +13,7 @@ use anyhow::Context as _;
 use clap::Args;
 
 use crate::build_verbs::RefreshDescribeArgs;
+use crate::operation_verbs::ControlHost;
 
 /// Inputs for development against an installed platform.
 #[derive(Debug, Args)]
@@ -32,13 +33,15 @@ pub struct DevCommandArgs {
 
 /// Run the same source deployment as `wamn deploy` on each watch pass.
 /// A deployed release stays available after this command exits.
-pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
+pub async fn run(args: DevCommandArgs) -> anyhow::Result<()> {
     let database_url = std::env::var("DATABASE_URL").ok();
     let build = SourceBuilder {
         describe: args.describe.mode(database_url.as_deref(), false)?,
     };
-    let host = crate::operation_verbs::ControlHost::from_env(None)?;
     let (document, app) = read_development_env(&args.env)?;
+    ControlHost::for_org_from_env(&document.settings.org)?
+        .check_session()
+        .await?;
     let first = development::prepare(&args.overlay_root).await?;
     let source = if args.watch {
         let git = GitSource::discover(&args.overlay_root).await?;
@@ -50,7 +53,6 @@ pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> a
     } else {
         None
     };
-    let (registry, component_base) = crate::package_verbs::package_registry(registry_auth_file)?;
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let publisher = crate::package_verbs::package_publisher();
     let mut first = Some((document, app, first));
@@ -68,8 +70,14 @@ pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> a
                 }
                 (document, app, pass)
             };
-            let release =
-                publish_development(&build, &publisher, &registry, &component_base, pass).await?;
+            let host = ControlHost::for_org_from_env(&document.settings.org)?;
+            let release = publish_development(
+                &build,
+                &publisher,
+                || crate::package_verbs::package_registry(&host),
+                pass,
+            )
+            .await?;
             crate::app_verbs::deploy_release(&host, &document, &app, release).await
         }
         .await;

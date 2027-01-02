@@ -148,7 +148,7 @@ common::journey! {
         }
 
         let rollout = || {
-            let mut command = org.cluster.command();
+            let mut command = org.cluster.operator_command();
             command.args(["platform", "rollout"]);
             command
         };
@@ -246,7 +246,7 @@ common::journey! {
         values["registryEgress"] = Value::Array(registry);
         let file = tempfile::NamedTempFile::new()?;
         serde_json::to_writer(file.as_file(), &values)?;
-        let mut deploy = org.cluster.command();
+        let mut deploy = org.cluster.operator_command();
         deploy.args(["platform", "deploy"]).arg(file.path())
             .arg("--chart").arg(&outputs.bundle).args(["--only", "platform"]);
         run_with_deadline(deploy, rollout_deadline).await?;

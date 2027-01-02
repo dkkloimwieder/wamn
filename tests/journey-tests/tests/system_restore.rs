@@ -48,7 +48,7 @@ common::journey! {
         let file = tempfile::NamedTempFile::new()?;
         serde_json::to_writer(file.as_file(), &values)?;
         let deploy = || {
-            let mut command = cluster.command();
+            let mut command = cluster.operator_command();
             command.args(["platform", "deploy"]).arg(file.path()).arg("--chart").arg(&cluster.outputs.bundle);
             command
         };

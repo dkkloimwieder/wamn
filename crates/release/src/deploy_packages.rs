@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, ensure};
 use wamn_oci::package_artifact::{
-    PackageRegistry, Repository, registry_credentials::read_metadata_registry_credentials,
+    PackageRegistry, RegistryAuthSource, Repository,
+    registry_credentials::read_metadata_registry_credentials,
 };
 
 /// Registry connection inputs supplied by the operation worker.
@@ -30,16 +31,15 @@ pub async fn validate_app_component(
 
 impl DeployPackages {
     pub async fn repository(&self, base: &str) -> anyhow::Result<PackageRegistry> {
-        let credentials = if self.registry_token_metadata {
+        let auth = if self.registry_token_metadata {
             let base = wamn_oci_reference::parse_component_artifact_base(base)?;
-            Some(read_metadata_registry_credentials(base.registry()).await?)
+            RegistryAuthSource::Supplied(read_metadata_registry_credentials(base.registry()).await?)
         } else {
-            None
+            RegistryAuthSource::File(self.registry_auth_file.clone())
         };
         Ok(PackageRegistry {
             artifact_base: base.to_owned(),
-            credentials,
-            registry_auth_file: self.registry_auth_file.clone(),
+            auth,
             insecure_registry: self.insecure_registry,
             oci_ca_paths: self.oci_ca_paths.clone(),
         })
@@ -127,9 +127,12 @@ mod tests {
         let scratch = tempfile::tempdir()?;
         let registry: PackageRegistry = fixture_registry(scratch.path(), &server);
         let reference = format!("{}@{digest}", registry.artifact_base);
+        let super::RegistryAuthSource::File(registry_auth_file) = registry.auth else {
+            anyhow::bail!("expected a registry credential file");
+        };
         let packages = DeployPackages {
             registry_token_metadata: false,
-            registry_auth_file: registry.registry_auth_file,
+            registry_auth_file,
             insecure_registry: registry.insecure_registry,
             oci_ca_paths: Vec::new(),
         };

@@ -68,7 +68,7 @@ pub fn is_dev_tag(tag: &OciTag) -> bool {
         })
 }
 
-/// Environment variable for the registry credential file in the native commands.
+/// Operator commands read the registry credential file from this variable.
 pub const REGISTRY_AUTH_FILE_ENV: &str = "WAMN_REGISTRY_AUTH_FILE";
 
 /// Environment variable for extra registry CA paths in the native commands.
@@ -139,17 +139,25 @@ impl std::error::Error for ComponentArtifactCaError {
     }
 }
 
+/// How a package registry authenticates requests.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum RegistryAuthSource {
+    /// Credentials issued for this operation stay in memory.
+    #[serde(skip)]
+    Supplied(RegistryCredentials),
+    File(PathBuf),
+    Anonymous,
+}
+
 /// The registry inputs that read and push package artifacts.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageRegistry {
     /// Explicit `<registry>/<repository>` base for package artifacts.
     pub artifact_base: String,
-    /// A caller-resolved credential, held only in memory.
-    #[serde(skip)]
-    pub credentials: Option<RegistryCredentials>,
-    /// `.dockerconfigjson` file used when no caller-resolved credential is supplied.
-    pub registry_auth_file: PathBuf,
+    #[serde(rename = "registry_auth_file")]
+    pub auth: RegistryAuthSource,
     /// Use plain HTTP for exactly the registry in `artifact_base`.
     pub insecure_registry: bool,
     /// PEM CA bundles trusted for the registry.
@@ -157,15 +165,16 @@ pub struct PackageRegistry {
 }
 
 impl PackageRegistry {
-    /// Use the supplied credential or read the credential file for this registry.
+    /// Resolve credentials for the configured registry.
     pub fn resolve_credentials(&self) -> anyhow::Result<Option<Cow<'_, RegistryCredentials>>> {
         let base = parse_component_artifact_base(&self.artifact_base)?;
-        if let Some(credentials) = &self.credentials {
-            return Ok(Some(Cow::Borrowed(credentials)));
+        match &self.auth {
+            RegistryAuthSource::Supplied(credentials) => Ok(Some(Cow::Borrowed(credentials))),
+            RegistryAuthSource::Anonymous => Ok(None),
+            RegistryAuthSource::File(path) => read_registry_credentials(path, base.registry())
+                .map(|credentials| credentials.map(Cow::Owned))
+                .with_context(|| format!("load the credential for registry {}", base.registry())),
         }
-        read_registry_credentials(&self.registry_auth_file, base.registry())
-            .map(|credentials| credentials.map(Cow::Owned))
-            .with_context(|| format!("load the credential for registry {}", base.registry()))
     }
 }
 

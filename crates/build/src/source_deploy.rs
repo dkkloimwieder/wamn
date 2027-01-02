@@ -22,15 +22,13 @@ use crate::{
 pub async fn publish_from_env(
     build: &SourceBuilder<'_>,
     publisher: &RegistryPackagePublisher<'_>,
-    registry: &PackageRegistry,
-    component_artifact_base: &str,
+    access: impl AsyncFnOnce() -> anyhow::Result<(PackageRegistry, String)>,
     root: &Path,
 ) -> anyhow::Result<wamn_digest::Digest> {
     build_and_publish(
         build,
         publisher,
-        registry,
-        component_artifact_base,
+        access,
         sources(root).await?,
         BuildMode::Published,
     )
@@ -42,15 +40,13 @@ pub async fn publish_from_env(
 pub async fn publish_development(
     build: &SourceBuilder<'_>,
     publisher: &RegistryPackagePublisher<'_>,
-    registry: &PackageRegistry,
-    component_artifact_base: &str,
+    access: impl AsyncFnOnce() -> anyhow::Result<(PackageRegistry, String)>,
     pass: crate::dev::development::Pass,
 ) -> anyhow::Result<wamn_digest::Digest> {
     build_and_publish(
         build,
         publisher,
-        registry,
-        component_artifact_base,
+        access,
         pass.sources,
         BuildMode::Development,
     )
@@ -60,8 +56,7 @@ pub async fn publish_development(
 async fn build_and_publish(
     build: &SourceBuilder<'_>,
     publisher: &RegistryPackagePublisher<'_>,
-    registry: &PackageRegistry,
-    component_artifact_base: &str,
+    access: impl AsyncFnOnce() -> anyhow::Result<(PackageRegistry, String)>,
     sources: Vec<SourceInputs>,
     mode: BuildMode,
 ) -> anyhow::Result<wamn_digest::Digest> {
@@ -69,16 +64,16 @@ async fn build_and_publish(
     for source in sources {
         roots.push(build.build(&source, mode).await?);
     }
+    let (registry, component_artifact_base) = access().await?;
     publisher
-        .publish(registry, component_artifact_base, roots)
+        .publish(&registry, &component_artifact_base, roots)
         .await
 }
 
 /// Publish the selected package's existing build output without rebuilding.
 pub async fn publish_built_from_env(
     publisher: &RegistryPackagePublisher<'_>,
-    registry: &PackageRegistry,
-    component_artifact_base: &str,
+    access: impl AsyncFnOnce() -> anyhow::Result<(PackageRegistry, String)>,
     root: &Path,
 ) -> anyhow::Result<wamn_digest::Digest> {
     let root = wamn_build_output::output_root(&root.canonicalize()?);
@@ -100,8 +95,9 @@ pub async fn publish_built_from_env(
     .into_iter()
     .map(|source| source.root)
     .collect();
+    let (registry, component_artifact_base) = access().await?;
     publisher
-        .publish(registry, component_artifact_base, roots)
+        .publish(&registry, &component_artifact_base, roots)
         .await
 }
 

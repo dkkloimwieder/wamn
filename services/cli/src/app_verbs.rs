@@ -49,24 +49,22 @@ pub struct StatusArgs {
     pub env: PathBuf,
 }
 
-pub async fn deploy(args: DeployArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
+pub async fn deploy(args: DeployArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
         args.package.is_some() || !args.describe.refresh_describe,
         "--refresh-describe requires a source package"
     );
-    let host = ControlHost::from_env(None)?;
     let document = EnvFile::compile(&args.env)?.into_app(&args.app)?;
+    let host = ControlHost::for_org_from_env(&document.settings.org)?;
     let digest = match args.package {
         Some(package) => {
             let database_url = std::env::var("DATABASE_URL").ok();
             let describe = args.describe.mode(database_url.as_deref(), false)?;
-            let (registry, component_base) =
-                crate::package_verbs::package_registry(registry_auth_file)?;
+            host.check_session().await?;
             wamn_build::source_deploy::publish_from_env(
                 &SourceBuilder { describe },
                 &crate::package_verbs::package_publisher(),
-                &registry,
-                &component_base,
+                || crate::package_verbs::package_registry(&host),
                 &package,
             )
             .await?

@@ -337,7 +337,8 @@ async fn upload(org: &Org) -> Result<()> {
         .context("Missing control.platformUi. Run cargo xtask journey-cluster --console")?;
     let key = async |field| secret_key(&cluster.client, "hosts", "wamn-object-store", field).await;
     let (access, secret) = tokio::try_join!(key("access-key"), key("secret-key"))?;
-    let mut command = cluster.command();
+    let mut command = cluster.operator_command();
+    command.env("WAMN_REGISTRY", &cluster.outputs.registry);
     command
         .args([
             "web",

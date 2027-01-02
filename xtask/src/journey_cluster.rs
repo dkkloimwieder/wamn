@@ -61,22 +61,6 @@ pub struct Args {
     system_database_instances: u32,
 }
 
-// The local registry keeps immutable web tags across cluster rebuilds.
-async fn remove_tracker_web_tag(root: &Path) -> anyhow::Result<()> {
-    const PACKAGE: &str = "wamn_issue_tracker";
-    let package: Value = serde_json::from_slice(&std::fs::read(
-        root.join("packages/apps")
-            .join(PACKAGE)
-            .join("web/package.json"),
-    )?)?;
-    let version = package["version"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .context("tracker web version")?;
-    let (repository, _) = wamn_registry::org_artifact_bases("");
-    remove_web_tag(&repository, &format!("{PACKAGE}-web-{version}")).await
-}
-
 async fn remove_web_tag(repository: &str, tag: &str) -> anyhow::Result<()> {
     let manifests = format!("http://{REGISTRY_ADDRESS}/v2{repository}/manifests");
     let client = wamn_http_client::HttpClient::shared()?;
@@ -177,7 +161,6 @@ fn installed_platform_still_deploys_logs() {
 /// Create or reuse the cluster and platform, then write the outputs file.
 pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let (endpoint, object_store) = kind::cluster_resources(root).await?;
-    remove_tracker_web_tag(root).await?;
     let directory = root.join(OUTPUTS);
     std::fs::create_dir_all(&directory)?;
     let private = private_directory()?;

@@ -95,6 +95,13 @@ impl ControlHost {
         Ok(host)
     }
 
+    pub(crate) async fn check_session(&self) -> anyhow::Result<()> {
+        if let Credentials::Saved(file) = &self.credentials {
+            file.current(&self.url).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn call(&self, operation: &str, value: &Value) -> anyhow::Result<Value> {
         let route = component_verbs::route(operation)?;
         let response = self

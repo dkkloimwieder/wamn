@@ -125,8 +125,7 @@ mod tests {
                     server.reference.registry(),
                     server.reference.repository()
                 ),
-                credentials: None,
-                registry_auth_file: std::path::PathBuf::default(),
+                auth: crate::package_artifact::RegistryAuthSource::Anonymous,
                 insecure_registry: true,
                 oci_ca_paths: Vec::new(),
             },

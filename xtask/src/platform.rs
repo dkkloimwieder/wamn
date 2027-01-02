@@ -14,8 +14,8 @@ use wamn_build::GuestTarget;
 use wamn_component_admission::EngineComponentAdmission;
 use wamn_digest::Digest;
 use wamn_oci::package_artifact::{
-    PackageRegistry, REGISTRY_CA_PATHS_ENV, Repository, parse_registry_ca_paths,
-    registry_credentials::RegistryCredentials,
+    PackageRegistry, REGISTRY_CA_PATHS_ENV, RegistryAuthSource, Repository,
+    parse_registry_ca_paths, registry_credentials::RegistryCredentials,
 };
 use wamn_platform_install::release_chart;
 use wamn_platform_install::release_chart::ImageSet;
@@ -83,8 +83,7 @@ pub(crate) async fn publish_ui(
     let repository = Repository::with_credentials(
         &PackageRegistry {
             artifact_base,
-            credentials: None,
-            registry_auth_file: PathBuf::default(),
+            auth: RegistryAuthSource::Anonymous,
             insecure_registry: wamn_registry::registry_is_loopback(registry),
             oci_ca_paths: Vec::new(),
         },
@@ -454,8 +453,9 @@ async fn publish_modbus(
     let (origin, credential_host) = wamn_registry::platform_registry_location(origin);
     let registry = PackageRegistry {
         artifact_base: wamn_registry::integration_artifact_base(&origin),
-        credentials: None,
-        registry_auth_file: auth_file.map_or_else(PathBuf::new, Path::to_owned),
+        auth: auth_file.map_or(RegistryAuthSource::Anonymous, |path| {
+            RegistryAuthSource::File(path.to_owned())
+        }),
         insecure_registry: wamn_registry::registry_is_loopback(&origin),
         oci_ca_paths: parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref()),
     };

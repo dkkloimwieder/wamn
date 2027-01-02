@@ -122,7 +122,7 @@ async fn measure(case: &str, count: usize) -> Result<()> {
     );
 
     let log = File::create(dir.join("rollout.log"))?;
-    let mut command = Command::from(env.org.cluster.command());
+    let mut command = Command::from(env.org.cluster.operator_command());
     command
         .args(["platform", "rollout"])
         .kill_on_drop(true)

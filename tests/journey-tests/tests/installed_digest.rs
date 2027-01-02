@@ -76,7 +76,8 @@ common::journey! {
             "B must add a published table"
         );
         let outputs = &env.org.cluster.outputs;
-        let (package_base, _) = wamn_registry::org_artifact_bases(&outputs.registry);
+        let origin = wamn_registry::org_registry_origin(&outputs.registry, &env.org.name);
+        let (package_base, _) = wamn_registry::org_artifact_bases(&origin);
         let (registry, repository) = package_base.split_once('/').context("package repository")?;
         let tag = format!("{PACKAGE}-{version}");
         let request = hyper::Request::head(format!("http://{registry}/v2/{repository}/manifests/{tag}"))
