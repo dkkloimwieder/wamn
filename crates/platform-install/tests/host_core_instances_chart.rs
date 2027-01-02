@@ -93,9 +93,59 @@ fn operators_and_control_prefer_separate_nodes() -> anyhow::Result<()> {
                 "namespace":wamn_kubernetes::helm::org_release_namespace(triple.org.as_str()),
                 "values":values
             }),
-            &["templates/control.yaml"],
+            &["templates/control.yaml", "templates/rbac.yaml"],
         )?;
         let control = objects.iter().find(|o| o["kind"] == "Deployment").unwrap();
+        let control_account = &control["spec"]["template"]["spec"]["serviceAccountName"];
+        let publisher = objects
+            .iter()
+            .find(|o| o["kind"] == "ServiceAccount" && o["metadata"]["name"] != *control_account);
+        let role = objects.iter().find(|o| o["kind"] == "Role");
+        let binding = objects.iter().find(|o| o["kind"] == "RoleBinding");
+        if provider == Provider::Gcp {
+            let gcp = &entry["values"]["gcp"];
+            let project = gcp["projectId"].as_str().unwrap();
+            let zone = gcp["zone"].as_str().unwrap();
+            let cluster = gcp["clusterName"].as_str().unwrap();
+            let identity = &configuration["push_identity"];
+            assert_eq!(identity["project"], project);
+            assert_eq!(
+                identity["cluster_issuer"],
+                format!(
+                    "https://container.googleapis.com/v1/projects/{project}/locations/{zone}/clusters/{cluster}"
+                )
+            );
+            let publisher = publisher.unwrap();
+            let role = role.unwrap();
+            let binding = binding.unwrap();
+            for object in [publisher, role, binding] {
+                assert_eq!(object["metadata"]["namespace"], triple.org.as_str());
+            }
+            assert_eq!(publisher["automountServiceAccountToken"], false);
+            let account = &publisher["metadata"]["name"];
+            assert_eq!(
+                account,
+                &wamn_registry::name::publish_service_account(&triple.org)
+            );
+            assert_eq!(
+                role["rules"],
+                json!([{
+                    "apiGroups": [""], "resources": ["serviceaccounts/token"],
+                    "resourceNames": [account], "verbs": ["create"]
+                }])
+            );
+            assert_eq!(binding["roleRef"]["kind"], "Role");
+            assert_eq!(binding["roleRef"]["name"], role["metadata"]["name"]);
+            assert_eq!(
+                binding["subjects"],
+                json!([{
+                    "kind": "ServiceAccount", "name": control_account, "namespace": triple.org
+                }])
+            );
+        } else {
+            assert!(configuration.get("push_identity").is_none());
+            assert!(publisher.is_none() && role.is_none() && binding.is_none());
+        }
         let strategy = &control["spec"]["strategy"];
         assert_eq!(strategy["type"], "RollingUpdate");
         assert_eq!(strategy["rollingUpdate"]["maxSurge"], 1);

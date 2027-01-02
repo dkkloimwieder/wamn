@@ -72,6 +72,22 @@ fn google_inputs(inputs: &Value) -> anyhow::Result<Value> {
     .context("decode gcp from wamn-org-inputs")
 }
 
+fn gcp_field<'a>(gcp: &'a Value, key: &str) -> anyhow::Result<&'a str> {
+    field(gcp, key)
+        .with_context(|| format!("wamn-org-inputs lacks gcp.{key}, run wamn platform deploy first"))
+}
+
+pub(crate) fn push_identity(inputs: &Value) -> anyhow::Result<Value> {
+    let gcp = google_inputs(inputs)?;
+    let project = gcp_field(&gcp, "projectId")?;
+    let zone = gcp_field(&gcp, "zone")?;
+    let cluster = gcp_field(&gcp, "clusterName")?;
+    Ok(json!({
+        "project": project,
+        "cluster_issuer": format!("https://container.googleapis.com/v1/projects/{project}/locations/{zone}/clusters/{cluster}"),
+    }))
+}
+
 fn check(name: &str, found: &Value, expected: &Value) -> anyhow::Result<()> {
     ensure!(
         found == expected,
@@ -161,14 +177,9 @@ impl Gcloud {
         }
         let gcp = google_inputs(inputs)?;
         let project = Project::new(&gcp, field(&gcp, "region")?)?;
-        let gateway = |key| {
-            field(&gcp, key).with_context(|| {
-                format!("wamn-org-inputs lacks gcp.{key}, run wamn platform deploy first")
-            })
-        };
-        let zone = gateway("dnsZone")?;
-        let map = gateway("certificateMap")?;
-        let address = gateway("address")?;
+        let zone = gcp_field(&gcp, "dnsZone")?;
+        let map = gcp_field(&gcp, "certificateMap")?;
+        let address = gcp_field(&gcp, "address")?;
         let domain = name::org_host(org, &field(inputs, "base")?.parse()?);
         let wildcard = format!("*.{domain}");
         let name = format!("org-{org}");

@@ -29,10 +29,15 @@ On kind, the org release owns an Ingress and a Certificate in `hosts`.
 The certificate covers `<org>.<base>` and `*.<org>.<base>`. The shared `wamn-edge-ca` Issuer signs it.
 For a direct Helm install on kind, set `provider: kind`.
 The command also reads `appChart` from that ConfigMap and sets the `chart` value in the control configuration.
-Set `control.configuration.registry` to the org origin for packages and application components.
-Set `WAMN_REGISTRY` to that org origin when you publish. On kind, use `localhost:5001` from the publishing machine.
+Set `registry` and `control.configuration.registry` to the org origin for packages and application components.
 Set `control.configuration.platform_registry` to the platform origin for integrations.
-`wamn org create` currently initializes both from `registry` in `wamn-org-inputs`.
+Use the registry address that pods can reach for both origins.
+For Artifact Registry, the org repository is `org-<org>` in the same project and location as the platform repository.
+For other registries, append `/org-<org>` to the platform origin.
+On GCP with Artifact Registry, set `publishAccount` to `wamn-publish-<org>`.
+The chart allows control to request a token for this account only.
+Set `control.configuration.push_identity.project` to the cluster project ID and `cluster_issuer` in the same object to `https://container.googleapis.com/v1/projects/<projectId>/locations/<zone>/clusters/<clusterName>`.
+For other installations, leave `publishAccount` empty and omit `push_identity`.
 Pin `control.image` by digest. Set `control.platformUi` to publish the UI release at that host.
 The control Service publishes its release digest and UI pin in the `wamn.dev/web-release` annotation. Web serves the UI on the management and application hostnames. Only management serves administrative routes.
 Control mounts its login from the Secret named by `controlLoginSecret`.

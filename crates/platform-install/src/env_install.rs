@@ -228,6 +228,7 @@ pub fn chart_inputs(
         .as_object_mut()
         .context("missing worker settings")?;
     worker.remove("database");
+    worker.remove("push_identity");
     let logs_enabled = worker.remove("log_store").is_some();
     configuration["public_origin"] =
         format!("https://{}", name::management_host(org, &base)).into();

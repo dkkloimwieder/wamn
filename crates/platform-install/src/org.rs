@@ -216,6 +216,10 @@ pub fn org_values(
             },
         },
     });
+    if provider == Provider::Gcp && wamn_registry::artifact_registry(registry).is_some() {
+        values["publishAccount"] = name::publish_service_account(org).into();
+        values["control"]["configuration"]["push_identity"] = crate::google::push_identity(inputs)?;
+    }
     if inputs.get("controlReplicas").is_some() {
         let replicas: NonZeroU32 = field(inputs, "controlReplicas")?
             .parse()

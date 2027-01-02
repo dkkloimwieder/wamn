@@ -1,6 +1,7 @@
 org: ""
 controlName: ""
 controlAccount: ""
+publishAccount: ""
 base: ""
 provider: ""
 networkPolicy:
