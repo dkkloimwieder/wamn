@@ -21,7 +21,7 @@ data:
   appChart: {{ .Values.appChart | quote }}
   provider: {{ .Values.provider | quote }}
   {{- if eq .Values.provider "gcp" }}
-  gcp: {{ dict "projectId" .Values.gcp.projectId "projectNumber" .Values.gcp.projectNumber "region" (include "wamn-platform.gcpRegion" .) | toJson | quote }}
+  gcp: {{ dict "projectId" .Values.gcp.projectId "projectNumber" .Values.gcp.projectNumber "region" (include "wamn-platform.gcpRegion" .) "address" .Values.edge.gateway.address "certificateMap" .Values.edge.gateway.certificateMap "dnsZone" .Values.edge.gateway.dnsZone | toJson | quote }}
   {{- end }}
   registry: {{ .Values.registry | quote }}
   {{- if and (eq .Values.provider "kind") (or .Values.podRegistry .Values.registryEndpoint) }}

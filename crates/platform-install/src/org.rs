@@ -105,8 +105,11 @@ pub async fn create(
     let bundle = select_bundle(&inputs, registry_auth_file, registry_ca_paths).await?;
     let installation = OrgInstaller::from_bundle(target, &bundle);
     install(org, &installation, &inputs).await?;
-    installation
-        .invite_owner(org, control_image(&inputs.values["data"])?, owner)
+    let data = &inputs.values["data"];
+    let invitation = installation.invite_owner(org, control_image(data)?, owner);
+    tokio::pin!(invitation);
+    crate::google::Gcloud::default()
+        .invite_when_ready(data, org, invitation)
         .await
 }
 
@@ -128,6 +131,7 @@ pub async fn install(
     let image = control_image(inputs)?;
     let provider = Provider::from_inputs(inputs)?;
     let values = org_values(inputs, provider, database, org, api_server)?;
+    crate::google::Gcloud::default().org(inputs, org).await?;
     installation.install_release(org, &values).await?;
     let job_uid = installation.provision_logins(org, image, database).await?;
     installation.wait_for_trust(org).await?;

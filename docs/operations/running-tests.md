@@ -177,6 +177,7 @@ A target sits in the tier of its strongest resource.
 | `bin:helm` | `helm` on `PATH`. The test renders chart templates with `helm template`. |
 | `bin:cargo` | `cargo` on `PATH`. The test builds a guest workspace. |
 | `bin:docker` | The `docker` command on `PATH`. |
+| `bin:gcloud` | The `gcloud` command on `PATH`, with a login that has the [operator permissions](gcp.md#operator-permissions). |
 | `bin:gzip` | The `gzip` command on `PATH`. |
 | `bin:mkfifo` | The `mkfifo` command on `PATH`. |
 | `cluster` | An installed platform on a kind cluster. |
@@ -190,6 +191,19 @@ cargo test -p <package> --test <target> <test> -- --ignored --exact
 
 For a test in a library target, use `--lib` in place of `--test <target>`.
 An exact filter that matches no test still passes. Make sure that the result names one executed test.
+
+### Org setup on Google Cloud
+
+`google_cloud_org_and_registry` changes real Google Cloud resources, so it needs the feature `google-cloud` of `wamn-platform-install`.
+Without this feature, Cargo does not build the test, so the commands from `cargo xtask test-changes` never run it.
+It makes the [certificate, records](gcp.md#org-certificate-and-addresses) and [registry grants](gcp.md#registry-read-access) of one org and one environment, without a cluster.
+It reads the project from `deploy/charts/platform/values-gcp.yaml` and prints each write. A second pass in the test must make no write.
+Get the approval of the owner before you run it.
+
+```bash
+WAMN_GOOGLE_ORG=<org> WAMN_GOOGLE_ENV=<env> cargo test -p wamn-platform-install --features google-cloud --lib \
+  google_cloud_org_and_registry -- --ignored --nocapture
+```
 
 ## Test helpers
 

@@ -552,6 +552,9 @@ If removal of a pending org install deletes the namespace, prepare the namespace
 A user can belong to only one org. Use an owner email that does not belong to a user in another org.
 An inactive membership in another org also blocks the invitation.
 Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
+On Google Cloud, the command first creates the certificate, the DNS records and the registry access of the org. [Org certificate and addresses](gcp.md#org-certificate-and-addresses)
+For a new org there, it can take an hour, because it waits for the certificate before it invites the owner.
+If it stops, run the same command again. This is not enough for a failed certificate. In that case, follow the [steps for a failed certificate](gcp.md#failed-org-certificate).
 The command reads the org chart from the pinned platform bundle and runs from any folder without a checkout.
 
 Use the same kubeconfig to run `wamn org deactivate <org>` or `wamn org activate <org>`.
@@ -784,7 +787,8 @@ For the first org and environment, start at step 1. Return here at step 3. [GKE 
 
 On the first install, copy the GCP values file to `platform-gcp.yaml`. [GCP values](../../deploy/charts/platform/values-gcp.yaml)
 Set `gcp.projectId` and `gcp.projectNumber` together. Quote the project number as a string of digits without a leading zero.
-On upgrades, keep `platform-gcp.yaml`. Add `gcp.projectNumber` if it is missing. Update the mail fields in that file.
+On upgrades, keep `platform-gcp.yaml`. Add `gcp.projectNumber` and `edge.gateway.dnsZone` if they are missing. Update the mail fields in that file.
+Set `edge.gateway.dnsZone` to the name of the Cloud DNS zone in `gcp.projectId` that holds the platform domain.
 Set `registryEgress` to the restricted address range and port for Artifact Registry on GKE.
 
 ```yaml

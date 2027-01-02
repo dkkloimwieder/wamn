@@ -62,6 +62,14 @@ fn operators_and_control_prefer_separate_nodes() -> anyhow::Result<()> {
             .find(|o| o["metadata"]["name"] == "wamn-org-inputs")
             .unwrap()["data"];
         let provider = Provider::from_inputs(inputs)?;
+        if provider == Provider::Gcp {
+            let gcp: Value = serde_json::from_str(inputs["gcp"].as_str().unwrap())?;
+            for (key, value) in entry["values"]["edge"]["gateway"].as_object().unwrap() {
+                assert_eq!(gcp[key], *value);
+            }
+        } else {
+            assert!(inputs.get("gcp").is_none());
+        }
         let values = org_values(inputs, provider, &database, &triple.org, &[])?;
         let objects = template(
             &json!({

@@ -56,12 +56,16 @@ The same step enabled the API `cloudresourcemanager.googleapis.com`.
 The owner allowed the agent to use the owner's gcloud login for these commands, once. This exception is over.
 Google accepted both roles in less than two minutes.
 
+On 2027-01-01, the agent account received `roles/artifactregistry.admin` on the Artifact Registry repository `wamn`, without a condition and without an end date.
+With this role, `wamn org create` and `wamn env create` can grant registry read access. [Registry read access](#registry-read-access)
+The owner allowed the agent to use the owner's gcloud login for this one command, once. This exception is over.
+
 The owner also granted `wamnAgentIam`, `wamnAgentSaCreate`, and `wamnAgentTofuRead`.
 The agent cannot read the permission lists for these custom roles or the project IAM policy.
 
 Resource policies showed these results for the agent on 2026-12-06.
 
-- The Cloud DNS zone `wamn-dev` grants `roles/dns.admin`.
+- The Cloud DNS zone `wamn-dev` grants `roles/dns.admin`. On 2027-01-01, this grant had no condition, so it has no end date.
 - The `wamn-dev-web` bucket grants both roles listed in owner input 9.
 - The `wamn-dev-otel` bucket grants `roles/storage.objectViewer`.
 - The `wamn-dev-tofu-state` bucket grants `roles/storage.objectAdmin`, `roles/storage.objectViewer`, and `roles/storage.legacyBucketReader`.
@@ -76,18 +80,24 @@ The agent can read compute quotas, instances, disks, networks, subnets, firewall
 It can read GKE clusters and server configuration, Artifact Registry repositories, KMS key rings, keys and key IAM policies, service accounts, and Certificate Manager resources.
 It can list enabled services and read `wamn-dev` DNS records and the [guard state object](#2-project-resources).
 
-Without `roles/storage.admin`, the agent cannot list buckets. The agent cannot list quota preferences, Pub/Sub topics, secrets, or custom roles. It cannot read the billing budget, guard function, or scheduler job. It cannot read IAM policies for service accounts, repositories, or the Cloud Run service.
+Without `roles/storage.admin`, the agent cannot list buckets. The agent cannot list quota preferences, Pub/Sub topics, secrets, or custom roles. It cannot read the billing budget, guard function, or scheduler job. It cannot read IAM policies for service accounts or the Cloud Run service. Since 2027-01-01, it can read and change the policy of the repository `wamn`.
 
 ## Operator permissions
 
-On GCP, `wamn platform deploy` and `wamn env create` run `gcloud` with the operator's active login.
-`wamn platform rollout` needs the same permissions because it repeats environment creation.
+On GCP, `wamn platform deploy`, `wamn org create` and `wamn env create` run `gcloud` with the operator's active login.
+`wamn platform rollout` needs the permissions of both create commands, because it repeats the org install and environment creation.
 The agent account can create buckets only until 2027-01-08. [Agent roles](#who-runs-these-commands)
 
 | Resource | Permissions for the operator | Predefined role that includes them |
 | --- | --- | --- |
 | Cloud KMS project | `cloudkms.keyRings.list`, `cloudkms.keyRings.create`, `cloudkms.cryptoKeys.list`, `cloudkms.cryptoKeys.create`, `cloudkms.cryptoKeys.getIamPolicy`, `cloudkms.cryptoKeys.setIamPolicy` | `roles/cloudkms.admin` |
 | Backup project | `storage.buckets.list`, `storage.buckets.create`, `storage.buckets.get`, `storage.buckets.getIamPolicy`, `storage.buckets.setIamPolicy` | `roles/storage.admin` |
+| Certificate Manager in `gcp.projectId` | `list` and `create` on `certificatemanager.dnsauthorizations`, `certificatemanager.certs` and `certificatemanager.certmapentries`, `certificatemanager.certs.get`, `certificatemanager.dnsauthorizations.use`, `certificatemanager.certs.use`, `certificatemanager.operations.get` | `roles/certificatemanager.editor` |
+| DNS zone `edge.gateway.dnsZone` | `dns.resourceRecordSets.list`, `dns.resourceRecordSets.create`, `dns.changes.create` | `roles/dns.admin` |
+| Reserved global address `edge.gateway.address` | `compute.globalAddresses.get` | `roles/compute.viewer` |
+| Artifact Registry repository in `registry` | `artifactregistry.repositories.getIamPolicy`, `artifactregistry.repositories.setIamPolicy` | `roles/artifactregistry.admin` |
+
+`wamn org create` needs the last four rows. `wamn env create` needs the first two rows and the last row.
 
 Each call uses `--project`, `--quiet` and `--format=json`. The commands do not select an account or use impersonation.
 They stop if `gcloud` is missing, a call exceeds two minutes or a read fails.
@@ -126,6 +136,57 @@ A grant must match the role and member without a condition.
 The commands build each Workload Identity principal from `gcp.projectNumber`, `gcp.projectId`, the namespace and the account.
 They grant `roles/cloudkms.cryptoKeyEncrypterDecrypter` only to the listed key users and the [backup roles](backup-and-recovery.md#buckets-and-access) only to the listed database account.
 They never remove grants, change existing key or bucket settings, or delete keys or buckets.
+
+### Org certificate and addresses
+
+Before Helm changes the org, `wamn org create` and `wamn platform rollout` prepare these resources in `gcp.projectId`.
+`D` is `<org>.<platformDomain>`. The commands read `address`, `certificateMap` and `dnsZone` from the `gcp` entry in `wamn-org-inputs`.
+
+| Order | Resource | Name | Value |
+| --- | --- | --- | --- |
+| 1 | DNS authorization | `org-<org>` | `D` |
+| 2 | CNAME record | The name that the authorization returns | The target that the authorization returns |
+| 3 | Certificate | `org-<org>` | `*.D` with the DNS authorization |
+| 4 | Entry in the certificate map | `org-<org>` | `*.D` with the certificate |
+| 5 | A record | `D` | The reserved address |
+| 6 | A record | `*.D` | The reserved address |
+
+The wildcard record covers the management address and every environment of the org. `wamn env create` makes no DNS record.
+All records have a TTL of 300 seconds. Keep the CNAME, because Google uses it to renew the certificate.
+
+The commands read each resource first and create it only if it is missing.
+If a resource differs, they stop with the found and the expected value. They never change or delete a resource.
+If a run stops, run the same command again. It continues with the missing resources. A failed certificate needs more steps, as described below.
+
+`wamn org create` then waits until the certificate is active, and only then invites the owner. Google can need up to 60 minutes.
+After 60 minutes, the command stops without an invitation. Run the same command again.
+`wamn platform rollout` does not wait for the certificate.
+
+<a id="failed-org-certificate"></a>
+
+If Google reports the state `FAILED`, the command stops without an invitation and prints the reason from Google.
+A repeated command finds the same failed certificate and stops again. The command does not delete it. Do these steps:
+
+1. Correct the cause that the message names.
+2. Delete the map entry of the org, then its certificate. Google refuses to delete a certificate that a map entry uses.
+
+   ```bash
+   gcloud certificate-manager maps entries delete 'org-<org>' --map=wamn-edge --project wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+   gcloud certificate-manager certificates delete 'org-<org>' --project wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+   ```
+
+3. Run the same command again. It creates both resources and waits for the new certificate.
+
+### Registry read access
+
+`wamn org create` grants `roles/artifactregistry.reader` to all service accounts of the namespace `<org>`.
+`wamn env create` grants the same role to all service accounts of the namespace `<org>--<env>`.
+`wamn platform rollout` repeats both grants. The commands add a grant only if it is missing, and a grant with a condition does not count.
+They take the location, the project and the repository from `registry` in the platform values.
+If `registry` is not an Artifact Registry address, they print that they skip the grant.
+All orgs read the same repository. A repository per org is open (`wamn-der5n.15`).
 
 ## 1. Owner inputs
 
@@ -205,7 +266,7 @@ The owner supplies these external cloud inputs.
 
 4. Workload Identity grants for service accounts and namespaces.
    Workload Identity authenticates Kubernetes workloads to Google Cloud without service-account keys.
-   Use the [operator login](#operator-permissions) for key and backup bucket access.
+   Use the [operator login](#operator-permissions) for key, backup bucket and registry access.
    The org chart creates `<org>/wamn-control-<org>`.
    The environment chart creates `<org>--<env>/wamn-host-<org>--<env>` for the shared host group.
    The environment and project Jobs use `<org>--<env>/wamn-env` and `<org>--<env>/<coordinate>-operation`, respectively.
@@ -213,11 +274,10 @@ The owner supplies these external cloud inputs.
    Use project number `540250462877` for `wamn-dev`.
    The `gcloud projects describe wamn-dev --project wamn-dev --format 'value(projectNumber)'` command needs the Cloud Resource Manager API.
    The API is enabled in `wamn-dev` since 2027-01-01.
-   Set the project number and namespace prefix for the registry grants.
+   Set the project number for the grants in the next inputs.
 
    ```bash
    NUMBER=540250462877
-   PRINCIPAL_SET="principalSet://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/namespace"
    ```
 
    Enable the Cloud KMS API in the project from `identity.oauthEncryption`.
@@ -232,23 +292,8 @@ The owner supplies these external cloud inputs.
    The host reads credentials and refreshes tokens.
    Under owner block D, the agent granted control access to the old `oauth-token` key.
 
-   Set the org and environment names in each shell that runs these grant commands.
-
-   ```bash
-   ORG='<org>'
-   ENV='<env>'
-   ENV_NAMESPACE="$ORG--$ENV"
-   ```
-
-   The owner grants registry read access to the entire org namespace and the entire environment namespace (D, 2026-11-21).
-   If either grant fails, stop before deployment.
-
-   ```bash
-   gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
-     --member "$PRINCIPAL_SET/$ORG" --role roles/artifactregistry.reader &&
-   gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
-     --member "$PRINCIPAL_SET/$ENV_NAMESPACE" --role roles/artifactregistry.reader
-   ```
+   The owner decided that the entire org namespace and the entire environment namespace can read the registry (D, 2026-11-21).
+   `wamn org create` and `wamn env create` make these grants. [Registry read access](#registry-read-access)
 
    On 2026-12-06, temporary pods in `dkk--prod` (`wamn-env`, `app.kubernetes.io/component=wamn-worker`) and `dkk` (`wamn-control-dkk`, `app.kubernetes.io/name=c-dkk`) used metadata server tokens to read `https://us-central1-docker.pkg.dev/v2/wamn-dev/wamn/wamn/packages/manifests/<digest>` and received HTTP 200.
    Both used `curlimages/curl` by digest at the `restricted` Pod Security level, and the `dkk` readiness probe always failed to keep Service traffic away.
@@ -353,7 +398,7 @@ The teardown keeps these project resources. Set them up once.
 - The Cloud DNS zone `wamn-dev` and its records.
 - The private Cloud DNS zones `wamn-kms`, `wamn-registry` and `wamn-storage` on network `wamn`.
 - The global address, Certificate Manager certificate and map `wamn-edge`, and DNS authorization `wamn-dev`.
-- For org `dkk`: the Certificate Manager certificate, map entry and DNS authorization `org-dkk`, the CNAME `_acme-challenge.dkk.wamn.dev.` and the A records `dkk.wamn.dev.` and `mgmt.dkk.wamn.dev.`.
+- For org `dkk`: the Certificate Manager certificate, map entry and DNS authorization `org-dkk`, the CNAME `_acme-challenge.dkk.wamn.dev.` and the A records `dkk.wamn.dev.` and `*.dkk.wamn.dev.`.
 - The Cloud KMS keys `platform` and `dkk--prod` in key ring `wamn`, with their grants. The deploy commands created them on 2027-01-01.
 - The registry grants for org and environment namespaces and the web bucket grants for the agent (owner inputs 4 and 9).
 - The Google Sheets API `sheets.googleapis.com`, the BigQuery API `bigquery.googleapis.com` and the BigQuery dataset `wamn_test` in location `US`.
@@ -1131,89 +1176,17 @@ After the CLI fix, the agent used the same file to create `dkk/prod` with `prod:
 
 #### Fresh install procedure
 
-The owner runs step 1. Use the [operator login](#operator-permissions) for platform deployment and environment creation.
+Use the [operator login](#operator-permissions) for platform deployment, org creation and environment creation.
 
-1. Grant registry read access to `<org>` and `<org>--<env>`. [Owner input 4](#1-owner-inputs)
-2. Set `ORG` and `ENV`. `wamn env create` prepares the environment key and grants access to control and the environment host.
-   Set `EDGE_ADDRESS` to the reserved `wamn-edge` address. [Edge setup commands](#set-up-the-edge-address-and-certificate)
-   The certificate and map entry for `*.wamn.dev` cover only one label before `wamn.dev`.
-   Both `mgmt.<org>.wamn.dev` and `<env>.<org>.wamn.dev` need the org wildcard `*.<org>.wamn.dev`.
-   For each existing org, complete this DNS and certificate setup before upgrading to a release with the management address.
-   At upgrade, change each OAuth provider registration to `https://mgmt.<org>.wamn.dev/oauth/callback`.
+1. Make sure that the login has every permission in the [operator permissions](#operator-permissions).
+2. Set `ORG` to the org name.
+   Do not create a certificate, a DNS record or a registry grant for the org by hand. Steps 5 and 6 create them.
+   [Org certificate and addresses](#org-certificate-and-addresses)
+
+   The first rollout to a release with the management address needs one more step for an org that existed before.
+   Change each OAuth provider registration to `https://mgmt.<org>.wamn.dev/oauth/callback`. A new org does not need this step.
    Set `WAMN_CONTROL_URL` to `https://mgmt.<org>.wamn.dev`.
    Run `wamn login --url "$WAMN_CONTROL_URL"` to [save a new CLI session](deployment.md#sign-in-with-the-cli).
-
-   Run each create command only for a missing resource. If an existing resource differs, report the mismatch and stop.
-   Create the [DNS authorization](https://docs.cloud.google.com/certificate-manager/docs/deploy-google-managed-dns-auth) for the org apex.
-
-   ```bash
-   ORG_DOMAIN="$ORG.wamn.dev"
-   ORG_CERT="org-$ORG"
-   gcloud certificate-manager dns-authorizations create "$ORG_CERT" --project wamn-dev \
-     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --domain="$ORG_DOMAIN"
-   ```
-
-   Read the CNAME for `_acme-challenge.<org>.wamn.dev.` from the authorization.
-   Compare it with the record in the `wamn-dev` zone.
-
-   ```bash
-   DNS_RECORD=$(gcloud certificate-manager dns-authorizations describe "$ORG_CERT" --project wamn-dev \
-     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-     --format='value(dnsResourceRecord.name,dnsResourceRecord.data)')
-   read -r RECORD_NAME RECORD_DATA <<< "$DNS_RECORD"
-   gcloud dns record-sets list --project wamn-dev --zone=wamn-dev \
-     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-     --name="$RECORD_NAME" --format='table(type,rrdatas)'
-   ```
-
-   If the name has no record, publish the CNAME. Keep it for certificate renewal.
-
-   ```bash
-   gcloud dns record-sets create "$RECORD_NAME" --project wamn-dev --zone=wamn-dev \
-     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-     --type=CNAME --ttl=300 --rrdatas="$RECORD_DATA"
-   ```
-
-   Create the wildcard certificate in Certificate Manager. Add its wildcard entry to the existing `wamn-edge` map.
-
-   ```bash
-   gcloud certificate-manager certificates create "$ORG_CERT" --project wamn-dev \
-     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-     --domains="*.$ORG_DOMAIN" --dns-authorizations="$ORG_CERT"
-   gcloud certificate-manager maps entries create "$ORG_CERT" --project wamn-dev \
-     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-     --map=wamn-edge --hostname="*.$ORG_DOMAIN" --certificates="$ORG_CERT"
-   ```
-
-   Run this command until `managed.state` shows `ACTIVE`.
-
-   ```bash
-   gcloud certificate-manager certificates describe "$ORG_CERT" --project wamn-dev \
-     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --format='yaml(managed.state,sanDnsnames)'
-   ```
-
-   Compare the apex and management A records with `$EDGE_ADDRESS`.
-   Keep matching records and create missing records. If an address differs, report the mismatch and stop.
-
-   ```bash
-   (
-     set -e
-     for DNS_NAME in "$ORG_DOMAIN." "mgmt.$ORG_DOMAIN."; do
-       current_address=$(gcloud dns record-sets list --project wamn-dev --zone=wamn-dev \
-         --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-         --name="$DNS_NAME" --type=A --format='value(rrdatas)')
-       if [ -z "$current_address" ]; then
-         gcloud dns record-sets create "$DNS_NAME" --project wamn-dev --zone=wamn-dev \
-           --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-           --type=A --ttl=300 --rrdatas="$EDGE_ADDRESS"
-       elif [ "$current_address" != "$EDGE_ADDRESS" ]; then
-         printf '%s points to %s. Expected %s.\n' "$DNS_NAME" "$current_address" "$EDGE_ADDRESS" >&2
-         exit 1
-       fi
-     done
-   )
-   ```
-
 3. Before you create the first org, [install the platform](deployment.md#gke-platform-values).
    Prepare the `platform` namespace, create the [Resend Secret](#resend), then run one full deploy with `--system-database new`.
    This order works on kind, but we have not run it on GKE yet.
@@ -1268,7 +1241,12 @@ The owner runs step 1. Use the [operator login](#operator-permissions) for platf
    wamn org create "$ORG" --owner "$OWNER_EMAIL"
    ```
 
+   For a new org, the command can take an hour, because it waits for the certificate before it invites the owner.
    The invitation Job must finish with `Complete`.
+   On 2027-01-01, we checked the Google Cloud part of both commands against the existing org `dkk` and its environment `prod`, without a cluster.
+   This check left out the keys and the backup bucket. The first run created only the A record `*.dkk.wamn.dev`, and the second run changed nothing.
+   Then we deleted the A record `mgmt.dkk.wamn.dev`. The name servers return the address for `dkk`, `mgmt.dkk` and `prod.dkk`.
+   We have not created a completely new org on GKE with this command yet (`wamn-der5n.44`).
 6. Save an environment file such as `env.yaml`.
    Set `org` and `env` to the names you used to prepare the namespaces. The example uses `dkk` and `prod`.
    Run `wamn env create --env env.yaml`.

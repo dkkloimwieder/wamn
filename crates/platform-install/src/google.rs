@@ -4,7 +4,7 @@ use std::{io::ErrorKind, path::PathBuf, process::Stdio, time::Duration};
 
 use anyhow::{Context as _, ensure};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{process::Command, time::timeout};
 use wamn_key::{KEY_RING, PLATFORM_KEY};
 use wamn_kubernetes::deployment_components::{BackupStorage, PlatformBackup};
@@ -44,6 +44,18 @@ impl<'a> Project<'a> {
         })
     }
 
+    fn check_reference(&self, name: &str, found: &Value, expected: &str) -> anyhow::Result<()> {
+        let numbered = expected.replacen(
+            &format!("projects/{}/", self.id),
+            &format!("projects/{}/", self.number),
+            1,
+        );
+        if found == &json!([numbered]) {
+            return Ok(());
+        }
+        check(name, found, &json!([expected]))
+    }
+
     fn member(&self, namespace: &str, account: &str) -> String {
         format!(
             "principal://iam.googleapis.com/projects/{}/locations/global/workloadIdentityPools/{}.svc.id.goog/subject/ns/{namespace}/sa/{account}",
@@ -52,7 +64,279 @@ impl<'a> Project<'a> {
     }
 }
 
+fn google_inputs(inputs: &Value) -> anyhow::Result<Value> {
+    serde_json::from_str(
+        field(inputs, "gcp")
+            .context("wamn-org-inputs lacks gcp, run wamn platform deploy first")?,
+    )
+    .context("decode gcp from wamn-org-inputs")
+}
+
+fn check(name: &str, found: &Value, expected: &Value) -> anyhow::Result<()> {
+    ensure!(
+        found == expected,
+        "{name} found {found}, expected {expected}"
+    );
+    Ok(())
+}
+
+async fn wait_for_certificate(
+    name: &str,
+    mut read: impl AsyncFnMut() -> anyhow::Result<Value>,
+    invitation: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let wait = async {
+        let mut announced = false;
+        loop {
+            let certificate = read().await?;
+            let managed = &certificate["managed"];
+            match field(managed, "state")? {
+                "ACTIVE" => return Ok(()),
+                "FAILED" => anyhow::bail!(
+                    "certificate {name} failed, provisioningIssue {}, authorizationAttemptInfo {}. Correct the cause first, then delete map entry {name} in the certificate map, then delete certificate {name}, then run the same command again",
+                    managed["provisioningIssue"],
+                    managed["authorizationAttemptInfo"]
+                ),
+                _ if !announced => {
+                    eprintln!("Waiting for certificate {name}. Google can take up to 60 minutes.");
+                    announced = true;
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    };
+    timeout(Duration::from_hours(1), wait)
+        .await
+        .with_context(|| {
+            format!(
+                "certificate {name} was not active after 60 minutes, run the same command again"
+            )
+        })??;
+    invitation.await
+}
+
 impl Gcloud {
+    pub(crate) async fn invite_when_ready(
+        &self,
+        inputs: &Value,
+        org: &OrgId,
+        invitation: impl Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        if inputs["provider"] != "gcp" {
+            return invitation.await;
+        }
+        let gcp = google_inputs(inputs)?;
+        let project = field(&gcp, "projectId")?;
+        let name = format!("org-{org}");
+        wait_for_certificate(
+            &name,
+            async || {
+                self.read(
+                    project,
+                    &["certificate-manager", "certificates", "describe", &name],
+                )
+                .await
+            },
+            invitation,
+        )
+        .await
+    }
+
+    async fn named(
+        &self,
+        project: &str,
+        args: &[&str],
+        name: &str,
+    ) -> anyhow::Result<Option<Value>> {
+        let resources: Vec<Value> = self.read(project, args).await?;
+        Ok(resources
+            .into_iter()
+            .find(|resource| resource["name"] == name))
+    }
+
+    pub(crate) async fn org(&self, inputs: &Value, org: &OrgId) -> anyhow::Result<()> {
+        if inputs["provider"] != "gcp" {
+            return Ok(());
+        }
+        let gcp = google_inputs(inputs)?;
+        let project = Project::new(&gcp, field(&gcp, "region")?)?;
+        let gateway = |key| {
+            field(&gcp, key).with_context(|| {
+                format!("wamn-org-inputs lacks gcp.{key}, run wamn platform deploy first")
+            })
+        };
+        let zone = gateway("dnsZone")?;
+        let map = gateway("certificateMap")?;
+        let address = gateway("address")?;
+        let domain = name::org_host(org, &field(inputs, "base")?.parse()?);
+        let wildcard = format!("*.{domain}");
+        let name = format!("org-{org}");
+        let id = project.id;
+        let global = format!("projects/{id}/locations/global");
+        let authorization = format!("{global}/dnsAuthorizations/{name}");
+        let list = ["certificate-manager", "dns-authorizations", "list"];
+        let auth = if let Some(auth) = self.named(id, &list, &authorization).await? {
+            auth
+        } else {
+            self.run(
+                id,
+                &[
+                    "certificate-manager",
+                    "dns-authorizations",
+                    "create",
+                    &name,
+                    "--domain",
+                    &domain,
+                ],
+            )
+            .await?;
+            self.named(id, &list, &authorization)
+                .await?
+                .with_context(|| format!("missing {authorization} after creation"))?
+        };
+        check(&authorization, &auth["domain"], &json!(domain))?;
+        let record = &auth["dnsResourceRecord"];
+        check(&authorization, &record["type"], &json!("CNAME"))?;
+        self.record(
+            id,
+            zone,
+            field(record, "name")?,
+            "CNAME",
+            field(record, "data")?,
+        )
+        .await?;
+
+        let certificate = format!("{global}/certificates/{name}");
+        if let Some(found) = self
+            .named(
+                id,
+                &["certificate-manager", "certificates", "list"],
+                &certificate,
+            )
+            .await?
+        {
+            if let Some(scope) = found.get("scope") {
+                check(&certificate, scope, &json!("DEFAULT"))?;
+            }
+            let managed = &found["managed"];
+            check(&certificate, &managed["domains"], &json!([wildcard]))?;
+            project.check_reference(&certificate, &managed["dnsAuthorizations"], &authorization)?;
+        } else {
+            self.run(
+                id,
+                &[
+                    "certificate-manager",
+                    "certificates",
+                    "create",
+                    &name,
+                    "--domains",
+                    &wildcard,
+                    "--dns-authorizations",
+                    &name,
+                ],
+            )
+            .await?;
+        }
+
+        let entry = format!("{global}/certificateMaps/{map}/certificateMapEntries/{name}");
+        if let Some(found) = self
+            .named(
+                id,
+                &[
+                    "certificate-manager",
+                    "maps",
+                    "entries",
+                    "list",
+                    "--map",
+                    map,
+                ],
+                &entry,
+            )
+            .await?
+        {
+            check(&entry, &found["hostname"], &json!(wildcard))?;
+            project.check_reference(&entry, &found["certificates"], &certificate)?;
+        } else {
+            self.run(
+                id,
+                &[
+                    "certificate-manager",
+                    "maps",
+                    "entries",
+                    "create",
+                    &name,
+                    "--map",
+                    map,
+                    "--hostname",
+                    &wildcard,
+                    "--certificates",
+                    &name,
+                ],
+            )
+            .await?;
+        }
+        let reserved: Value = self
+            .read(
+                id,
+                &["compute", "addresses", "describe", address, "--global"],
+            )
+            .await?;
+        let ip = field(&reserved, "address")?;
+        for host in [domain, wildcard] {
+            self.record(id, zone, &format!("{host}."), "A", ip).await?;
+        }
+        self.registry(&project, field(inputs, "registry")?, org.as_str())
+            .await
+    }
+
+    async fn record(
+        &self,
+        project: &str,
+        zone: &str,
+        name: &str,
+        record_type: &str,
+        data: &str,
+    ) -> anyhow::Result<()> {
+        let records: Vec<Value> = self
+            .read(
+                project,
+                &["dns", "record-sets", "list", "--zone", zone, "--name", name],
+            )
+            .await?;
+        let mut exists = false;
+        for record in records.iter().filter(|r| r["name"] == name) {
+            if record_type == "A" && record["type"] != "A" && record["type"] != "CNAME" {
+                continue;
+            }
+            check(name, &record["type"], &json!(record_type))?;
+            check(name, &record["ttl"], &json!(300))?;
+            check(name, &record["rrdatas"], &json!([data]))?;
+            exists = true;
+        }
+        if !exists {
+            self.run(
+                project,
+                &[
+                    "dns",
+                    "record-sets",
+                    "create",
+                    name,
+                    "--zone",
+                    zone,
+                    "--type",
+                    record_type,
+                    "--ttl",
+                    "300",
+                    "--rrdatas",
+                    data,
+                ],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn platform(&self, inputs: &Value, overrides: &Value) -> anyhow::Result<()> {
         if inputs["provider"] != "gcp" {
             return Ok(());
@@ -93,11 +377,7 @@ impl Gcloud {
         if inputs["provider"] != "gcp" {
             return Ok(());
         }
-        let gcp: Value = serde_json::from_str(
-            field(inputs, "gcp")
-                .context("wamn-org-inputs lacks gcp, run wamn platform deploy first")?,
-        )
-        .context("decode gcp from wamn-org-inputs")?;
+        let gcp = google_inputs(inputs)?;
         let project = Project::new(&gcp, field(&gcp, "region")?)?;
         let namespace = name::env_key(org, env);
         if encryption["provider"] == "gcp" {
@@ -125,7 +405,42 @@ impl Gcloud {
                 .await?;
             }
         }
-        Ok(())
+        self.registry(&project, field(inputs, "registry")?, &namespace)
+            .await
+    }
+
+    async fn registry(
+        &self,
+        project: &Project<'_>,
+        registry: &str,
+        namespace: &str,
+    ) -> anyhow::Result<()> {
+        let mut parts = registry.split('/');
+        let location = parts
+            .next()
+            .and_then(|host| host.strip_suffix("-docker.pkg.dev"));
+        let (Some(location), Some(owner), Some(repository)) = (
+            location.filter(|s| !s.is_empty()),
+            parts.next().filter(|s| !s.is_empty()),
+            parts.next().filter(|s| !s.is_empty()),
+        ) else {
+            eprintln!(
+                "Skipping registry read access for {registry}, which is outside Artifact Registry."
+            );
+            return Ok(());
+        };
+        let member = format!(
+            "principalSet://iam.googleapis.com/projects/{}/locations/global/workloadIdentityPools/{}.svc.id.goog/namespace/{namespace}",
+            project.number, project.id
+        );
+        self.access(
+            owner,
+            ["artifacts", "repositories"],
+            &[repository, "--location", location],
+            &[member],
+            &["roles/artifactregistry.reader"],
+        )
+        .await
     }
 
     async fn run(&self, project: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
@@ -379,7 +694,6 @@ fn check_bucket(project: &Project<'_>, bucket: &str, found: &Value) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::{fs, os::unix::fs::symlink};
 
     const STAND_IN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/gcloud.sh");
@@ -411,12 +725,23 @@ mod tests {
             Ok(calls)
         }
 
+        async fn interrupted_after(permitted: usize) -> anyhow::Result<Self> {
+            let op = Self::new()?;
+            fs::write(op.file("remaining"), permitted.to_string())?;
+            assert!(op.org().await.is_err());
+            fs::remove_file(op.file("remaining"))?;
+            Ok(op)
+        }
+
+        async fn org(&self) -> anyhow::Result<()> {
+            self.cli.org(&org_inputs(), &"acme".parse()?).await
+        }
+
         async fn environment(&self) -> anyhow::Result<()> {
-            let inputs = json!({
-                "provider":"gcp",
-                "gcp":json!({"projectId":"sample","projectNumber":"123","region":"west1"}).to_string(),
-                "postgresBackup":json!({"provider":"gcs","bucketPrefix":"example"}).to_string()
-            });
+            let mut inputs = org_inputs();
+            inputs["postgresBackup"] = json!({"provider":"gcs","bucketPrefix":"example"})
+                .to_string()
+                .into();
             self.cli
                 .environment(&inputs, &encryption(), &"acme".parse()?, &"dev".parse()?)
                 .await
@@ -443,12 +768,299 @@ mod tests {
         calls
             .lines()
             .filter(|line| {
-                matches!(
-                    line.split_whitespace().nth(2),
-                    Some("create" | "add-iam-policy-binding")
-                )
+                line.starts_with("certificate-manager maps entries create ")
+                    || matches!(
+                        line.split_whitespace().nth(2),
+                        Some("create" | "add-iam-policy-binding")
+                    )
             })
             .collect()
+    }
+
+    fn org_inputs() -> Value {
+        json!({"provider":"gcp","base":"example.org","registry":"registry.example.org/test",
+            "gcp":json!({"projectId":"sample","projectNumber":"123","region":"west1",
+                "address":"edge","certificateMap":"web","dnsZone":"zone"}).to_string()})
+    }
+
+    #[cfg(feature = "google-cloud")]
+    #[tokio::test]
+    #[ignore = "requires: bin:gcloud, env:WAMN_GOOGLE_ORG, env:WAMN_GOOGLE_ENV"]
+    async fn google_cloud_org_and_registry() -> anyhow::Result<()> {
+        use std::{env, os::unix::fs::PermissionsExt, path::Path};
+        use wamn_test_infrastructure::containers::PLATFORM_CHART;
+
+        let org = env::var("WAMN_GOOGLE_ORG")?.parse()?;
+        let env = env::var("WAMN_GOOGLE_ENV")?.parse()?;
+        let mut inputs: Value = serde_saphyr::from_slice(&fs::read(
+            Path::new(PLATFORM_CHART).join("values-gcp.yaml"),
+        )?)?;
+        let mut gcp = inputs["gcp"].take();
+        let gateway = inputs["edge"]["gateway"].take();
+        if let Value::Object(settings) = gateway {
+            gcp.as_object_mut().context("missing gcp")?.extend(settings);
+        }
+        let (region, _) = field(&gcp, "zone")?
+            .rsplit_once('-')
+            .context("invalid gcp.zone")?;
+        gcp["region"] = region.into();
+        inputs["base"] = inputs["platformDomain"].take();
+        inputs["gcp"] = gcp.to_string().into();
+        let project = Project::new(&gcp, field(&gcp, "region")?)?;
+
+        let directory = tempfile::tempdir()?;
+        let program = directory.path().join("operator");
+        let log = directory.path().join("writes");
+        fs::write(&log, "")?;
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+case "$3 $4" in
+    create\ *|entries\ create|add-iam-policy-binding\ *) echo "gcloud $*" >> "${0%/*}/writes";;
+esac
+exec gcloud "$@"
+"#,
+        )?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        let cli = Gcloud { program };
+        let apply = async || {
+            cli.org(&inputs, &org).await?;
+            cli.registry(
+                &project,
+                field(&inputs, "registry")?,
+                &name::env_key(&org, &env),
+            )
+            .await
+        };
+        let result = apply().await;
+        print!("{}", fs::read_to_string(&log)?);
+        result?;
+        fs::write(&log, "")?;
+        apply().await?;
+        let repeated = fs::read_to_string(log)?;
+        assert!(repeated.is_empty(), "{repeated}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registry_read_access_for_each_namespace() -> anyhow::Result<()> {
+        let op = Operator::new()?;
+        let mut inputs = org_inputs();
+        let org = "acme".parse()?;
+        let env = "dev".parse()?;
+        op.cli.org(&inputs, &org).await?;
+        op.cli
+            .environment(&inputs, &Value::Null, &org, &env)
+            .await?;
+        assert!(!op.calls()?.contains("artifacts"));
+
+        inputs["registry"] = "us-central1-docker.pkg.dev/images/apps/more".into();
+        let grant = |namespace| {
+            format!(
+                "artifacts repositories add-iam-policy-binding apps --location us-central1 --member principalSet://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/sample.svc.id.goog/namespace/{namespace} --role roles/artifactregistry.reader --condition=None --project images --quiet --format=json"
+            )
+        };
+        let apply = async || -> anyhow::Result<String> {
+            op.cli.org(&inputs, &org).await?;
+            op.cli
+                .environment(&inputs, &Value::Null, &org, &env)
+                .await?;
+            op.calls()
+        };
+        assert_eq!(writes(&apply().await?), [grant("acme"), grant("acme--dev")]);
+        assert!(writes(&apply().await?).is_empty());
+        let path = op.file("repositories.access");
+        let state = fs::read_to_string(&path)?;
+        let (first, rest) = state.split_once('\n').unwrap();
+        let mut conditional: Value = serde_json::from_str(first)?;
+        conditional["condition"] = json!({"expression":"false"});
+        fs::write(path, format!("{conditional}\n{rest}"))?;
+        assert_eq!(writes(&apply().await?), [grant("acme")]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invites_only_after_activation() -> anyhow::Result<()> {
+        let start = tokio::time::Instant::now();
+        let mut states = ["PROVISIONING", "ACTIVE"].into_iter();
+        let mut invited = false;
+        wait_for_certificate(
+            "org-acme",
+            async || Ok(json!({"managed":{"state":states.next().unwrap()}})),
+            async {
+                assert_eq!(start.elapsed(), Duration::from_secs(30));
+                invited = true;
+                Ok(())
+            },
+        )
+        .await?;
+        assert!(invited);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_certificate_reports_google_details_without_inviting() {
+        let start = tokio::time::Instant::now();
+        let error = wait_for_certificate("org-acme", async || {
+            Ok(json!({"managed":{"state":"FAILED","provisioningIssue":{"reason":"AUTHORIZATION_ISSUE"},
+                "authorizationAttemptInfo":[{"failureReason":"CAA"}]}}))
+        }, async { panic!("unexpected invitation") }).await.unwrap_err().to_string();
+        for detail in [
+            "AUTHORIZATION_ISSUE",
+            "CAA",
+            "delete map entry org-acme",
+            "delete certificate org-acme",
+        ] {
+            assert!(error.contains(detail), "{error}");
+        }
+        assert!(start.elapsed().is_zero());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn certificate_timeout_allows_retry_without_inviting() {
+        let start = tokio::time::Instant::now();
+        let error = wait_for_certificate(
+            "org-acme",
+            async || Ok(json!({"managed":{"state":"PROVISIONING"}})),
+            async { panic!("unexpected invitation") },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("run the same command again"));
+        assert_eq!(start.elapsed(), Duration::from_hours(1));
+    }
+
+    #[tokio::test]
+    async fn org_resumes_after_each_write() -> anyhow::Result<()> {
+        let op = Operator::new()?;
+        op.org().await?;
+        let calls = op.calls()?;
+        assert!(!calls.contains("certificates describe"));
+        let expected = writes(&calls);
+        let flags = "--project sample --quiet --format=json";
+        assert_eq!(
+            expected,
+            [
+                format!(
+                    "certificate-manager dns-authorizations create org-acme --domain acme.example.org {flags}"
+                ),
+                format!(
+                    "dns record-sets create _acme-challenge.acme.example.org. --zone zone --type CNAME --ttl 300 --rrdatas token.example. {flags}"
+                ),
+                format!(
+                    "certificate-manager certificates create org-acme --domains *.acme.example.org --dns-authorizations org-acme {flags}"
+                ),
+                format!(
+                    "certificate-manager maps entries create org-acme --map web --hostname *.acme.example.org --certificates org-acme {flags}"
+                ),
+                format!(
+                    "dns record-sets create acme.example.org. --zone zone --type A --ttl 300 --rrdatas 192.0.2.1 {flags}"
+                ),
+                format!(
+                    "dns record-sets create *.acme.example.org. --zone zone --type A --ttl 300 --rrdatas 192.0.2.1 {flags}"
+                ),
+            ]
+        );
+        let records = op.file("record-sets");
+        let state = fs::read_to_string(&records)?;
+        fs::write(
+            records,
+            format!("{state}{{\"name\":\"acme.example.org.\",\"type\":\"TXT\"}}\n"),
+        )?;
+        op.org().await?;
+        let calls = op.calls()?;
+        assert!(!calls.contains("certificates describe"));
+        assert!(writes(&calls).is_empty());
+        for permitted in 1..=expected.len() {
+            let op = Operator::interrupted_after(permitted).await?;
+            op.org().await?;
+            assert_eq!(writes(&op.calls()?), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn org_stops_at_conflicting_resources() -> anyhow::Result<()> {
+        for (file, permitted, path, wrong, expected) in [
+            (
+                "dns-authorizations",
+                1,
+                "/domain",
+                json!("other.org"),
+                "acme.example.org",
+            ),
+            ("record-sets", 2, "/type", json!("TXT"), "CNAME"),
+            (
+                "record-sets",
+                2,
+                "/rrdatas",
+                json!(["other."]),
+                "token.example.",
+            ),
+            ("certificates", 3, "/scope", json!("EDGE_CACHE"), "DEFAULT"),
+            (
+                "certificates",
+                3,
+                "/managed/domains",
+                json!(["*.other.org"]),
+                "*.acme.example.org",
+            ),
+            (
+                "certificates",
+                3,
+                "/managed/dnsAuthorizations",
+                json!(["projects/456/locations/global/dnsAuthorizations/org-acme"]),
+                "projects/sample/locations/global/dnsAuthorizations/org-acme",
+            ),
+            (
+                "entries",
+                4,
+                "/hostname",
+                json!("*.other.org"),
+                "*.acme.example.org",
+            ),
+            (
+                "entries",
+                4,
+                "/certificates",
+                json!(["projects/456/locations/global/certificates/org-acme"]),
+                "projects/sample/locations/global/certificates/org-acme",
+            ),
+            ("record-sets", 5, "/type", json!("CNAME"), "A"),
+            ("record-sets", 5, "/ttl", json!(60), "300"),
+            (
+                "record-sets",
+                6,
+                "/rrdatas",
+                json!(["192.0.2.2"]),
+                "192.0.2.1",
+            ),
+        ] {
+            let op = Operator::interrupted_after(permitted).await?;
+            op.calls()?;
+
+            let file = op.file(file);
+            let state = fs::read_to_string(&file)?;
+            let mut rows: Vec<_> = state.lines().collect();
+            let last = rows.last_mut().unwrap();
+            let mut row: Value = serde_json::from_str(last)?;
+            let found = wrong.to_string();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            row.pointer_mut(parent).unwrap()[key] = wrong;
+            let changed = row.to_string();
+            *last = &changed;
+            fs::write(file, rows.join("\n"))?;
+            let error = op.org().await.unwrap_err().to_string();
+            assert!(
+                error.contains(field(&row, "name")?)
+                    && error.contains(&found)
+                    && error.contains(expected),
+                "{error}"
+            );
+            assert!(writes(&op.calls()?).is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -655,6 +1267,10 @@ mod tests {
         op.cli.platform(&inputs, &Value::Null).await?;
         let org = "acme".parse()?;
         let env = "dev".parse()?;
+        op.cli.org(&inputs, &org).await?;
+        op.cli
+            .invite_when_ready(&inputs, &org, async { Ok(()) })
+            .await?;
         op.cli
             .environment(&inputs, &encryption(), &org, &env)
             .await?;

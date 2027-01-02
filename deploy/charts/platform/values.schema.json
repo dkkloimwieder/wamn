@@ -359,10 +359,11 @@
         "gateway": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["address", "certificateMap"],
+          "required": ["address", "certificateMap", "dnsZone"],
           "properties": {
             "address": {"type": "string", "minLength": 1},
-            "certificateMap": {"type": "string", "minLength": 1}
+            "certificateMap": {"type": "string", "minLength": 1},
+            "dnsZone": {"type": "string", "minLength": 1, "description": "Cloud DNS zone name in gcp.projectId"}
           }
         },
         "resources": {
