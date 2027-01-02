@@ -31,6 +31,7 @@ The worker verifies that its apply login, pod namespace, and registry mapping be
 | `chart` | Installed immutable chart reference |
 | `registry` | Org origin for package artifacts and application components |
 | `platform_registry` | Platform origin for integration components |
+| `push_identity` | Optional Google Cloud project ID (`project`) and GKE issuer URL (`cluster_issuer`) for publication |
 | `registry_token_metadata` | Use the metadata credential source for registry reads |
 | `oci_ca_paths` | Mounted registry trust bundles |
 | `oauth_encryption` | Optional envelope encryption configuration |
@@ -212,3 +213,22 @@ On every environment apply, the worker runs the record history SQL, applies pend
 Follow the platform SQL migration rules for schema and privilege changes. [Platform SQL migrations](data-access.md#platform-sql-migrations)
 CloudNativePG disables the initial database login when it creates the database.
 Lifecycle operations use configured restricted connections.
+
+## Registry access
+
+Only the management host serves the command `registry_token.issue`. Its request item has an empty value: `[{"request_id":"issue","value":{}}]`.
+An org administrator or an administrator of any project in the org can request access.
+Control records the caller and outcome in the platform journal under `registry_token_issue`. It never records the answer.
+
+Without `push_identity`, control returns only `registry` and makes no external request.
+On kind, this publishing address is `localhost:5001/org-<org>`.
+
+Only the `gcp` provider with Artifact Registry sets `push_identity`. The org chart then creates the ServiceAccount `<org>/wamn-publish-<org>`.
+No pod runs as this account. A Role and RoleBinding let control request tokens for this account alone.
+Control asks Kubernetes for a 15-minute token with audience `<project>.svc.id.goog`.
+It exchanges that token at `https://sts.googleapis.com/v1/token` using the project and the cluster issuer.
+The issuer URL is `https://container.googleapis.com/v1/projects/<project>/locations/<zone>/clusters/<clusterName>`.
+Control returns `registry`, `username` (`oauth2accesstoken`), `password` (the access token) and `expires_at`.
+Google sets the lifetime of the access token, and `expires_at` reports it.
+Control does not use its own Google identity or store the token.
+The token exchange remains untested on GKE as of 2027-01-02.

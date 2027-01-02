@@ -13,9 +13,7 @@ It does not build files or change edge routing.
 First, run `wamn build` for that package to generate its contract and client bindings.
 Run `pnpm install` at the repository root before the web build.
 Set `PACKAGE_DIR` to the application source directory.
-Set `WAMN_REGISTRY` to the org registry origin.
-Set `WAMN_REGISTRY_AUTH_FILE` to the credential file path.
-If the registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
+Before the push, set up [org registry access](building.md#org-registry-access).
 Run these commands from the repository root.
 
 ```bash
@@ -51,9 +49,7 @@ The package id comes from `web.json`'s `package`, and the web version comes from
 An existing tag with the same digest returns `AlreadyPresent` without writes.
 An existing tag with different content refuses and names the tag and both digests.
 For a UI change, change only the version in `web/package.json` to an unused web version before the build.
-The push uses the existing registry client and Docker credential reader.
 The client uses plain HTTP for loopback addresses.
-For an anonymous push, the credential file must explicitly contain `{"auths":{"<registry>":{}}}`.
 
 `wamn web upload --platform-ui` pulls the separate platform UI artifact by digest.
 
@@ -69,7 +65,8 @@ wamn web upload --platform-ui sha256:<64 lowercase hex digits> --bucket <bucket 
 | Input | Package clients | Platform UI |
 | --- | --- | --- |
 | `--web` | Required digest of the web artifact | Refused |
-| `WAMN_REGISTRY` | Org registry origin | Platform registry origin |
+| `WAMN_REGISTRY` | Ignored | Platform registry origin |
+| `WAMN_REGISTRY_AUTH_FILE` | Ignored | Registry credential file |
 | `--bucket` | Required | Required |
 | `--platform-ui` | Omit | Required digest of the platform UI artifact |
 
@@ -113,7 +110,7 @@ A different artifact digest selects a different shared prefix.
 Upload the artifact first. Then set its digest in `client.web` of the environment document and run `wamn env apply`.
 The apply [makes the new client live](deployment.md#web-client-files) without a deploy. An app rollback keeps the client.
 To go back to an older client, apply its digest again. You do not upload it again if its files are still in the bucket.
-Use the same artifact repository and registry credentials as `wamn web push`:
+For the download, set up [org registry access](building.md#org-registry-access).
 
 ```bash
 wamn web upload --web sha256:<64 lowercase hex digits> \

@@ -56,9 +56,9 @@ The same step enabled the API `cloudresourcemanager.googleapis.com`.
 The owner allowed the agent to use the owner's gcloud login for these commands, once. This exception is over.
 Google accepted both roles in less than two minutes.
 
-On 2027-01-01, the agent account received `roles/artifactregistry.admin` on the Artifact Registry repository `wamn`, without a condition and without an end date.
-With this role, `wamn org create` and `wamn env create` can grant registry read access. [Registry read access](#registry-read-access)
-The owner allowed the agent to use the owner's gcloud login for this one command, once. This exception is over.
+On 2027-01-02, the owner granted the agent account `roles/artifactregistry.admin` on project `wamn-dev`.
+The grant has no condition and no end date.
+The agent then removed the same role from the agent account on repository `wamn`.
 
 The owner also granted `wamnAgentIam`, `wamnAgentSaCreate`, and `wamnAgentTofuRead`.
 The agent cannot read the permission lists for these custom roles or the project IAM policy.
@@ -80,7 +80,7 @@ The agent can read compute quotas, instances, disks, networks, subnets, firewall
 It can read GKE clusters and server configuration, Artifact Registry repositories, KMS key rings, keys and key IAM policies, service accounts, and Certificate Manager resources.
 It can list enabled services and read `wamn-dev` DNS records and the [guard state object](#2-project-resources).
 
-Without `roles/storage.admin`, the agent cannot list buckets. The agent cannot list quota preferences, Pub/Sub topics, secrets, or custom roles. It cannot read the billing budget, guard function, or scheduler job. It cannot read IAM policies for service accounts or the Cloud Run service. Since 2027-01-01, it can read and change the policy of the repository `wamn`.
+Without `roles/storage.admin`, the agent cannot list buckets. The agent cannot list quota preferences, Pub/Sub topics, secrets, or custom roles. It cannot read the billing budget, guard function, or scheduler job. It cannot read IAM policies for service accounts or the Cloud Run service.
 
 ## Operator permissions
 
@@ -95,9 +95,10 @@ The agent account can create buckets only until 2027-01-08. [Agent roles](#who-r
 | Certificate Manager in `gcp.projectId` | `list` and `create` on `certificatemanager.dnsauthorizations`, `certificatemanager.certs` and `certificatemanager.certmapentries`, `certificatemanager.certs.get`, `certificatemanager.dnsauthorizations.use`, `certificatemanager.certs.use`, `certificatemanager.operations.get` | `roles/certificatemanager.editor` |
 | DNS zone `edge.gateway.dnsZone` | `dns.resourceRecordSets.list`, `dns.resourceRecordSets.create`, `dns.changes.create` | `roles/dns.admin` |
 | Reserved global address `edge.gateway.address` | `compute.globalAddresses.get` | `roles/compute.viewer` |
-| Artifact Registry repository in `registry` | `artifactregistry.repositories.getIamPolicy`, `artifactregistry.repositories.setIamPolicy` | `roles/artifactregistry.admin` |
+| Artifact Registry project in `registry` | `artifactregistry.repositories.list`, `artifactregistry.repositories.create`, `artifactregistry.repositories.getIamPolicy`, `artifactregistry.repositories.setIamPolicy` | `roles/artifactregistry.admin` |
 
-`wamn org create` needs the last four rows. `wamn env create` needs the first two rows and the last row.
+`wamn org create` needs the last four rows. Grant the role at project level for repository creation.
+`wamn env create` needs the first two rows and the two IAM policy permissions in the last row.
 
 Each call uses `--project`, `--quiet` and `--format=json`. The commands do not select an account or use impersonation.
 They stop if `gcloud` is missing, a call exceeds two minutes or a read fails.
@@ -179,14 +180,23 @@ A repeated command finds the same failed certificate and stops again. The comman
 
 3. Run the same command again. It creates both resources and waits for the new certificate.
 
-### Registry read access
+### Registry access
 
-`wamn org create` grants `roles/artifactregistry.reader` to all service accounts of the namespace `<org>`.
-`wamn env create` grants the same role to all service accounts of the namespace `<org>--<env>`.
-`wamn platform rollout` repeats both grants. The commands add a grant only if it is missing, and a grant with a condition does not count.
-They take the location, the project and the repository from `registry` in the platform values.
-If `registry` is not an Artifact Registry address, they print that they skip the grant.
-All orgs read the same repository. A repository per org is open (`wamn-der5n.15`).
+The commands use `registry` in the platform values to locate the platform repository.
+If the address is outside Artifact Registry, they report that they skip the registry setup.
+
+`wamn org create` creates the [org repository](building.md#pushing-a-package) before Helm runs.
+It expects format `DOCKER`, mode `STANDARD_REPOSITORY` and `dockerConfig.immutableTags` absent or false.
+If an existing repository differs, the command stops and shows the actual and expected values.
+It never changes repository settings or deletes a repository.
+
+- `wamn org create` grants `roles/artifactregistry.reader` to namespace `<org>` on both the platform and org repositories.
+- It grants `roles/artifactregistry.writer` on `org-<org>` only to the [publishing account](../architecture/control.md#registry-access) `<org>/wamn-publish-<org>`.
+- `wamn env create` grants `roles/artifactregistry.reader` to namespace `<org>--<env>` on both repositories.
+
+Namespace grants cover all service accounts in the namespace.
+`wamn platform rollout` repeats this setup for the orgs and environments it updates.
+The commands add only missing grants. A grant with a condition does not count.
 
 ## 1. Owner inputs
 
@@ -293,7 +303,7 @@ The owner supplies these external cloud inputs.
    Under owner block D, the agent granted control access to the old `oauth-token` key.
 
    The owner decided that the entire org namespace and the entire environment namespace can read the registry (D, 2026-11-21).
-   `wamn org create` and `wamn env create` make these grants. [Registry read access](#registry-read-access)
+   `wamn org create` and `wamn env create` make these grants. [Registry access](#registry-access)
 
    On 2026-12-06, temporary pods in `dkk--prod` (`wamn-env`, `app.kubernetes.io/component=wamn-worker`) and `dkk` (`wamn-control-dkk`, `app.kubernetes.io/name=c-dkk`) used metadata server tokens to read `https://us-central1-docker.pkg.dev/v2/wamn-dev/wamn/wamn/packages/manifests/<digest>` and received HTTP 200.
    Both used `curlimages/curl` by digest at the `restricted` Pod Security level, and the `dkk` readiness probe always failed to keep Service traffic away.
@@ -387,20 +397,21 @@ The teardown keeps these project resources. Set them up once.
   The charts and deployment docs show no consumer for either Google service account.
 - The `wamn` KMS key ring and its keys `oauth-token` and `etcd`. The recorded grants for `oauth-token` predate the separate keys in owner input 4. The charts name no consumer for `etcd`.
 - The cost guard `wamn-guard` acts once when a budget message crosses a threshold. At 50 percent it only logs, at 90 percent it sets every pool to 0 nodes, and at 100 percent it unlinks billing. It keeps the last threshold of the month in `gs://wamn-dev-tofu-state/guard/state.json`. The first message of a new month resets it.
-- The Artifact Registry repository configured by the target holds platform images and product artifacts.
-  The layout is `<registry>/wamn/{packages,components}`.
-  In `wamn-dev`, the registry is `us-central1-docker.pkg.dev/wamn-dev/wamn`.
+- The platform repository in `wamn-dev` is `us-central1-docker.pkg.dev/wamn-dev/wamn`.
   The `wamn` repository permits tag updates. The `wamn-kind` repository uses immutable tags.
   Its `delete-older-than-7-days` cleanup policy sets action `DELETE`, age older than 7 days, and tag state `ANY`.
   Cloud Functions created `gcf-artifacts` for the guard function image.
+- Each org has a repository `org-<org>` with [reader and writer grants](#registry-access).
+  See the [package and component paths](building.md#pushing-a-package).
+  On 2027-01-02, the setup code created `org-dkk` with its three grants, without a cluster. A second run changed nothing.
 - The buckets `wamn-dev-web` and `wamn-dev-backups`.
 - The VPC `wamn`, its subnet `wamn-us-central1` and the node service account `wamn-nodes`.
 - The Cloud DNS zone `wamn-dev` and its records.
-- The private Cloud DNS zones `wamn-kms`, `wamn-registry` and `wamn-storage` on network `wamn`.
+- The private Cloud DNS zones `wamn-kms`, `wamn-registry`, `wamn-storage` and `wamn-sts` on network `wamn`.
 - The global address, Certificate Manager certificate and map `wamn-edge`, and DNS authorization `wamn-dev`.
 - For org `dkk`: the Certificate Manager certificate, map entry and DNS authorization `org-dkk`, the CNAME `_acme-challenge.dkk.wamn.dev.` and the A records `dkk.wamn.dev.` and `*.dkk.wamn.dev.`.
 - The Cloud KMS keys `platform` and `dkk--prod` in key ring `wamn`, with their grants. The deploy commands created them on 2027-01-01.
-- The registry grants for org and environment namespaces and the web bucket grants for the agent (owner inputs 4 and 9).
+- The web bucket grants for the agent (owner input 9).
 - The Google Sheets API `sheets.googleapis.com`, the BigQuery API `bigquery.googleapis.com` and the BigQuery dataset `wamn_test` in location `US`.
 - The Google service account `wamn-sheets-test`. It has `roles/bigquery.jobUser` on the project and `roles/bigquery.dataEditor` on the dataset `wamn_test`.
   It also has `roles/storage.objectUser` on one test bucket.
@@ -556,12 +567,12 @@ done
 
 <a id="private-dns-zones"></a>
 
-The first two private DNS zones in the `wamn` network cover Cloud KMS and Artifact Registry.
+The `wamn` network has four private DNS zones for Cloud KMS, Artifact Registry, Cloud Storage and Security Token Service.
 The zone `wamn-kms` serves `cloudkms.googleapis.com`.
 The zone `wamn-registry` serves `pkg.dev` and `*.pkg.dev`.
-The agent reconstructed these commands from the DNS answers below. The owner must make sure that they match the zones.
+The agent reconstructed the KMS and Artifact Registry commands from the DNS answers below. The owner must make sure that they match the zones.
 
-As the owner, inspect both zones and their records. Keep matching resources. Run only the commands for missing resources.
+As the owner, inspect all four zones and their records. Keep matching resources. Run only the commands for missing resources.
 
 ```bash
 (
@@ -578,7 +589,10 @@ As the owner, inspect both zones and their records. Keep matching resources. Run
 )
 ```
 
-Create the private zone `wamn-storage` before you apply the policies. The agent created it on 2027-01-01.
+Before you apply the policies, create any missing zones for Cloud Storage and Security Token Service.
+The agent created `wamn-sts` for `sts.googleapis.com` on 2027-01-02.
+Control uses this endpoint for the [token exchange](../architecture/control.md#registry-access).
+The agent created `wamn-storage` on 2027-01-01.
 The edge, backups and web files on Google need private DNS because the policies no longer allow public Cloud Storage addresses.
 This zone changes DNS answers for every client in the `wamn` network.
 That includes the collector and nodes that pull image layers from Cloud Storage.
@@ -589,9 +603,13 @@ gcloud dns managed-zones create wamn-storage --project wamn-dev --visibility=pri
 gcloud dns record-sets create storage.googleapis.com. --project wamn-dev --zone=wamn-storage --type=A --ttl=300 \
   --rrdatas=199.36.153.4,199.36.153.5,199.36.153.6,199.36.153.7
 gcloud dns record-sets create '*.storage.googleapis.com.' --project wamn-dev --zone=wamn-storage --type=CNAME --ttl=300 --rrdatas=storage.googleapis.com.
+gcloud dns managed-zones create wamn-sts --project wamn-dev --visibility=private --networks=wamn \
+  --dns-name=sts.googleapis.com. --description="Security Token Service through restricted.googleapis.com"
+gcloud dns record-sets create sts.googleapis.com. --project wamn-dev --zone=wamn-sts --type=A --ttl=300 \
+  --rrdatas=199.36.153.4,199.36.153.5,199.36.153.6,199.36.153.7
 ```
 
-Create the registry. Grant read access to the node service account. Create the web bucket.
+Create the platform repository. Grant read access to the node service account. Create the web bucket.
 
 ```bash
 gcloud artifacts repositories create wamn --project wamn-dev --location us-central1 \
@@ -674,7 +692,7 @@ gcloud compute networks subnets list --project wamn-dev --network wamn
 
 ### Test private DNS from the cluster
 
-The agent ran the following test on 2026-12-06 and, with Cloud Storage included, on 2027-01-01 in cluster `wamn`.
+The agent tested cluster `wamn` on 2026-12-06 and added Cloud Storage on 2027-01-01. Neither run included Security Token Service.
 After you create the cluster, run the DNS and HTTPS tests before you deploy the platform.
 Use the agent credentials above.
 Set and export `KUBECONFIG` for cluster `wamn`.
@@ -699,13 +717,15 @@ cloudkms.googleapis.com / 404
 us-central1-docker.pkg.dev /v2/ 401
 storage.googleapis.com / 400
 wamn-dns-test.storage.googleapis.com / 404
+sts.googleapis.com / [24][0-9][0-9]
 END
   '
 ```
 
 Without the first `sleep`, `kubectl` can attach too late and lose the first lines.
 The name `wamn-dns-test` is not a bucket. Its HTTP 404 shows that a bucket hostname reaches Cloud Storage.
-On 2027-01-01, all four names resolved to the four restricted addresses and returned the expected status.
+The Security Token Service check accepts HTTP 2xx or 4xx. It checks DNS and TLS without requesting a token.
+On 2027-01-01, the four names in that run resolved to the four restricted addresses and returned the expected status.
 
 On 2026-12-06, the pod ran on a node with a public address.
 The DNS lookup returned `199.36.153.4`, `199.36.153.5`, `199.36.153.6`, and `199.36.153.7` for `cloudkms.googleapis.com`.
@@ -1010,7 +1030,8 @@ Otherwise, if you hibernated the database, set `cnpg.io/hibernation=off` and wai
 ### Create the cluster again after the delete of 2026-12-12
 
 With the owner's approval, the agent deleted the cluster `wamn` and the VM `wamn-bench-client` on 2026-12-12.
-The project, the registry, the budget, the service accounts, the network and the edge address and certificate stay.
+Keep the project, repositories, budget, service accounts, network, [private DNS zones](#private-dns-zones), edge address and certificate.
+Before deployment, [test private DNS](#test-private-dns-from-the-cluster) from the new cluster.
 Before the delete, the cluster had GKE 1.36.4-gke.2377003 on the regular channel and these pools.
 
 | Pool | Nodes | Machine type | Label | Taint |
@@ -1144,7 +1165,7 @@ The GCP build also publishes the platform UI. The kind build omits it.
 The GCP values file names the web bucket. BuildKit runs on the calling machine.
 The prepared chart supplies the pinned control image for the system SQL Job in namespace `platform`.
 
-Use the target's configured registry for artifact production and publication.
+Use the target's configured registry for platform artifacts.
 Loopback registries use HTTP.
 [Building](building.md#platform-artifacts) describes artifact production.
 
@@ -1180,7 +1201,7 @@ Use the [operator login](#operator-permissions) for platform deployment, org cre
 
 1. Make sure that the login has every permission in the [operator permissions](#operator-permissions).
 2. Set `ORG` to the org name.
-   Do not create a certificate, a DNS record or a registry grant for the org by hand. Steps 5 and 6 create them.
+   Steps 5 and 6 create the certificate, DNS records, org repository and grants. Do not create them by hand.
    [Org certificate and addresses](#org-certificate-and-addresses)
 
    The first rollout to a release with the management address needs one more step for an org that existed before.

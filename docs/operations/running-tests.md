@@ -196,7 +196,8 @@ An exact filter that matches no test still passes. Make sure that the result nam
 
 `google_cloud_org_and_registry` changes real Google Cloud resources, so it needs the feature `google-cloud` of `wamn-platform-install`.
 Without this feature, Cargo does not build the test, so the commands from `cargo xtask test-changes` never run it.
-It makes the [certificate, records](gcp.md#org-certificate-and-addresses) and [registry grants](gcp.md#registry-read-access) of one org and one environment, without a cluster.
+Without a cluster, it creates the [certificate and records](gcp.md#org-certificate-and-addresses) and sets up [registry grants](gcp.md#registry-access) for one org and one environment.
+If the org name has no repository, the test creates one and leaves it in place.
 It reads the project from `deploy/charts/platform/values-gcp.yaml` and prints each write. A second pass in the test must make no write.
 Get the approval of the owner before you run it.
 
@@ -371,9 +372,8 @@ With `--print-cluster-requests`, it prints the cluster requests and does not rea
 
 `cargo xtask journey-cluster` creates the platform that the tests use.
 It creates or reuses the `wamn-local` cluster and its registry on port 5001.
-The registry survives cluster deletion. During setup, `journey-cluster` removes the old tracker web manifest for the version in `packages/apps/wamn_issue_tracker/web/package.json`.
-This lets `tracker` push a new build under the same immutable tag.
-If the cluster CNI does not enforce NetworkPolicy, it fails.
+The registry survives cluster deletion. Each `tracker` run creates a new org and pushes its web artifact to that org's repository.
+If the cluster CNI does not enforce NetworkPolicy, `journey-cluster` fails.
 It uses the bundle that `--chart <bundle>` names, or builds one under `target/journey/bundle`.
 It runs `wamn platform deploy` if the bundle changes or the admission binding needs `Deny` for the refusal journey.
 It records container restarts, and fails only on a platform pod that never becomes ready.

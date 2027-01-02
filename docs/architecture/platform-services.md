@@ -795,7 +795,7 @@ For that registry, wash-runtime calls `docker-credential-wamn get`.
 The helper reads an access token from the GKE metadata server and returns it as the password for `oauth2accesstoken`.
 The ConfigMap contains no credentials. [Credential helper source](../../crates/oci/src/bin/docker-credential-wamn.rs)
 
-`wamn publish` and source-based `wamn deploy` read `WAMN_REGISTRY_AUTH_FILE`.
+The CLI gets [org registry access](../operations/building.md#org-registry-access) from control.
 The registry credential module owns the file and metadata readers. [Source](../../crates/oci/src/package_artifact/registry_credentials.rs)
 The artifact crate also owns the shared registry client configuration, trust roots and release artifact transfer.
 Platform endpoint calls share its Hyper client. They use explicit trust, bounded bodies and request deadlines, without proxies or redirects.

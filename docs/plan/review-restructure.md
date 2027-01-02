@@ -95,13 +95,16 @@ Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is s
 
 ### T8. Registry and deploy credentials
 
+Built on branch `org-registry` (`wamn-der5n.15`): the repository per org, its grants, the publish identity, the registry token from control and its use by the CLI.
+The token exchange did not run on GKE yet. The deploy accounts are not built.
+
 - Use one repository per org and one shared platform repository. Artifact Registry grants access per project or per repository only. [Deployment and configuration](../structure.md#deployment-and-configuration)
 - The caller's machine pushes with a registry token of about 15 minutes, handed out by the org's control service. The deployer holds only a wamn token.
 - A registry token cannot be narrowed after it is issued (Credential Access Boundaries exist for Cloud Storage only). So a separate cloud identity per org, with write on that org's repository only, issues it. Control's own identity is not used, because on GCP it also opens the credential encryption key.
-- The org's publish identity can read the platform repository, for the mirror of pinned shared artifacts.
+- The org's publish identity can write only to the org repository. The reader grant for the org namespace covers it on the platform repository.
 - `wamn org create` makes the org's repository and its publish identity. Environment provisioning grants every service account in that namespace read access to both repositories.
-- Git-style deploys, when built, use token exchange: CI presents its platform's identity token, identity checks it against trusted issuers per org, and returns a 15-minute wamn token.
-- Until then, a deployer uses a PAT with a short expiry and a deploy-only role. Whether a deploy-only role exists is not verified.
+- Build servers get deploy accounts with token exchange (`wamn-der5n.46`). See [group E](audit.md#e-cloud-and-production-carried-in-epic-7-wamn-der5n). This needs its own design.
+- Until then, a deployer signs in as an org administrator or a project administrator. Control routes do not accept a PAT.
 
 ### T14. Transaction identity inside a project database
 

@@ -404,12 +404,41 @@ It pushes the component to `<platform-origin>/wamn/integrations`.
 The command prints the published OCI manifest digest.
 Deployment reads the digest pinned to the integration version.
 
+## Org registry access
+
+These commands get [registry access from control](../architecture/control.md#registry-access).
+
+- `wamn deploy` from source, `wamn publish` and `wamn dev`
+- `wamn inspect` and `wamn diff`
+- `wamn web push` and the download for `wamn web upload --web`
+
+Set `WAMN_CONTROL_URL` to the org management URL.
+[Sign in with `wamn login`](deployment.md#sign-in-with-the-cli) or supply `WAMN_TOKEN`.
+Sign in as an org administrator or an administrator of any project in the org.
+The CLI requests access after the build, just before it contacts the registry.
+`wamn dev --watch` requests access on each pass.
+The CLI keeps credentials in memory only.
+Even on kind, these commands ignore `WAMN_REGISTRY` and `WAMN_REGISTRY_AUTH_FILE`.
+If the registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
+
+`wamn deploy --release` sends the digest to control without a registry request from the CLI.
+`wamn build`, `wamn edge-bundle` and `wamn eject` need no sign-in.
+
+Operator commands keep their existing settings for `WAMN_REGISTRY` and `WAMN_REGISTRY_AUTH_FILE`.
+These include platform deploy and rollout, org and environment creation, integration builds, `wamn web upload --platform-ui` and xtask builds.
+
 ## Pushing a package
 
 Build the package and any bases before publication.
-Set `WAMN_REGISTRY` to the org registry origin and `WAMN_REGISTRY_AUTH_FILE` to the registry credential file.
+Set up [org registry access](#org-registry-access).
 Run `wamn publish <build directory>` to publish that build output.
-Publication writes packages under `<org-origin>/wamn/packages` and components under `<org-origin>/wamn/components`.
+
+In Artifact Registry, each org uses `org-<org>` in the same location and project as the platform repository.
+For other registries, including kind, the org origin is `<registry>/org-<org>`.
+Publication writes packages and web artifacts under `<org-origin>/wamn/packages` and application components under `<org-origin>/wamn/components`.
+Org repositories allow tags to move. Deployments use digests.
+Images, charts, integrations and the platform UI stay in the platform repository.
+
 The command prints the top package OCI digest. An OCI digest is the SHA-256 hash of an image manifest.
 Publication checks the built bytes before pushing.
 Follow the [migration rules](../application-schema-changes.md#mark-the-package-version) when you publish a package.
@@ -429,8 +458,7 @@ A line that starts with `-` shows the value in the first artifact, and a line th
 Identical documents print nothing.
 Both commands inspect the registry directly. The project database records the digest of each installed package.
 The OCI client makes sure that each layer matches its digest.
-Use the same registry environment variables as for publication.
-If the registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
+Set up [org registry access](#org-registry-access).
 
 ```bash
 "$CARGO_TARGET_DIR/debug/wamn" inspect <digest>

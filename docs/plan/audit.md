@@ -172,8 +172,10 @@ Open after the check:
 | System database backup and recovery | T6 | See [backup and recovery](../operations/backup-and-recovery.md) and `wamn-rjxc3`. |
 | The key table encrypted under a cloud KMS key that outlives the cluster | T6 | Shown on GKE on 2027-01-01 by the restore of the lost cluster (`wamn-der5n.30.5`). |
 | Environment backup access through Workload Identity | T7, `wamn-der5n.16`, `wamn-rpneb` | Checked on GKE on 2027-01-01 (`wamn-der5n.30.3`, `wamn-der5n.30.5`). |
-| An Artifact Registry repository per org, its publish identity and the 15-minute push token | T8; `wamn-der5n.15` | Open. |
-| Immutable tags on the registry, and a read of each repository's retention policy | Decision 9; Action list | Ruled. Needs the owner's authorization for the GCP change. |
+| An Artifact Registry repository per org, its publish identity and the 15-minute push token | T8; `wamn-der5n.15` | Built on branch `org-registry`. The token exchange did not run on GKE yet. |
+| Deploy accounts for build servers. A deploy account belongs to one project and lists the environments that it can deploy to. It can publish, deploy, roll back and read status. | Owner decision 2027-01-02; `wamn-der5n.46` | Not started. It needs its own design. The build server identifies itself with the identity token of its CI system. wamn compares the token with trust conditions for each environment and returns a wamn token of about 15 minutes. No secret is stored. A deploy key can be added later. |
+| Web client files with a wamn login. An upload needs write access to one bucket for all orgs, and only an org admin can set a new client version. | Owner decision 2027-01-02; `wamn-der5n.47` | Not started. It needs its own design and comes after the deploy accounts. A deploy account must be able to release a screen version. |
+| Immutable tags on the platform repository `wamn`, and a read of each repository's retention policy | Decision 9; Action list; `wamn-8aaue` | Ruled. The build cache needs its own repository first. |
 | A certificate and DNS records per org | T16; `wamn-der5n.17` | Merged. `wamn org create` makes them. Checked against org `dkk` on Google Cloud on 2027-01-01, without a cluster. A completely new org on GKE is open (`wamn-der5n.44`). |
 | A certificate, a map entry and DNS for `mgmt.<org>.<domain>` per org, and the new OAuth callback address at each provider | Decision 21; `wamn-wv5ja` | Merged: the wildcard certificate and the wildcard record of the org cover this address. Org `dkk` has no OAuth connection, and a new org needs no callback change. |
 | Edge NetworkPolicy and egress policy on GCP | T16, `wamn-der5n.12` | Checked on GKE on 2027-01-01 (`wamn-der5n.30.3`). |
@@ -230,7 +232,7 @@ Section 25 records the rule.
 | --- | --- |
 | Close the beads of ended benchmark work without building them: `wamn-3sm0g.4`, `wamn-n4djy`, `wamn-nyxyq`, `wamn-hf2pd`. | Closed 2026-12-23 as cancelled. The benchmarks ended and the cluster is gone. `wamn-n4djy`, `wamn-nyxyq` and `wamn-hf2pd` were already closed as done, and a note records the decision. `wamn-226u4` (reader speed) is P3 and waits for the next GKE benchmark. `wamn-jmxbl` is a NATS readiness fault, not a rerun; it stays open under group E. |
 | Close the reader beads whose mechanism was removed in Part 4: `wamn-v6ybm`, `wamn-mesgc`, `wamn-xmzsc`, `wamn-8cqa6`. | Closed 2026-12-23. The removal commit is `7333561ff` (F): no stop marker, no duplicate checks, no writer claim. `wamn-8cqa6` closes as the documented contract: at least once, no order, duplicates of any age. |
-| Four epics from before the restructure are still open: `wamn-eulfr`, `wamn-twc6y`, `wamn-ywb0`, `wamn-s43x`. | The owner says close or keep. |
+| Four epics from before the restructure: `wamn-eulfr`, `wamn-twc6y`, `wamn-ywb0`, `wamn-s43x`. | `wamn-eulfr` and `wamn-twc6y` closed on 2027-01-02 by owner decision. `wamn-eulfr.39` stays open without the parent. For the other two, the owner says close or keep. |
 | The repository plan's "epic not set" entries in T16: reserved table names, late NATS resolver writes, journey observer key, guest pins in root checks, runtime operator start order. The three authority entries are in group B. | Open. Each is filed as a bead if it is not one. |
 | Toolchain and lint beads: `wamn-dkh2e` (the pin is already 1.100.1, F), `wamn-nmy6e`, `wamn-m4mga`, `wamn-5soii`, `wamn-2z0am`. | Open. |
 | SQL against one schema is written in several crates (`wamn-j5qhw`). | Open. An accidental complexity finding; no restructure is ruled. |
@@ -660,7 +662,10 @@ Then run one approved product journey from emission through upload to read.
 
 ### 9. Package tags on the registry (slice 2 DT-06)
 
-**Ruled.** The wamn-dev repositories use immutable tags.
+**Ruled.** The platform repository `wamn` uses immutable tags. This waits for a separate repository for the build cache.
+
+**Owner decision, 2027-01-02.** The repository of an org allows moving a tag, because a build server publishes each commit. Deploys use digests.
+The build cache tag `buildcache` moves with each build (`xtask/src/platform.rs`). With immutable tags on `wamn`, the cache push fails. So the cache needs its own repository first (`wamn-8aaue`).
 
 - On main `docs/operations/gcp.md` says the `wamn` repository permits tag updates (F; the live setting is NV). So the ruling turns immutable tags on. That GCP change needs the owner's authorization.
 - On wamn-dev a changed package gets a new version. No operator step clears a tag: with immutable tags Artifact Registry does not allow removing a tag or deleting a tagged image (F, Google docs "Update repository settings").
@@ -1395,7 +1400,7 @@ Section 27 records the capture rulings as well as the no-ordering ruling. Implem
 | 6 | Slice 2 AC-08, NEW-1, NEW-2, NEW-3, V-1 | None. |
 | 7 | Slice 2 DT-05 | None. |
 | 8 | Unified diagnostics, slice 2 DT-08 and connection/workflow messages | Adapter/reader implementation; real-image JSON-lines, encoded-size, IAM and resource qualification. Runtime output hooks are verified in source. |
-| 9 | Slice 2 DT-06, NEW-4 | The owner's authorization for the GCP change. |
+| 9 | Slice 2 DT-06, NEW-4 | A separate repository for the build cache (`wamn-8aaue`), then the GCP change. |
 | 10 | Slice 3 DS-09, slice 5 NEW-2 | None. |
 | 11 | Slice 3 DS-04 | None. |
 | 12 | Slice 3 DS-05, V-2 | None. |

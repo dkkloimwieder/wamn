@@ -19,9 +19,7 @@ Run `wamn env apply --env env.yaml`.
 If SQL or the verification schema changes, refresh the [committed describe evidence](building.md#wamn-build).
 Pass `--refresh-describe` to a dev invocation to refresh with the dev base pins.
 Set `DATABASE_URL` for that invocation.
-Set `WAMN_REGISTRY` to the org registry origin for publication.
-Set `WAMN_REGISTRY_AUTH_FILE` to the registry credential file.
-If the registry needs extra trust roots, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
+Set up [org registry access](building.md#org-registry-access) for publication.
 The host takes one `--oci-ca-path` flag for each PEM file.
 The platform and local publication inputs must use the same stamped artifacts.
 

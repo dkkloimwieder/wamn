@@ -169,7 +169,13 @@ If a member is down, stream provisioning stops at once and names that member in 
 Run the operation again after the member accepts connections.
 Provisioning refuses an existing stream with a different replica count and reports the stream name and both counts.
 
-After a platform upgrade or a changed platform value, run `wamn platform deploy`, and then run `wamn platform rollout` with the same administrator kubeconfig.
+Existing orgs can have installed packages in the platform repository.
+The upgrade does not move or copy these packages.
+During rollout, the worker reads installed package digests from the [org repository](building.md#pushing-a-package).
+If an installed digest is missing there, the project refresh fails and the rollout stops. (`wamn-der5n.15.9`)
+
+After a platform upgrade or a change to platform values, run `wamn platform deploy`.
+Then run `wamn platform rollout` with the same administrator kubeconfig.
 The command installs each active org with an active environment without sending another owner invitation.
 It brings each of those environments to the chart bundle and the platform values that `wamn platform deploy` installed.
 The command prints `skipped <org>/<env>` for environments that meet both skip conditions.
@@ -551,8 +557,10 @@ kubectl -n "$org" create secret generic wamn-registry-pull \
 If removal of a pending org install deletes the namespace, prepare the namespace and its Secrets again.
 A user can belong to only one org. Use an owner email that does not belong to a user in another org.
 An inactive membership in another org also blocks the invitation.
+After this update, run `wamn platform deploy` before `wamn org create`.
+On Google Cloud, org creation now needs `clusterName` and `zone` from `wamn-org-inputs`.
 Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
-On Google Cloud, the command first creates the certificate, the DNS records and the registry access of the org. [Org certificate and addresses](gcp.md#org-certificate-and-addresses)
+On Google Cloud, the command first sets up the [certificate and DNS records](gcp.md#org-certificate-and-addresses) and the [org repository and grants](gcp.md#registry-access).
 For a new org there, it can take an hour, because it waits for the certificate before it invites the owner.
 If it stops, run the same command again. This is not enough for a failed certificate. In that case, follow the [steps for a failed certificate](gcp.md#failed-org-certificate).
 The command reads the org chart from the pinned platform bundle and runs from any folder without a checkout.
@@ -1086,12 +1094,9 @@ An application command finds the project from the application name.
 Control selects the runtime inputs.
 
 Source publication stays local and returns the top package OCI digest.
-Source builds use [committed PostgreSQL describe evidence](building.md#wamn-build) and the existing registry inputs.
+Source builds use [committed PostgreSQL describe evidence](building.md#wamn-build).
 To refresh the evidence during a source deploy, set `DATABASE_URL` and pass `--refresh-describe`.
-Set `WAMN_REGISTRY` to the org registry origin for publication.
-On kind, set `WAMN_REGISTRY` to `localhost:5001`.
-Set `WAMN_REGISTRY_AUTH_FILE` to the path of the registry file from the kind org setup.
-The CLI reads `WAMN_OCI_CA_PATHS` as colon-separated PEM file paths for registries that use private CAs.
+For source deployment, set up [org registry access](building.md#org-registry-access).
 The host takes one `--oci-ca-path` flag for each PEM file.
 The worker uses the org origin for packages and application components. It uses the platform origin for integrations.
 On kind, both origins use the local registry. The worker uses HTTP for its local registry reads.
@@ -1808,14 +1813,12 @@ Read each command's current required arguments with `--help`.
 
 ## Publish a package
 
-Run this command after building the package and its bases.
+Build the package and its bases. Set up [org registry access](building.md#org-registry-access).
 
 ```bash
 wamn publish packages/target/wamn/platform_fixture
 ```
 
-Set `WAMN_REGISTRY` to the org registry origin. Publication adds `/wamn/packages` and `/wamn/components` to this origin.
-Set `WAMN_REGISTRY_AUTH_FILE` to a credential file with write access to the org repository.
 Publication pushes the bases first and records their OCI digests in the dependent packages.
 The command prints the digest of the top package. [Package and component formats](building.md#reading-a-pushed-package)
 
@@ -1823,7 +1826,7 @@ The command prints the digest of the top package. [Package and component formats
 ## Web client files
 
 Use [Web upload](web-upload.md#package-clients) to copy the pinned web artifact to a bucket.
-Pass the environment document’s `client.web` digest and the registry inputs.
+Pass the environment document's `client.web` digest.
 The uploader reads the package id and client name from `web.json`.
 It writes `clients/<package>/<web digest hex>/` and skips all writes when the index already exists.
 That page owns the command, required inputs, destination paths, output, and errors.
