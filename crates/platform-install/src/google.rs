@@ -287,7 +287,8 @@ impl Gcloud {
         for host in [domain, wildcard] {
             self.record(id, zone, &format!("{host}."), "A", ip).await?;
         }
-        Ok(())
+        self.registry(&project, field(inputs, "registry")?, org.as_str())
+            .await
     }
 
     async fn record(
@@ -405,7 +406,42 @@ impl Gcloud {
                 .await?;
             }
         }
-        Ok(())
+        self.registry(&project, field(inputs, "registry")?, &namespace)
+            .await
+    }
+
+    async fn registry(
+        &self,
+        project: &Project<'_>,
+        registry: &str,
+        namespace: &str,
+    ) -> anyhow::Result<()> {
+        let mut parts = registry.split('/');
+        let location = parts
+            .next()
+            .and_then(|host| host.strip_suffix("-docker.pkg.dev"));
+        let (Some(location), Some(owner), Some(repository)) = (
+            location.filter(|s| !s.is_empty()),
+            parts.next().filter(|s| !s.is_empty()),
+            parts.next().filter(|s| !s.is_empty()),
+        ) else {
+            eprintln!(
+                "Skipping registry read access for {registry}, which is outside Artifact Registry."
+            );
+            return Ok(());
+        };
+        let member = format!(
+            "principalSet://iam.googleapis.com/projects/{}/locations/global/workloadIdentityPools/{}.svc.id.goog/namespace/{namespace}",
+            project.number, project.id
+        );
+        self.access(
+            owner,
+            ["artifacts", "repositories"],
+            &[repository, "--location", location],
+            &[member],
+            &["roles/artifactregistry.reader"],
+        )
+        .await
     }
 
     async fn run(&self, project: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
@@ -703,11 +739,10 @@ mod tests {
         }
 
         async fn environment(&self) -> anyhow::Result<()> {
-            let inputs = json!({
-                "provider":"gcp",
-                "gcp":json!({"projectId":"sample","projectNumber":"123","region":"west1"}).to_string(),
-                "postgresBackup":json!({"provider":"gcs","bucketPrefix":"example"}).to_string()
-            });
+            let mut inputs = org_inputs();
+            inputs["postgresBackup"] = json!({"provider":"gcs","bucketPrefix":"example"})
+                .to_string()
+                .into();
             self.cli
                 .environment(&inputs, &encryption(), &"acme".parse()?, &"dev".parse()?)
                 .await
@@ -744,9 +779,46 @@ mod tests {
     }
 
     fn org_inputs() -> Value {
-        json!({"provider":"gcp","base":"example.org",
+        json!({"provider":"gcp","base":"example.org","registry":"registry.example.org/test",
             "gcp":json!({"projectId":"sample","projectNumber":"123","region":"west1",
                 "address":"edge","certificateMap":"web","dnsZone":"zone"}).to_string()})
+    }
+
+    #[tokio::test]
+    async fn registry_read_access_for_each_namespace() -> anyhow::Result<()> {
+        let op = Operator::new()?;
+        let mut inputs = org_inputs();
+        let org = "acme".parse()?;
+        let env = "dev".parse()?;
+        op.cli.org(&inputs, &org).await?;
+        op.cli
+            .environment(&inputs, &Value::Null, &org, &env)
+            .await?;
+        assert!(!op.calls()?.contains("artifacts"));
+
+        inputs["registry"] = "us-central1-docker.pkg.dev/images/apps/more".into();
+        let grant = |namespace| {
+            format!(
+                "artifacts repositories add-iam-policy-binding apps --location us-central1 --member principalSet://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/sample.svc.id.goog/namespace/{namespace} --role roles/artifactregistry.reader --condition=None --project images --quiet --format=json"
+            )
+        };
+        let apply = async || -> anyhow::Result<String> {
+            op.cli.org(&inputs, &org).await?;
+            op.cli
+                .environment(&inputs, &Value::Null, &org, &env)
+                .await?;
+            op.calls()
+        };
+        assert_eq!(writes(&apply().await?), [grant("acme"), grant("acme--dev")]);
+        assert!(writes(&apply().await?).is_empty());
+        let path = op.file("repositories.access");
+        let state = fs::read_to_string(&path)?;
+        let (first, rest) = state.split_once('\n').unwrap();
+        let mut conditional: Value = serde_json::from_str(first)?;
+        conditional["condition"] = json!({"expression":"false"});
+        fs::write(path, format!("{conditional}\n{rest}"))?;
+        assert_eq!(writes(&apply().await?), [grant("acme")]);
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
