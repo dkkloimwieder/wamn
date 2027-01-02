@@ -448,6 +448,10 @@ impl Gcloud {
         .await?;
 
         let repository = wamn_registry::org_repository(org);
+        ensure!(
+            repository != repo.repository,
+            "the platform repository {repository} has the name of the org repository"
+        );
         let target = [repository.as_str(), "--location", repo.location];
         if namespace != org.as_str() {
             return self
