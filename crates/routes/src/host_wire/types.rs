@@ -422,6 +422,28 @@ impl std::fmt::Debug for ApiServiceCreateResult {
     }
 }
 
+/// Access to the org registry. A registry without authentication has no credentials.
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryTokenIssueResult {
+    /// The org origin at the address that a publishing machine uses.
+    pub registry: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+impl std::fmt::Debug for RegistryTokenIssueResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryTokenIssueResult")
+            .field("registry", &self.registry)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionAppRequest {

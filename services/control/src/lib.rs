@@ -14,6 +14,7 @@ mod paging;
 pub mod platform;
 mod platform_event;
 mod project_login;
+mod registry_token;
 mod retention;
 mod writer;
 
@@ -69,6 +70,7 @@ pub struct Configuration {
     pub platform_registry: String,
     /// The registry address that pods use on kind.
     pub pod_registry: Option<PodRegistry>,
+    push_identity: Option<registry_token::PushIdentity>,
     pub worker_image: String,
     pub chart: PathBuf,
     #[serde(default)]
