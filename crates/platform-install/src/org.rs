@@ -128,6 +128,7 @@ pub async fn install(
     let image = control_image(inputs)?;
     let provider = Provider::from_inputs(inputs)?;
     let values = org_values(inputs, provider, database, org, api_server)?;
+    crate::google::Gcloud::default().org(inputs, org).await?;
     installation.install_release(org, &values).await?;
     let job_uid = installation.provision_logins(org, image, database).await?;
     installation.wait_for_trust(org).await?;
