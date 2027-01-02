@@ -382,7 +382,7 @@ The teardown keeps these project resources. Set them up once.
 - The Cloud DNS zone `wamn-dev` and its records.
 - The private Cloud DNS zones `wamn-kms`, `wamn-registry` and `wamn-storage` on network `wamn`.
 - The global address, Certificate Manager certificate and map `wamn-edge`, and DNS authorization `wamn-dev`.
-- For org `dkk`: the Certificate Manager certificate, map entry and DNS authorization `org-dkk`, the CNAME `_acme-challenge.dkk.wamn.dev.` and the A records `dkk.wamn.dev.` and `mgmt.dkk.wamn.dev.`.
+- For org `dkk`: the Certificate Manager certificate, map entry and DNS authorization `org-dkk`, the CNAME `_acme-challenge.dkk.wamn.dev.` and the A records `dkk.wamn.dev.` and `*.dkk.wamn.dev.`.
 - The Cloud KMS keys `platform` and `dkk--prod` in key ring `wamn`, with their grants. The deploy commands created them on 2027-01-01.
 - The registry grants for org and environment namespaces and the web bucket grants for the agent (owner inputs 4 and 9).
 - The Google Sheets API `sheets.googleapis.com`, the BigQuery API `bigquery.googleapis.com` and the BigQuery dataset `wamn_test` in location `US`.
