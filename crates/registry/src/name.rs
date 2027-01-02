@@ -85,6 +85,11 @@ pub fn control_service_account(org: &crate::OrgId) -> String {
     format!("wamn-control-{org}")
 }
 
+/// The ServiceAccount that can write to the org's registry repository. No pod uses it.
+pub fn publish_service_account(org: &crate::OrgId) -> String {
+    format!("wamn-publish-{org}")
+}
+
 /// The account that CloudNativePG uses for project database pods.
 pub const DATABASE_ACCOUNT: &str = "wamn-database";
 

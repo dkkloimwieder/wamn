@@ -14,7 +14,14 @@ list() {
 }
 global=projects/sample/locations/global
 reference=projects/123/locations/global
+action=$3
+file=$2.access
+if test "$2" = repositories; then file=$4.access; fi
 case "$1 $2 $3" in
+    'artifacts repositories list')
+        list repositories;;
+    'artifacts repositories create')
+        printf '{"name":"projects/%s/locations/%s/repositories/%s","format":"DOCKER","mode":"STANDARD_REPOSITORY","dockerConfig":{}}\n' "${10}" "$6" "$4" >> repositories;;
     'kms keyrings list'|'kms keys list'|'storage buckets list'|\
     'certificate-manager dns-authorizations list'|'certificate-manager certificates list'|'dns record-sets list')
         list "$2";;
@@ -44,15 +51,14 @@ case "$1 $2 $3" in
         if test -f taken; then cat taken; else cat buckets; fi;;
     *' get-iam-policy')
         printf '{"bindings":['
-        if test -f "$2.access"; then paste -sd, "$2.access"; fi
+        if test -f "$file"; then paste -sd, "$file"; fi
         echo ']}';;
     *' add-iam-policy-binding')
-        file=$2.access
         while test "$1" != --member; do shift; done
         echo "{\"role\":\"$4\",\"members\":[\"$2\"]}" >> "$file";;
     *) exit 2;;
 esac
-if test -f remaining && { test "$3" = create || test "$4" = create; }; then
+if test -f remaining && { test "$3" = create || test "$4" = create || test "$action" = add-iam-policy-binding; }; then
     remaining=$(cat remaining)
     if test "$remaining" = 1; then exit 1; fi
     echo "$((remaining - 1))" > remaining

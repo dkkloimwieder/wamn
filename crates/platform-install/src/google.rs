@@ -286,7 +286,7 @@ impl Gcloud {
         for host in [domain, wildcard] {
             self.record(id, zone, &format!("{host}."), "A", ip).await?;
         }
-        self.registry(&project, field(inputs, "registry")?, org.as_str())
+        self.registry(&project, field(inputs, "registry")?, org, org.as_str())
             .await
     }
 
@@ -405,7 +405,7 @@ impl Gcloud {
                 .await?;
             }
         }
-        self.registry(&project, field(inputs, "registry")?, &namespace)
+        self.registry(&project, field(inputs, "registry")?, org, &namespace)
             .await
     }
 
@@ -413,6 +413,7 @@ impl Gcloud {
         &self,
         project: &Project<'_>,
         registry: &str,
+        org: &OrgId,
         namespace: &str,
     ) -> anyhow::Result<()> {
         let Some(repo) = wamn_registry::artifact_registry(registry) else {
@@ -425,14 +426,85 @@ impl Gcloud {
             "principalSet://iam.googleapis.com/projects/{}/locations/global/workloadIdentityPools/{}.svc.id.goog/namespace/{namespace}",
             project.number, project.id
         );
+        let resources = ["artifacts", "repositories"];
+        let reader = (member.as_str(), "roles/artifactregistry.reader");
         self.access(
             repo.project,
-            ["artifacts", "repositories"],
+            resources,
             &[repo.repository, "--location", repo.location],
-            &[member],
-            &["roles/artifactregistry.reader"],
+            [reader],
+        )
+        .await?;
+
+        let repository = wamn_registry::org_repository(org);
+        let target = [repository.as_str(), "--location", repo.location];
+        if namespace != org.as_str() {
+            return self
+                .access(repo.project, resources, &target, [reader])
+                .await;
+        }
+        self.org_repository(&repo, &repository).await?;
+        let publisher = project.member(namespace, &name::publish_service_account(org));
+        self.access(
+            repo.project,
+            resources,
+            &target,
+            [reader, (&publisher, "roles/artifactregistry.writer")],
         )
         .await
+    }
+
+    async fn org_repository(
+        &self,
+        repo: &wamn_registry::ArtifactRegistry<'_>,
+        repository: &str,
+    ) -> anyhow::Result<()> {
+        let name = format!(
+            "projects/{}/locations/{}/repositories/{repository}",
+            repo.project, repo.location
+        );
+        let list = [
+            "artifacts",
+            "repositories",
+            "list",
+            "--location",
+            repo.location,
+        ];
+        if let Some(found) = self.named(repo.project, &list, &name).await? {
+            check(
+                &format!("{name} format"),
+                &found["format"],
+                &json!("DOCKER"),
+            )?;
+            check(
+                &format!("{name} mode"),
+                &found["mode"],
+                &json!("STANDARD_REPOSITORY"),
+            )?;
+            if let Some(immutable) = found["dockerConfig"].get("immutableTags") {
+                check(
+                    &format!("{name} dockerConfig.immutableTags"),
+                    immutable,
+                    &json!(false),
+                )?;
+            }
+        } else {
+            self.run(
+                repo.project,
+                &[
+                    "artifacts",
+                    "repositories",
+                    "create",
+                    repository,
+                    "--location",
+                    repo.location,
+                    "--repository-format",
+                    "docker",
+                ],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn run(&self, project: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
@@ -526,8 +598,12 @@ impl Gcloud {
             project,
             ["kms", "keys"],
             &[key, "--keyring", KEY_RING, "--location", region],
-            members,
-            &["roles/cloudkms.cryptoKeyEncrypterDecrypter"],
+            members.iter().map(|member| {
+                (
+                    member.as_str(),
+                    "roles/cloudkms.cryptoKeyEncrypterDecrypter",
+                )
+            }),
         )
         .await
     }
@@ -583,45 +659,40 @@ impl Gcloud {
             project.id,
             ["storage", "buckets"],
             &[&url],
-            &[member],
-            &[
-                "roles/storage.objectUser",
-                "roles/storage.legacyBucketReader",
+            [
+                (member.as_str(), "roles/storage.objectUser"),
+                (member.as_str(), "roles/storage.legacyBucketReader"),
             ],
         )
         .await
     }
 
-    async fn access(
+    async fn access<'a>(
         &self,
         project: &str,
         [service, resource]: [&str; 2],
         target: &[&str],
-        members: &[String],
-        roles: &[&str],
+        grants: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> anyhow::Result<()> {
         let mut args = vec![service, resource, "get-iam-policy"];
         args.extend_from_slice(target);
         let policy: Value = self.read(project, &args).await?;
         args[2] = "add-iam-policy-binding";
-        for member in members {
-            let member = member.as_str();
-            for &role in roles {
-                if policy["bindings"].as_array().is_some_and(|bindings| {
-                    bindings.iter().any(|b| {
-                        b["role"] == role
-                            && b.get("condition").is_none()
-                            && b["members"]
-                                .as_array()
-                                .is_some_and(|m| m.iter().any(|v| v == member))
-                    })
-                }) {
-                    continue;
-                }
-                args.truncate(3 + target.len());
-                args.extend(["--member", member, "--role", role, "--condition=None"]);
-                self.run(project, &args).await?;
+        for (member, role) in grants {
+            if policy["bindings"].as_array().is_some_and(|bindings| {
+                bindings.iter().any(|b| {
+                    b["role"] == role
+                        && b.get("condition").is_none()
+                        && b["members"]
+                            .as_array()
+                            .is_some_and(|m| m.iter().any(|v| v == member))
+                })
+            }) {
+                continue;
             }
+            args.truncate(3 + target.len());
+            args.extend(["--member", member, "--role", role, "--condition=None"]);
+            self.run(project, &args).await?;
         }
         Ok(())
     }
@@ -726,7 +797,7 @@ mod tests {
         }
 
         async fn org(&self) -> anyhow::Result<()> {
-            self.cli.org(&org_inputs(), &"acme".parse()?).await
+            self.cli.org(&registry_inputs(), &"acme".parse()?).await
         }
 
         async fn environment(&self) -> anyhow::Result<()> {
@@ -775,6 +846,18 @@ mod tests {
                 "address":"edge","certificateMap":"web","dnsZone":"zone"}).to_string()})
     }
 
+    fn registry_inputs() -> Value {
+        let mut inputs = org_inputs();
+        inputs["registry"] = "us-central1-docker.pkg.dev/images/apps/more".into();
+        inputs
+    }
+
+    fn reader(repository: &str, namespace: &str) -> String {
+        format!(
+            "artifacts repositories add-iam-policy-binding {repository} --location us-central1 --member principalSet://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/sample.svc.id.goog/namespace/{namespace} --role roles/artifactregistry.reader --condition=None --project images --quiet --format=json"
+        )
+    }
+
     #[cfg(feature = "google-cloud")]
     #[tokio::test]
     #[ignore = "requires: bin:gcloud, env:WAMN_GOOGLE_ORG, env:WAMN_GOOGLE_ENV"]
@@ -798,8 +881,6 @@ mod tests {
         gcp["region"] = region.into();
         inputs["base"] = inputs["platformDomain"].take();
         inputs["gcp"] = gcp.to_string().into();
-        let project = Project::new(&gcp, field(&gcp, "region")?)?;
-
         let directory = tempfile::tempdir()?;
         let program = directory.path().join("operator");
         let log = directory.path().join("writes");
@@ -817,12 +898,7 @@ exec gcloud "$@"
         let cli = Gcloud { program };
         let apply = async || {
             cli.org(&inputs, &org).await?;
-            cli.registry(
-                &project,
-                field(&inputs, "registry")?,
-                &name::env_key(&org, &env),
-            )
-            .await
+            cli.environment(&inputs, &Value::Null, &org, &env).await
         };
         let result = apply().await;
         print!("{}", fs::read_to_string(&log)?);
@@ -837,7 +913,7 @@ exec gcloud "$@"
     #[tokio::test]
     async fn registry_read_access_for_each_namespace() -> anyhow::Result<()> {
         let op = Operator::new()?;
-        let mut inputs = org_inputs();
+        let inputs = org_inputs();
         let org = "acme".parse()?;
         let env = "dev".parse()?;
         op.cli.org(&inputs, &org).await?;
@@ -846,12 +922,9 @@ exec gcloud "$@"
             .await?;
         assert!(!op.calls()?.contains("artifacts"));
 
-        inputs["registry"] = "us-central1-docker.pkg.dev/images/apps/more".into();
-        let grant = |namespace| {
-            format!(
-                "artifacts repositories add-iam-policy-binding apps --location us-central1 --member principalSet://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/sample.svc.id.goog/namespace/{namespace} --role roles/artifactregistry.reader --condition=None --project images --quiet --format=json"
-            )
-        };
+        let inputs = registry_inputs();
+        op.cli.org(&inputs, &org).await?;
+        op.calls()?;
         let apply = async || -> anyhow::Result<String> {
             op.cli.org(&inputs, &org).await?;
             op.cli
@@ -859,15 +932,20 @@ exec gcloud "$@"
                 .await?;
             op.calls()
         };
-        assert_eq!(writes(&apply().await?), [grant("acme"), grant("acme--dev")]);
+        assert_eq!(
+            writes(&apply().await?),
+            [reader("apps", "acme--dev"), reader("org-acme", "acme--dev")]
+        );
         assert!(writes(&apply().await?).is_empty());
-        let path = op.file("repositories.access");
-        let state = fs::read_to_string(&path)?;
-        let (first, rest) = state.split_once('\n').unwrap();
-        let mut conditional: Value = serde_json::from_str(first)?;
-        conditional["condition"] = json!({"expression":"false"});
-        fs::write(path, format!("{conditional}\n{rest}"))?;
-        assert_eq!(writes(&apply().await?), [grant("acme")]);
+        for repository in ["apps", "org-acme"] {
+            let path = op.file(&format!("{repository}.access"));
+            let state = fs::read_to_string(&path)?;
+            let (first, rest) = state.split_once('\n').unwrap();
+            let mut conditional: Value = serde_json::from_str(first)?;
+            conditional["condition"] = json!({"expression":"false"});
+            fs::write(path, format!("{conditional}\n{rest}"))?;
+            assert_eq!(writes(&apply().await?), [reader(repository, "acme")]);
+        }
         Ok(())
     }
 
@@ -952,6 +1030,10 @@ exec gcloud "$@"
                 format!(
                     "dns record-sets create *.acme.example.org. --zone zone --type A --ttl 300 --rrdatas 192.0.2.1 {flags}"
                 ),
+                reader("apps", "acme"),
+                "artifacts repositories create org-acme --location us-central1 --repository-format docker --project images --quiet --format=json".into(),
+                reader("org-acme", "acme"),
+                "artifacts repositories add-iam-policy-binding org-acme --location us-central1 --member principal://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/sample.svc.id.goog/subject/ns/acme/sa/wamn-publish-acme --role roles/artifactregistry.writer --condition=None --project images --quiet --format=json".into(),
             ]
         );
         let records = op.file("record-sets");
@@ -1027,6 +1109,21 @@ exec gcloud "$@"
                 "/rrdatas",
                 json!(["192.0.2.2"]),
                 "192.0.2.1",
+            ),
+            ("repositories", 8, "/format", json!("MAVEN"), "DOCKER"),
+            (
+                "repositories",
+                8,
+                "/mode",
+                json!("REMOTE_REPOSITORY"),
+                "STANDARD_REPOSITORY",
+            ),
+            (
+                "repositories",
+                8,
+                "/dockerConfig/immutableTags",
+                json!(true),
+                "false",
             ),
         ] {
             let op = Operator::interrupted_after(permitted).await?;
