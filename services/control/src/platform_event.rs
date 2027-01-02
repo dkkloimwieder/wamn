@@ -6,6 +6,7 @@ pub(crate) use wamn_platform_install::platform_event::{Command, Outcome, record}
 
 fn event_type(operation: &str) -> Option<EventType> {
     Some(match operation {
+        "registry_token.issue" => EventType::RegistryTokenIssue,
         "env.configure" => EventType::EnvApply,
         "project_env.deactivate" => EventType::ProjectEnvDeactivate,
         "project_env.restore" => EventType::ProjectEnvRestore,

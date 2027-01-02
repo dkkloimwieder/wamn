@@ -41,6 +41,7 @@ pub(crate) struct HostRouteHandlers {
     /// The `wamn_platform` login of each project environment.
     pub(crate) logins: Arc<crate::project_login::ProjectLogins>,
     pub(crate) org: wamn_registry::OrgId,
+    pub(crate) registry: crate::registry_token::Registry,
     pub(crate) registry_token_metadata: bool,
     pub(crate) kubernetes: wamn_kubernetes_client::client::KubernetesApi,
     pub(crate) worker: wamn_kubernetes::job::Worker,
@@ -178,6 +179,7 @@ impl HostRouteDelivery {
             | HostOperation::PatList
             | HostOperation::PatRevoke
             | HostOperation::ApiServiceCreate
+            | HostOperation::RegistryTokenIssue
             | HostOperation::EdgeDeviceCreate
             | HostOperation::EdgeDeviceList
             | HostOperation::EdgeDeviceRevoke

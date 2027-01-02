@@ -21,6 +21,7 @@ pub enum EventType {
     SchemaApply,
     SchemaReset,
     CaptureGapRepair,
+    RegistryTokenIssue,
 }
 
 impl EventType {
@@ -36,6 +37,7 @@ impl EventType {
             Self::SchemaApply => "schema_apply",
             Self::SchemaReset => "schema_reset",
             Self::CaptureGapRepair => "capture_gap_repair",
+            Self::RegistryTokenIssue => "registry_token_issue",
         }
     }
 }

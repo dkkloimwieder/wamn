@@ -1247,6 +1247,11 @@ async fn control_delivery(
             sampling_ratio: "1".into(),
         },
         kubernetes,
+        registry: crate::registry_token::Registry::new(
+            "registry.invalid/org-acme".into(),
+            None,
+            None,
+        ),
         registry_token_metadata: false,
         connection_health: crate::connection_health::ConnectionHealth::new(Arc::new(
             wamn_http::transport::HttpTransport::new()?,

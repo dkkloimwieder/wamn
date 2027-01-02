@@ -11,6 +11,7 @@ use kube::{Resource as _, api::PostParams, client::Body};
 use serde::Deserialize;
 use wamn_http_client::HttpClient;
 use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT};
+use wamn_platform_install::release_chart::PodRegistry;
 use wamn_registry::{OrgId, name::publish_service_account};
 use wamn_routes::host_wire::RegistryTokenIssueResult;
 
@@ -45,8 +46,49 @@ struct Access {
     expires_in: Option<i64>,
 }
 
-impl PushIdentity {
+pub(crate) struct Registry {
+    publishing: String,
+    identity: Option<PushIdentity>,
+}
+
+impl Registry {
+    pub(crate) fn new(
+        mut registry: String,
+        pod: Option<PodRegistry>,
+        identity: Option<PushIdentity>,
+    ) -> Self {
+        if let Some(pod) = pod
+            && let Some((authority, _)) = registry.split_once('/')
+            && authority == pod.address
+        {
+            registry.replace_range(..authority.len(), &pod.publishing);
+        }
+        Self {
+            publishing: registry,
+            identity,
+        }
+    }
+
     pub(crate) async fn issue(
+        &self,
+        api: &KubernetesApi,
+        org: &OrgId,
+    ) -> anyhow::Result<RegistryTokenIssueResult> {
+        let registry = self.publishing.clone();
+        match &self.identity {
+            Some(identity) => identity.issue(api, org, registry).await,
+            None => Ok(RegistryTokenIssueResult {
+                registry,
+                username: None,
+                password: None,
+                expires_at: None,
+            }),
+        }
+    }
+}
+
+impl PushIdentity {
+    async fn issue(
         &self,
         api: &KubernetesApi,
         org: &OrgId,

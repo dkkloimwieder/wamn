@@ -36,6 +36,10 @@ async fn seed_environments(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> an
 
 impl Environments {
     pub(crate) async fn start() -> anyhow::Result<Self> {
+        Self::start_with(|_| {}).await
+    }
+
+    async fn start_with(configure: impl FnOnce(&mut HostRouteHandlers)) -> anyhow::Result<Self> {
         let system = database::system().await?;
         let mut db = system.admin().await?;
         let org: OrgId = "acme".parse()?;
@@ -79,9 +83,9 @@ impl Environments {
         .await?;
         let login = &system.control_login;
         let url = system.login_url(login.login.as_str(), &login.password)?;
-        let (delivery, server) =
-            control_delivery(url.to_string(), org, &system.identity_issuer, authenticator)
-                .await?;
+        let (mut delivery, server) =
+            control_delivery(url.to_string(), org, &system.identity_issuer, authenticator).await?;
+        configure(&mut delivery.handlers);
         let delivery = Arc::new(delivery);
         let (address, server) = listen(Arc::clone(&delivery), server).await?;
         Ok(Self {
@@ -120,6 +124,107 @@ impl Environments {
     pub(crate) async fn dev_read(&self, route: &str, input: Value) -> anyhow::Result<(u16, Value)> {
         self.read(&self.dev, route, input).await
     }
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn registry_token_issue_records_admin_and_member_outcomes() -> anyhow::Result<()> {
+    use crate::registry_token::{
+        Registry,
+        tests::{api, identity, server},
+    };
+    use wamn_routes::{HostOperation, HostRouteSet};
+
+    let subject = uuid::Uuid::new_v4().to_string();
+    let access = uuid::Uuid::new_v4().to_string();
+    let expiration = chrono::Utc::now() + chrono::TimeDelta::minutes(15);
+    let (url, kube) = server(
+        201,
+        json!({"status":{"token":subject,"expirationTimestamp":expiration}}),
+        |_| {},
+    )
+    .await?;
+    let (endpoint, sts) = server(
+        200,
+        json!({"access_token":access,"expires_in":3600}),
+        |_| {},
+    )
+    .await?;
+    let kubernetes = api(&url)?;
+    let f = Environments::start_with(|handlers| {
+        handlers.kubernetes = kubernetes;
+        handlers.registry = Registry::new(
+            "registry.example/org-acme".into(),
+            None,
+            Some(identity(endpoint)),
+        );
+    })
+    .await?;
+    let (_, attachment) = HostRouteSet::Control
+        .attachments()
+        .find(|(_, a)| a.route.operation == HostOperation::RegistryTokenIssue)
+        .context("registry route")?;
+    assert!(matches!(
+        Box::pin(f.routes().handle(attachment, &f.member, json!({}))).await,
+        Err(Refusal::Delivery(
+            wamn_app::native_routes::DeliveryError::PermissionDenied(_)
+        ))
+    ));
+    let (status, body) = f.post(&f.dev, "registry_token/issue", json!({})).await?;
+    assert_eq!(status, 200);
+    let answer = &body[0]["value"];
+    assert!(
+        answer["password"]
+            .as_str()
+            .is_some_and(|value| value == access)
+    );
+    assert_eq!(answer["registry"], "registry.example/org-acme");
+    kube.await??;
+    sts.await??;
+    // Both servers have stopped. A fresh request must fail.
+    assert!(matches!(
+        Box::pin(f.routes().handle(attachment, &f.admin, json!({}))).await,
+        Err(Refusal::Failed(_))
+    ));
+    let mut reader = database::observer(&f.system.postgres, &f.system.database).await?;
+    let events: Vec<(uuid::Uuid, uuid::Uuid, String, String)> = sqlx::query_as(
+        "SELECT command_id, principal_id, outcome, e::text FROM provisioning.platform_event e
+         WHERE event_type = 'registry_token_issue' ORDER BY id",
+    )
+    .fetch_all(&mut reader)
+    .await?;
+    for (_, _, _, row) in &events {
+        assert!(!row.contains(&subject) && !row.contains(&access));
+    }
+    let mut rows = events.into_iter();
+    for (caller, outcome) in [
+        (f.member, "refused"),
+        (f.admin, "succeeded"),
+        (f.admin, "failed"),
+    ] {
+        let (id, actor, start, _) = rows.next().context("start event")?;
+        assert_eq!(actor, uuid::Uuid::from(caller));
+        assert_eq!(start, "started");
+        let (result_id, result_actor, result, _) = rows.next().context("result event")?;
+        assert_eq!(result_id, id);
+        assert_eq!(result_actor, actor);
+        assert_eq!(result, outcome);
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn registry_token_issue_admits_the_org_admin() -> anyhow::Result<()> {
+    let f = Environments::start().await?;
+    let (status, _) = f.post(&f.owner, "registry_token/issue", json!({})).await?;
+    assert_eq!(status, 200);
+    assert_eq!(
+        f.server.requests.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    Ok(())
 }
 
 async fn snapshot(reader: &mut sqlx::PgConnection) -> anyhow::Result<BTreeMap<String, Value>> {

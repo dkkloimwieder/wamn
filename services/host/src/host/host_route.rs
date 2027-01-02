@@ -182,6 +182,7 @@ impl HostRouteDelivery {
             | HostOperation::PatList
             | HostOperation::PatRevoke
             | HostOperation::ApiServiceCreate
+            | HostOperation::RegistryTokenIssue
             | HostOperation::EdgeDeviceCreate
             | HostOperation::EdgeDeviceList
             | HostOperation::EdgeDeviceRevoke

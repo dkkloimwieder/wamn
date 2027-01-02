@@ -162,7 +162,7 @@ async fn registry_token_exchange_keeps_credentials_private() -> anyhow::Result<(
         if valid {
             let result = result?;
             assert_eq!(result.username.as_deref(), Some("oauth2accesstoken"));
-            assert!(result.password.as_ref() == Some(&access));
+            assert!(result.password.is_some_and(|value| value == access));
             let expires = result.expires_at.unwrap().parse::<DateTime<Utc>>()?;
             if fallback {
                 assert_eq!(expires.timestamp(), expiration.timestamp());
@@ -201,5 +201,24 @@ async fn registry_token_exchange_times_out() -> anyhow::Result<()> {
     assert!(!format!("{error:#} {error:?}").contains(&marker));
     let logs = logs.lock().unwrap();
     assert!(!std::str::from_utf8(&logs)?.contains(&marker));
+    Ok(())
+}
+
+#[tokio::test]
+async fn registry_token_without_identity_returns_only_the_publishing_address() -> anyhow::Result<()>
+{
+    let registry = Registry::new(
+        "registry:5000/org-acme".into(),
+        Some(PodRegistry {
+            publishing: "localhost:5001".into(),
+            address: "registry:5000".into(),
+        }),
+        None,
+    );
+    let result = registry
+        .issue(&api("http://127.0.0.1:0")?, &"acme".parse()?)
+        .await?;
+    let answer = wamn_routes::host_operations::REGISTRY_TOKEN_ISSUE.answer(result)?;
+    assert!(answer.eq(&json!({"registry":"localhost:5001/org-acme"})));
     Ok(())
 }

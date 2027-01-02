@@ -373,12 +373,18 @@ impl ControlRoutes<'_> {
             self.handle_command(attachment, caller, payload, command.as_ref(), &mut started)
                 .await
         };
-        if let (true, Some(command), Err(error)) = (started, &command, &result) {
-            let outcome = match error {
-                Refusal::Failed(_) => {
+        if let (true, Some(command)) = (started, &command) {
+            let issue = attachment.route.operation == HostOperation::RegistryTokenIssue;
+            let outcome = match &result {
+                Ok(_) if issue => Outcome::Succeeded,
+                Ok(_) => return result,
+                Err(Refusal::Failed(_)) if issue => {
+                    Outcome::Failed("Control could not issue the registry token.")
+                }
+                Err(Refusal::Failed(_)) => {
                     Outcome::Failed("Control could not dispatch the lifecycle command.")
                 }
-                Refusal::Declared(_) | Refusal::Delivery(_) => Outcome::Refused,
+                Err(Refusal::Declared(_) | Refusal::Delivery(_)) => Outcome::Refused,
             };
             let recorded = async {
                 let mut writer = self.writer.lock().await?;
@@ -386,6 +392,9 @@ impl ControlRoutes<'_> {
             }
             .await;
             if let Err(error) = recorded {
+                if result.is_ok() {
+                    return Err(error.into());
+                }
                 tracing::error!(%error, command_id = %command.id, "record the control command outcome");
             }
         }
@@ -474,6 +483,19 @@ impl ControlRoutes<'_> {
         command: Option<&Command>,
         started: &mut bool,
     ) -> Result<Value, Refusal> {
+        if attachment.route.operation == HostOperation::RegistryTokenIssue {
+            parse_route(&routes::REGISTRY_TOKEN_ISSUE, &payload)?;
+            self.begin_command(command, started).await?;
+            self.authorize_command(attachment, caller, &payload).await?;
+            let handlers = self.execution.handlers;
+            let answer = handlers
+                .registry
+                .issue(&handlers.kubernetes, self.org)
+                .await?;
+            return Ok(routes::REGISTRY_TOKEN_ISSUE
+                .answer(answer)
+                .map_err(anyhow::Error::from)?);
+        }
         if attachment.route.operation == HostOperation::ConnectionFinishAuthorization {
             return self.finish_authorization(attachment, caller, payload).await;
         }

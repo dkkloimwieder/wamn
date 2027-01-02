@@ -29,14 +29,14 @@ use crate::host_wire::{
     PatRevokeRequest, PermissionGrantRequest, PermissionGrantResult, PermissionListRequest,
     PermissionListResult, PermissionMineResult, PermissionRevokeResult, ProjectAdminGrantRequest,
     ProjectAdminGrantResult, ProjectCreateRequest, ProjectCreated, ProjectEnvDeactivateRequest,
-    ProjectEnvRestoreRequest, ProjectListResult, ProjectRequest, ProjectStatus, RoleActivateResult,
-    RoleCreateResult, RoleDeactivateResult, RoleListResult, SchemaDiffRequest,
-    ServicePrincipalCreateRequest, ServicePrincipalCreateResult, ServicePrincipalDisableResult,
-    UserAccessRequest, UserAccessResult, UserActivateResult, UserCreateRequest, UserCreateResult,
-    UserInviteRequest, UserInviteResult, UserListResult, UserRoleGrantRequest, UserRoleGrantResult,
-    UserRoleListResult, UserRoleRevokeResult, WorkflowAuthorRequest, WorkflowAuthorResult,
-    WorkflowDisableRequest, WorkflowRunRequest, WorkflowRunResult, env_file_components, schema,
-    schemas,
+    ProjectEnvRestoreRequest, ProjectListResult, ProjectRequest, ProjectStatus,
+    RegistryTokenIssueResult, RoleActivateResult, RoleCreateResult, RoleDeactivateResult,
+    RoleListResult, SchemaDiffRequest, ServicePrincipalCreateRequest, ServicePrincipalCreateResult,
+    ServicePrincipalDisableResult, UserAccessRequest, UserAccessResult, UserActivateResult,
+    UserCreateRequest, UserCreateResult, UserInviteRequest, UserInviteResult, UserListResult,
+    UserRoleGrantRequest, UserRoleGrantResult, UserRoleListResult, UserRoleRevokeResult,
+    WorkflowAuthorRequest, WorkflowAuthorResult, WorkflowDisableRequest, WorkflowRunRequest,
+    WorkflowRunResult, env_file_components, schema, schemas,
 };
 use crate::host_wire::{
     AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, EdgeDeviceListResult,
@@ -413,6 +413,9 @@ host_routes! {
     ApiServiceCreate(API_SERVICE_CREATE, ApiServiceCreateRequest, ApiServiceCreateResult):
         Control, "api_service.create", Command, "POST", ProjectAdmin,
         JOB_REFUSALS;
+    RegistryTokenIssue(REGISTRY_TOKEN_ISSUE, Empty, RegistryTokenIssueResult):
+        Control, "registry_token.issue", Command, "POST", OrgOrProjectAdmin,
+        LIST_REFUSALS;
     EdgeDeviceCreate(EDGE_DEVICE_CREATE, EdgeDeviceCreateRequest, EdgeDeviceCreateResult):
         Control, "edge_device.create", Command, "POST", ProjectAdmin,
         JOB_REFUSALS;

@@ -286,6 +286,11 @@ pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow:
         retention,
         worker_tracing: tracing,
         kubernetes: kubernetes.clone(),
+        registry: registry_token::Registry::new(
+            config.registry,
+            config.pod_registry,
+            config.push_identity,
+        ),
         registry_token_metadata: config.registry_token_metadata,
         connection_health: connection_health::ConnectionHealth::new(transport),
         oauth,
