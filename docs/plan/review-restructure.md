@@ -95,8 +95,8 @@ Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is s
 
 ### T8. Registry and deploy credentials
 
-Built on branch `org-registry` (`wamn-der5n.15`): the repository per org, its grants, the publish identity, the registry token from control and its use by the CLI.
-The token exchange did not run on GKE yet. The deploy accounts are not built.
+Merged (`wamn-der5n.15`): the repository per org, its grants, the publish identity, the registry token from control and its use by the CLI.
+The token exchange did not run on GKE yet (`wamn-der5n.44`). The deploy accounts are not built.
 
 - Use one repository per org and one shared platform repository. Artifact Registry grants access per project or per repository only. [Deployment and configuration](../structure.md#deployment-and-configuration)
 - The caller's machine pushes with a registry token of about 15 minutes, handed out by the org's control service. The deployer holds only a wamn token.

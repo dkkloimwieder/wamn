@@ -169,11 +169,6 @@ If a member is down, stream provisioning stops at once and names that member in 
 Run the operation again after the member accepts connections.
 Provisioning refuses an existing stream with a different replica count and reports the stream name and both counts.
 
-Existing orgs can have installed packages in the platform repository.
-The upgrade does not move or copy these packages.
-During rollout, the worker reads installed package digests from the [org repository](building.md#pushing-a-package).
-If an installed digest is missing there, the project refresh fails and the rollout stops. (`wamn-der5n.15.9`)
-
 After a platform upgrade or a change to platform values, run `wamn platform deploy`.
 Then run `wamn platform rollout` with the same administrator kubeconfig.
 The command installs each active org with an active environment without sending another owner invitation.
