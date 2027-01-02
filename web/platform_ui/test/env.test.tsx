@@ -907,6 +907,7 @@ describe("environment operation controls", () => {
     if (!family || !action || !("post" in operation)) continue;
     const { properties } = operation.post.requestBody.content["application/json"].schema.items;
     if (!("value" in properties)) throw new Error(`Missing request value schema for ${path}`);
+    if (!("properties" in properties.value)) throw new Error(`Missing request fields for ${path}`);
     const valueProperties = properties.value.properties;
     const fields = Object.keys(valueProperties).sort();
     const target = Object.entries(valueProperties).find(([name]) => name === "release" || name === "revision")?.[1];
