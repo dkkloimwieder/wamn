@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use wamn_kubernetes::{Target, deployment_components, org_resources};
 
 use crate::org_install::{PLATFORM, api_destinations};
@@ -189,14 +190,15 @@ impl Releases {
     }
 }
 
+/// Return whether platform SQL can start before the last standby is ready.
 fn check_system_database(
     choice: Option<SystemDatabase>,
     releases: &Releases,
     database: &Value,
     cluster: Option<&Value>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     if !releases.needs_system_database() {
-        return Ok(());
+        return Ok(false);
     }
     let recovery = !database["recovery"].is_null();
     if let Some(cluster) = cluster {
@@ -204,7 +206,7 @@ fn check_system_database(
         if recovery {
             check_recovery_cluster(database, cluster)?;
         }
-        return Ok(());
+        return Ok(false);
     }
     ensure!(
         releases.infrastructure,
@@ -223,10 +225,12 @@ fn check_system_database(
             "system Cluster {PLATFORM}/{SYSTEM_CLUSTER} is absent. Choose --system-database new or --system-database restore"
         ),
     }
-    Ok(())
+    Ok(database["instances"].as_u64().is_some_and(|n| n >= 3))
 }
 
 /// Install the selected releases in dependency order.
+/// A new replicated Cluster can finish adding standbys while the platform
+/// and logs install. Wait for the full Cluster before returning success.
 pub async fn install(
     installer: &Target,
     charts: &Path,
@@ -275,7 +279,7 @@ pub async fn install(
     } else {
         None
     };
-    check_system_database(system_database, &releases, database, cluster.as_ref())?;
+    let overlap = check_system_database(system_database, &releases, database, cluster.as_ref())?;
     if releases.needs_system_database() {
         check_infrastructure(charts, values, &api_server).await?;
         crate::google::Gcloud::default()
@@ -283,8 +287,22 @@ pub async fn install(
             .await?;
     }
     let platform = releases.registry_egress.is_some();
+    let mut database_deadline = None;
     if releases.infrastructure {
-        install_infrastructure(installer, charts, values, &api_server, &overrides).await?;
+        database_deadline =
+            install_infrastructure(installer, charts, values, &api_server, &overrides, overlap)
+                .await?;
+        if let Some(deadline) = database_deadline {
+            installer
+                .wait_database_primary_and_standby(
+                    SYSTEM_CLUSTER,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .await
+                .with_context(|| {
+                    format!("wait for primary and standby of Cluster {PLATFORM}/{SYSTEM_CLUSTER}")
+                })?;
+        }
         if platform && !database["recovery"].is_null() {
             // Verify the Cluster created by infrastructure before platform SQL runs.
             let cluster = read_cluster()
@@ -307,6 +325,17 @@ pub async fn install(
         let logs_file = tempfile::NamedTempFile::new()?;
         serde_json::to_writer(logs_file.as_file(), &overrides)?;
         upgrade(&collector, &charts.join("logs"), LOGS, &[logs_file.path()]).await?;
+    }
+    if let Some(deadline) = database_deadline {
+        installer
+            .wait_database_cluster(
+                SYSTEM_CLUSTER,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await
+            .with_context(|| {
+                format!("wait for all instances of Cluster {PLATFORM}/{SYSTEM_CLUSTER}")
+            })?;
     }
     Ok(())
 }
@@ -350,6 +379,44 @@ fn missing_system_cluster_requires_a_matching_choice() {
         assert!(check(Some(New), &recovery).is_err());
         assert!(check(Some(Restore), &recovery).is_ok());
     }
+}
+
+#[test]
+fn only_creating_a_replicated_cluster_allows_an_early_start() -> anyhow::Result<()> {
+    let initialized = json!({"spec":{"bootstrap":{"initdb":{}}}});
+    let restored = json!({"spec": {
+        "bootstrap": {"recovery":{"source":"previous"}},
+        "externalClusters": [{"name":"previous", "plugin":{
+            "name":"barman-cloud.cloudnative-pg.io", "parameters":{"serverName":"old"}
+        }}],
+        "plugins": [{"name":"barman-cloud.cloudnative-pg.io", "isWALArchiver":true,
+            "parameters":{"serverName":"next"}}]
+    }});
+    for registry_egress in [None, Some(json!([]))] {
+        let releases = Releases {
+            infrastructure: true,
+            registry_egress,
+        };
+        for (choice, mut database, existing) in [
+            (SystemDatabase::New, json!({}), &initialized),
+            (
+                SystemDatabase::Restore,
+                json!({"archive":"next","recovery":{"archive":"old"}}),
+                &restored,
+            ),
+        ] {
+            let check = |database: &Value, cluster: Option<&Value>| {
+                check_system_database(Some(choice), &releases, database, cluster)
+            };
+            database["instances"] = json!(1);
+            assert!(!check(&database, None)?);
+            assert!(!check(&database, Some(existing))?);
+            database["instances"] = json!(3);
+            assert!(check(&database, None)?);
+            assert!(!check(&database, Some(existing))?);
+        }
+    }
+    Ok(())
 }
 
 #[test]

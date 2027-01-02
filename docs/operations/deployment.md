@@ -36,24 +36,57 @@ If two of the three instances fail at once, writes wait.
 Replication cannot cover cluster or region loss or undo a mistaken delete.
 Use [backups](backup-and-recovery.md) for cluster loss or a mistaken delete. Recovery stays within one region.
 
+If a full deploy creates a system database with 3 or more instances, the platform install starts when the primary and one standby are ready.
+Before the command reports success, it waits until all instances are ready. Both waits share a limit of 16 minutes, and the error names the Cluster.
+If the Cluster already exists, or if you use `--only infrastructure`, the command waits for all instances before it continues.
+If a deploy stops during these waits, run the same command again.
+If it stops while Helm runs, the release can stay pending, and Helm then refuses the next deploy. The command does not recover this state (`wamn-der5n.43`).
+
+We measured the install on kind with 3 instances on 2027-01-01. Other work ran on the computer during both runs.
+In the run "After", the platform install ran at the same time as the copy for the third instance.
+
+| Step | Before | After |
+| --- | --- | --- |
+| First instance ready after the Cluster starts | 81 s | 70 s |
+| Second instance ready after the first | 66 s | 45 s |
+| Third instance ready after the second | 38 s | 48 s |
+| Platform install starts after the first infrastructure pass starts | 309 s | 209 s |
+| Platform and logs are ready after the first infrastructure pass starts | 430 s | 308 s |
+
+Each new standby copies the database with `pg_basebackup`, which first waits for a checkpoint. PostgreSQL normally spreads the writes of a checkpoint over time.
+In the system database, `checkpoint_completion_target` is 0, so PostgreSQL writes a checkpoint at full speed.
+In the install, this wait fell from 27 s to 0.5 s for the second instance, and from 11 s to 0.3 s for the third.
+
 Plan a change from 1 to 3 for a quiet time. Writes wait until the first standby follows the primary.
 In two runs on kind, the longest wait of a write was 16.7 seconds and 18.5 seconds. We have not measured this wait on GKE, because the GKE check started with 3 instances.
 
-The `system_failover` journey deletes the pod of the primary without a grace period. We measured these times on kind in two runs, on one computer:
+The primary holds a lease, which is a time-limited claim to be the primary. After the loss of the primary, another instance can take over only when this lease ends and the quorum allows a failover.
+The system database uses a lease of 6 s, a renewal limit of 4 s and a retry every second. Project databases keep the defaults of 15 s, 10 s and 2 s.
+If a primary cannot renew its lease for a short time, it continues. It stops if another instance holds the lease.
+If the primary reaches neither the Kubernetes API nor the other instances, Kubernetes restarts it.
+An existing install uses the new values after its primary pod restarts.
 
-| Measurement | Run 1 | Run 2 |
-| --- | --- | --- |
-| Another instance is the primary | 24 s | 27 s |
-| Control writes fail | 22 s | 28 s |
-| Sign-in fails | 16 s | 24 s |
-| Three instances are ready again | not reached (`wamn-rnp3y`, fixed) | 51 s |
+The `system_failover` journey deletes the pod of the primary without a grace period. We measured these times on kind, on one computer.
+The column "Before" shows four runs with the default lease. The other columns show three runs on 2027-01-01 with the lease of 6 s.
+
+| Measurement | Before | Run 1 | Run 2 | Run 3 |
+| --- | --- | --- | --- | --- |
+| Another instance is the primary | 24 s to 37 s | 14 s | 14 s | 20 s |
+| Control writes fail | 22 s to 51 s | 7 s | 8 s | 18 s |
+| Sign-in fails | 16 s to 60 s | 8 s | 8 s | 24 s |
+| Three instances are ready again | 51 s to 78 s | 23 s | 23 s | 41 s |
 
 The times start at the deletion, except the two failure times. These start at the first failed request.
 No confirmed write was lost.
+The first of the four earlier runs did not reach three ready instances (`wamn-rnp3y`, fixed).
+
+After a failover, the other standby needed 4 s to 10 s in these three runs to follow the new primary. Until then, writes wait.
+The standby waits up to 5 s for a connection to the lost primary. It then asks the backup archive for the new timeline.
+It does not wait for `wal_retrieve_retry_interval`, so we keep the default of that setting.
 
 On GKE, the loss of a node takes longer, because a lost VM sends no reply and no reset to its clients.
 We measured these times on 2027-01-01 with GKE `1.36.6-gke.1146000` and five `e2-standard-2` nodes.
-This was before the changes in [pod counts and the loss of a node](#pod-counts-and-the-loss-of-a-node). We did not measure the times again.
+This was before the lease of 6 s and before the changes in [pod counts and the loss of a node](#pod-counts-and-the-loss-of-a-node). We did not measure the times again.
 Each test cut the power of one VM at once. The times start at the power cut. The last four rows show how long each function was down.
 
 | Measurement | a: system primary | b, run 1: system primary, control and the database operator | b, run 2: the same | c: project primary |
@@ -489,6 +522,9 @@ The published application bundle includes the infrastructure, platform, org, env
 If either the cert-manager or CloudNativePG validating webhook lacks its CA bundle, Helm runs a first infrastructure pass.
 This pass registers their custom resource types and disables trust-manager, Barman Cloud, and the system database templates.
 The installer waits for both CA bundles. Then Helm applies the full infrastructure release and enables trust-manager, Barman Cloud, and the system database.
+If the system database has backups and the ObjectStore resource type is missing, a pass without the database runs just before the full pass.
+If this deploy creates a system database with 3 or more instances, this pass always runs, and Helm does not wait in the full pass.
+In this case, the installer waits for the Certificates of the release and for the [database instances](#deployment).
 Both passes include the network policy for system database clients.
 Helm keeps the database, its certificates and issuers, and the SQL ConfigMap during a repeated first pass and on infrastructure uninstall.
 The installer waits for the trust-manager webhook CA before it installs the platform chart. The webhook admits the platform's trust Bundles.
@@ -766,7 +802,7 @@ Helm uses the helper to pull the pinned chart with the agent's credentials.
 
 Export `HELM_REGISTRY_CONFIG` with the absolute path to that file. Leave `WAMN_REGISTRY_AUTH_FILE` unset.
 Use a published bundle built from a revision that includes commit `86e763fa0`.
-Export `WAMN_RELEASE_CHART` with the published OCI digest reference before either deploy command.
+Export `WAMN_RELEASE_CHART` with the published OCI digest reference before the deploy command.
 
 ```bash
 export HELM_REGISTRY_CONFIG='/absolute/path/to/docker/config.json'
@@ -774,21 +810,53 @@ export WAMN_RELEASE_CHART='<published OCI digest reference>'
 ```
 
 Before deploy, select a `gcloud` login with the [permissions for keys and backup buckets](gcp.md#operator-permissions).
-Install infrastructure first so that it creates the `platform` namespace.
+
+<a id="prepare-the-platform-namespace"></a>
+
+Prepare the `platform` namespace, so that you can create its Secrets before the deploy. The infrastructure release adopts this namespace.
+If the namespace exists with other Helm ownership, the command fails. In this case, stop.
 
 ```bash
-wamn platform deploy platform-gcp.yaml --only infrastructure --system-database new
+(
+  set -e
+  existing=$(kubectl get namespace platform --ignore-not-found -o name)
+  if [ -n "$existing" ]; then
+    ownership=$(kubectl get namespace platform \
+      -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{" "}{.metadata.annotations.meta\.helm\.sh/release-namespace}{" "}{.metadata.labels.app\.kubernetes\.io/managed-by}')
+    if [ "$ownership" != "wamn-infrastructure platform Helm" ]; then
+      printf 'Namespace platform has unexpected Helm ownership. Expected platform/wamn-infrastructure with app.kubernetes.io/managed-by=Helm.\n' >&2
+      exit 1
+    fi
+  else
+    kubectl create -f - <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: platform
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: wamn-infrastructure
+    meta.helm.sh/release-namespace: platform
+EOF
+  fi
+)
 ```
 
 Run the Resend setup on every deployment. [Resend setup](gcp.md#resend)
 To change an existing key, follow [Rotate the Resend key](gcp.md#rotate-the-resend-key).
 You can deploy with a published bundle that pins the platform UI digest.
 If you build the bundle, pass the GCP values file with `--cluster` to `cargo xtask build-platform` to include the UI. [Platform UI on GKE](gcp.md#platform-ui-on-gke)
-Deploy the platform with those values.
+Deploy infrastructure and the platform with one command. For a new cluster, select the system database:
 
 ```bash
-wamn platform deploy platform-gcp.yaml --only platform
+wamn platform deploy platform-gcp.yaml --system-database new
 ```
+
+To recover a lost cluster, use `--system-database restore` instead. [Cluster recovery](backup-and-recovery.md#restore-a-lost-kubernetes-cluster)
+On an upgrade, omit `--system-database`.
+The kind setup in `xtask/src/kind.rs` uses the same order: namespace, Secrets, then one full deploy. It uses local mail, so it creates no Resend Secret.
+This order works on kind, but we have not run it on GKE yet.
 
 After platform deployment, run the [identity, image pull, and trace tests](gcp.md#gke-platform-tests).
 On a first install, resume at step 4 only after steps 1 through 3 finish and the tests pass. [GKE org and environment procedure](gcp.md#fresh-install-procedure)

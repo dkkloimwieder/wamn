@@ -193,21 +193,37 @@ fn member_addresses(
     }))
 }
 
-/// Purge only Data changes. Let old message IDs expire before the reader can resume.
+/// Purge only Data changes. Wait for old message IDs to expire before the reader
+/// resumes unless the stream has never held a message.
 pub async fn purge_changes(url: &str, credentials: &str, triple: &Triple) -> anyhow::Result<()> {
     let name = wamn_registry::name::stream_name(&triple.org, &triple.project, &triple.env);
-    let window = timeout(DEPLOYMENT_TIMEOUT, async {
-        let broker = admin(url, credentials).await?;
+    let deadline = Instant::now() + DEPLOYMENT_TIMEOUT;
+    let broker = timeout_at(deadline, admin(url, credentials))
+        .await
+        .context("NATS deadline elapsed purging Data changes")??;
+    purge_change_stream(&broker, &name, deadline).await
+}
+
+async fn purge_change_stream(
+    broker: &async_nats::jetstream::Context,
+    name: &str,
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    let window = timeout_at(deadline, async {
         let stream = broker
-            .get_stream(&name)
+            .get_stream(name)
             .await
             .context("read the Data change stream")?;
+        let info = stream.cached_info();
+        let window = (info.state.last_sequence != 0).then_some(info.config.duplicate_window);
         stream.purge().await.context("purge Data changes")?;
-        anyhow::Ok(stream.cached_info().config.duplicate_window)
+        anyhow::Ok(window)
     })
     .await
     .context("NATS deadline elapsed purging Data changes")??;
-    tokio::time::sleep(window).await;
+    if let Some(window) = window {
+        tokio::time::sleep(window).await;
+    }
     Ok(())
 }
 
@@ -305,6 +321,58 @@ mod tests {
         current.retention = RetentionPolicy::WorkQueue;
         assert!(source_upgrade(&current, &expected).is_none());
         assert!(streams::validate(&expected, &current).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn purge_waits_only_if_the_stream_has_held_messages() -> anyhow::Result<()> {
+        use async_nats::jetstream::message::PublishMessage;
+        use wamn_test_infrastructure::containers;
+
+        let rendered = containers::render_platform_with(
+            serde_json::json!({"nats":{"config":{"resolver":{"enabled":false},"cluster":{"enabled":false}}}}),
+            &[],
+        )?;
+        let server = containers::start_nats(&rendered, "").await?;
+        let client = server.connect_options().connect(server.url()).await?;
+        let broker = async_nats::jetstream::new(client);
+        let window = Duration::from_secs(2);
+        let stream = broker
+            .create_stream(Config {
+                name: "changes".into(),
+                subjects: vec!["changes".into()],
+                duplicate_window: window,
+                ..Default::default()
+            })
+            .await?;
+
+        let start = Instant::now();
+        purge_change_stream(&broker, "changes", start + DEPLOYMENT_TIMEOUT).await?;
+        assert!(start.elapsed() < window);
+
+        let send = || broker.send_publish("changes", PublishMessage::build().message_id("order"));
+        send().await?.await?;
+        assert_eq!(stream.get_info().await?.state.messages, 1);
+
+        let start = Instant::now();
+        purge_change_stream(&broker, "changes", start + DEPLOYMENT_TIMEOUT).await?;
+        assert!(start.elapsed() >= window);
+        assert_eq!(stream.get_info().await?.state.messages, 0);
+        let repeated = send().await?.await?;
+        assert!(!repeated.duplicate);
+        assert_eq!(stream.get_info().await?.state.messages, 1);
+
+        stream.purge().await?;
+        let state = stream.get_info().await?.state;
+        assert_eq!(state.messages, 0);
+        assert_eq!(state.last_sequence, repeated.sequence);
+
+        let start = Instant::now();
+        purge_change_stream(&broker, "changes", start + DEPLOYMENT_TIMEOUT).await?;
+        assert!(start.elapsed() >= window);
+        assert!(!send().await?.await?.duplicate);
+        assert_eq!(stream.get_info().await?.state.messages, 1);
         Ok(())
     }
 

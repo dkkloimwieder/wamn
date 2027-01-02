@@ -151,6 +151,11 @@ metadata:
 spec:
   serviceAccountName: {{ $account }}
   instances: {{ int $system.instances }}
+  # A replica can take over after 6 seconds instead of 15.
+  primaryLease:
+    leaseDurationSeconds: 6
+    renewDeadlineSeconds: 4
+    retryPeriodSeconds: 1
   enablePDB: {{ $system.replicated }}
   {{- if $system.replicated }}
   affinity:
@@ -222,6 +227,8 @@ spec:
       # Fixed budget. See docs/architecture/data-access.md.
       max_connections: "320"
       max_slot_wal_keep_size: "4GB"
+      # pg_basebackup waits for a checkpoint. Do not spread it, so that a new standby starts sooner.
+      checkpoint_completion_target: "0"
       pg_stat_statements.max: "10000"
       pg_stat_statements.track: top
       auto_explain.log_min_duration: "-1"
