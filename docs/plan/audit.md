@@ -174,7 +174,7 @@ Open after the check:
 | Environment backup access through Workload Identity | T7, `wamn-der5n.16`, `wamn-rpneb` | Checked on GKE on 2027-01-01 (`wamn-der5n.30.3`, `wamn-der5n.30.5`). |
 | An Artifact Registry repository per org, its publish identity and the 15-minute push token | T8; `wamn-der5n.15` | Open. |
 | Immutable tags on the registry, and a read of each repository's retention policy | Decision 9; Action list | Ruled. Needs the owner's authorization for the GCP change. |
-| A certificate and DNS records per org | T16; `wamn-der5n.17` | Built on branch `org-addresses`. `wamn org create` makes them. Not yet checked on Google Cloud (`wamn-der5n.17.6`). A completely new org on GKE is open (`wamn-der5n.44`). |
+| A certificate and DNS records per org | T16; `wamn-der5n.17` | Built on branch `org-addresses`. `wamn org create` makes them. Checked against org `dkk` on Google Cloud on 2027-01-01, without a cluster. A completely new org on GKE is open (`wamn-der5n.44`). |
 | A certificate, a map entry and DNS for `mgmt.<org>.<domain>` per org, and the new OAuth callback address at each provider | Decision 21; `wamn-wv5ja` | Built on branch `org-addresses`: the wildcard certificate and the wildcard record of the org cover this address. Org `dkk` has no OAuth connection, and a new org needs no callback change. |
 | Edge NetworkPolicy and egress policy on GCP | T16, `wamn-der5n.12` | Checked on GKE on 2027-01-01 (`wamn-der5n.30.3`). |
 | Host egress to a file store on GCP | `wamn-1f445` | Open. |

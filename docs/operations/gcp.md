@@ -56,6 +56,10 @@ The same step enabled the API `cloudresourcemanager.googleapis.com`.
 The owner allowed the agent to use the owner's gcloud login for these commands, once. This exception is over.
 Google accepted both roles in less than two minutes.
 
+On 2027-01-01, the agent account received `roles/artifactregistry.admin` on the Artifact Registry repository `wamn`, without a condition and without an end date.
+With this role, `wamn org create` and `wamn env create` can grant registry read access. [Registry read access](#registry-read-access)
+The owner allowed the agent to use the owner's gcloud login for this one command, once. This exception is over.
+
 The owner also granted `wamnAgentIam`, `wamnAgentSaCreate`, and `wamnAgentTofuRead`.
 The agent cannot read the permission lists for these custom roles or the project IAM policy.
 
@@ -76,7 +80,7 @@ The agent can read compute quotas, instances, disks, networks, subnets, firewall
 It can read GKE clusters and server configuration, Artifact Registry repositories, KMS key rings, keys and key IAM policies, service accounts, and Certificate Manager resources.
 It can list enabled services and read `wamn-dev` DNS records and the [guard state object](#2-project-resources).
 
-Without `roles/storage.admin`, the agent cannot list buckets. The agent cannot list quota preferences, Pub/Sub topics, secrets, or custom roles. It cannot read the billing budget, guard function, or scheduler job. It cannot read IAM policies for service accounts, repositories, or the Cloud Run service.
+Without `roles/storage.admin`, the agent cannot list buckets. The agent cannot list quota preferences, Pub/Sub topics, secrets, or custom roles. It cannot read the billing budget, guard function, or scheduler job. It cannot read IAM policies for service accounts or the Cloud Run service. Since 2027-01-01, it can read and change the policy of the repository `wamn`.
 
 ## Operator permissions
 
@@ -1223,7 +1227,9 @@ Use the [operator login](#operator-permissions) for platform deployment, org cre
 
    For a new org, the command can take an hour, because it waits for the certificate before it invites the owner.
    The invitation Job must finish with `Complete`.
-   We have not checked the Google Cloud part of this command against real resources yet (`wamn-der5n.17.6`).
+   On 2027-01-01, we checked the Google Cloud part of both commands against the existing org `dkk` and its environment `prod`, without a cluster.
+   This check left out the keys and the backup bucket. The first run created only the A record `*.dkk.wamn.dev`, and the second run changed nothing.
+   Then we deleted the A record `mgmt.dkk.wamn.dev`. The name servers return the address for `dkk`, `mgmt.dkk` and `prod.dkk`.
    We have not created a completely new org on GKE with this command yet (`wamn-der5n.44`).
 6. Save an environment file such as `env.yaml`.
    Set `org` and `env` to the names you used to prepare the namespaces. The example uses `dkk` and `prod`.
