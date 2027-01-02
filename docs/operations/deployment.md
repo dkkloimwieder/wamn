@@ -554,7 +554,7 @@ An inactive membership in another org also blocks the invitation.
 Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
 On Google Cloud, the command first creates the certificate, the DNS records and the registry access of the org. [Org certificate and addresses](gcp.md#org-certificate-and-addresses)
 For a new org there, it can take an hour, because it waits for the certificate before it invites the owner.
-If it stops, run the same command again.
+If it stops, run the same command again. This is not enough for a failed certificate. In that case, follow the [steps for a failed certificate](gcp.md#failed-org-certificate).
 The command reads the org chart from the pinned platform bundle and runs from any folder without a checkout.
 
 Use the same kubeconfig to run `wamn org deactivate <org>` or `wamn org activate <org>`.

@@ -65,7 +65,7 @@ The agent cannot read the permission lists for these custom roles or the project
 
 Resource policies showed these results for the agent on 2026-12-06.
 
-- The Cloud DNS zone `wamn-dev` grants `roles/dns.admin`.
+- The Cloud DNS zone `wamn-dev` grants `roles/dns.admin`. On 2027-01-01, this grant had no condition, so it has no end date.
 - The `wamn-dev-web` bucket grants both roles listed in owner input 9.
 - The `wamn-dev-otel` bucket grants `roles/storage.objectViewer`.
 - The `wamn-dev-tofu-state` bucket grants `roles/storage.objectAdmin`, `roles/storage.objectViewer`, and `roles/storage.legacyBucketReader`.
@@ -156,12 +156,28 @@ All records have a TTL of 300 seconds. Keep the CNAME, because Google uses it to
 
 The commands read each resource first and create it only if it is missing.
 If a resource differs, they stop with the found and the expected value. They never change or delete a resource.
-If a run stops, run the same command again. It continues with the missing resources.
+If a run stops, run the same command again. It continues with the missing resources. A failed certificate needs more steps, as described below.
 
 `wamn org create` then waits until the certificate is active, and only then invites the owner. Google can need up to 60 minutes.
-If Google reports the state `FAILED`, the command stops and prints the reason from Google.
 After 60 minutes, the command stops without an invitation. Run the same command again.
 `wamn platform rollout` does not wait for the certificate.
+
+<a id="failed-org-certificate"></a>
+
+If Google reports the state `FAILED`, the command stops without an invitation and prints the reason from Google.
+A repeated command finds the same failed certificate and stops again. The command does not delete it. Do these steps:
+
+1. Correct the cause that the message names.
+2. Delete the map entry of the org, then its certificate. Google refuses to delete a certificate that a map entry uses.
+
+   ```bash
+   gcloud certificate-manager maps entries delete 'org-<org>' --map=wamn-edge --project wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+   gcloud certificate-manager certificates delete 'org-<org>' --project wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+   ```
+
+3. Run the same command again. It creates both resources and waits for the new certificate.
 
 ### Registry read access
 

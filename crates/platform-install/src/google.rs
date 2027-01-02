@@ -93,7 +93,7 @@ async fn wait_for_certificate(
             match field(managed, "state")? {
                 "ACTIVE" => return Ok(()),
                 "FAILED" => anyhow::bail!(
-                    "certificate {name} failed, provisioningIssue {}, authorizationAttemptInfo {}",
+                    "certificate {name} failed, provisioningIssue {}, authorizationAttemptInfo {}. Correct the cause first, then delete map entry {name} in the certificate map, then delete certificate {name}, then run the same command again",
                     managed["provisioningIssue"],
                     managed["authorizationAttemptInfo"]
                 ),
@@ -169,7 +169,7 @@ impl Gcloud {
         let zone = gateway("dnsZone")?;
         let map = gateway("certificateMap")?;
         let address = gateway("address")?;
-        let domain = format!("{org}.{}", field(inputs, "base")?);
+        let domain = name::org_host(org, &field(inputs, "base")?.parse()?);
         let wildcard = format!("*.{domain}");
         let name = format!("org-{org}");
         let id = project.id;
@@ -905,7 +905,14 @@ exec gcloud "$@"
             Ok(json!({"managed":{"state":"FAILED","provisioningIssue":{"reason":"AUTHORIZATION_ISSUE"},
                 "authorizationAttemptInfo":[{"failureReason":"CAA"}]}}))
         }, async { panic!("unexpected invitation") }).await.unwrap_err().to_string();
-        assert!(error.contains("AUTHORIZATION_ISSUE") && error.contains("CAA"));
+        for detail in [
+            "AUTHORIZATION_ISSUE",
+            "CAA",
+            "delete map entry org-acme",
+            "delete certificate org-acme",
+        ] {
+            assert!(error.contains(detail), "{error}");
+        }
         assert!(start.elapsed().is_zero());
     }
 
