@@ -105,8 +105,10 @@ pub async fn create(
     let bundle = select_bundle(&inputs, registry_auth_file, registry_ca_paths).await?;
     let installation = OrgInstaller::from_bundle(target, &bundle);
     install(org, &installation, &inputs).await?;
-    installation
-        .invite_owner(org, control_image(&inputs.values["data"])?, owner)
+    let data = &inputs.values["data"];
+    let invitation = installation.invite_owner(org, control_image(data)?, owner);
+    crate::google::Gcloud::default()
+        .invite_when_ready(data, org, invitation)
         .await
 }
 

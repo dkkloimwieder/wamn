@@ -80,7 +80,69 @@ fn check(name: &str, found: &Value, expected: Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn wait_for_certificate(
+    name: &str,
+    mut read: impl AsyncFnMut() -> anyhow::Result<Value>,
+    invitation: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let wait = async {
+        let mut announced = false;
+        loop {
+            let certificate = read().await?;
+            let managed = &certificate["managed"];
+            match field(managed, "state")? {
+                "ACTIVE" => return Ok(()),
+                "FAILED" => anyhow::bail!(
+                    "certificate {name} failed, provisioningIssue {}, authorizationAttemptInfo {}",
+                    managed["provisioningIssue"],
+                    managed["authorizationAttemptInfo"]
+                ),
+                _ if !announced => {
+                    eprintln!("Waiting for certificate {name}. Google can take up to 60 minutes.");
+                    announced = true;
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    };
+    timeout(Duration::from_secs(60 * 60), wait)
+        .await
+        .with_context(|| {
+            format!(
+                "certificate {name} was not active after 60 minutes, run the same command again"
+            )
+        })??;
+    invitation.await
+}
+
 impl Gcloud {
+    pub(crate) async fn invite_when_ready(
+        &self,
+        inputs: &Value,
+        org: &OrgId,
+        invitation: impl Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        if inputs["provider"] != "gcp" {
+            return invitation.await;
+        }
+        let gcp = google_inputs(inputs)?;
+        let project = field(&gcp, "projectId")?;
+        let name = format!("org-{org}");
+        wait_for_certificate(
+            &name,
+            async || {
+                self.read(
+                    project,
+                    &["certificate-manager", "certificates", "describe", &name],
+                )
+                .await
+            },
+            invitation,
+        )
+        .await
+    }
+
     async fn named(
         &self,
         project: &str,
@@ -687,11 +749,57 @@ mod tests {
                 "address":"edge","certificateMap":"web","dnsZone":"zone"}).to_string()})
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn invites_only_after_activation() -> anyhow::Result<()> {
+        let start = tokio::time::Instant::now();
+        let mut states = ["PROVISIONING", "ACTIVE"].into_iter();
+        let mut invited = false;
+        wait_for_certificate(
+            "org-acme",
+            async || Ok(json!({"managed":{"state":states.next().unwrap()}})),
+            async {
+                assert_eq!(start.elapsed(), Duration::from_secs(30));
+                invited = true;
+                Ok(())
+            },
+        )
+        .await?;
+        assert!(invited);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_certificate_reports_google_details_without_inviting() {
+        let start = tokio::time::Instant::now();
+        let error = wait_for_certificate("org-acme", async || {
+            Ok(json!({"managed":{"state":"FAILED","provisioningIssue":{"reason":"AUTHORIZATION_ISSUE"},
+                "authorizationAttemptInfo":[{"failureReason":"CAA"}]}}))
+        }, async { panic!("unexpected invitation") }).await.unwrap_err().to_string();
+        assert!(error.contains("AUTHORIZATION_ISSUE") && error.contains("CAA"));
+        assert!(start.elapsed().is_zero());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn certificate_timeout_allows_retry_without_inviting() {
+        let start = tokio::time::Instant::now();
+        let error = wait_for_certificate(
+            "org-acme",
+            async || Ok(json!({"managed":{"state":"PROVISIONING"}})),
+            async { panic!("unexpected invitation") },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("run the same command again"));
+        assert_eq!(start.elapsed(), Duration::from_secs(3600));
+    }
+
     #[tokio::test]
     async fn org_resumes_after_each_write() -> anyhow::Result<()> {
         let op = Operator::new()?;
         op.org().await?;
         let calls = op.calls()?;
+        assert!(!calls.contains("certificates describe"));
         let expected = writes(&calls);
         let flags = "--project sample --quiet --format=json";
         assert_eq!(
@@ -724,7 +832,9 @@ mod tests {
             format!("{state}{{\"name\":\"acme.example.org.\",\"type\":\"TXT\"}}\n"),
         )?;
         op.org().await?;
-        assert!(writes(&op.calls()?).is_empty());
+        let calls = op.calls()?;
+        assert!(!calls.contains("certificates describe"));
+        assert!(writes(&calls).is_empty());
         for permitted in 1..=expected.len() {
             let op = Operator::interrupted_after(permitted).await?;
             op.org().await?;
@@ -1021,6 +1131,9 @@ mod tests {
         let org = "acme".parse()?;
         let env = "dev".parse()?;
         op.cli.org(&inputs, &org).await?;
+        op.cli
+            .invite_when_ready(&inputs, &org, async { Ok(()) })
+            .await?;
         op.cli
             .environment(&inputs, &encryption(), &org, &env)
             .await?;
