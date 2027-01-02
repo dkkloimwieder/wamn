@@ -53,7 +53,7 @@ impl<'a> Project<'a> {
         if found == &json!([numbered]) {
             return Ok(());
         }
-        check(name, found, json!([expected]))
+        check(name, found, &json!([expected]))
     }
 
     fn member(&self, namespace: &str, account: &str) -> String {
@@ -72,9 +72,9 @@ fn google_inputs(inputs: &Value) -> anyhow::Result<Value> {
     .context("decode gcp from wamn-org-inputs")
 }
 
-fn check(name: &str, found: &Value, expected: Value) -> anyhow::Result<()> {
+fn check(name: &str, found: &Value, expected: &Value) -> anyhow::Result<()> {
     ensure!(
-        found == &expected,
+        found == expected,
         "{name} found {found}, expected {expected}"
     );
     Ok(())
@@ -106,7 +106,7 @@ async fn wait_for_certificate(
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     };
-    timeout(Duration::from_secs(60 * 60), wait)
+    timeout(Duration::from_hours(1), wait)
         .await
         .with_context(|| {
             format!(
@@ -176,29 +176,28 @@ impl Gcloud {
         let global = format!("projects/{id}/locations/global");
         let authorization = format!("{global}/dnsAuthorizations/{name}");
         let list = ["certificate-manager", "dns-authorizations", "list"];
-        let auth = match self.named(id, &list, &authorization).await? {
-            Some(auth) => auth,
-            None => {
-                self.run(
-                    id,
-                    &[
-                        "certificate-manager",
-                        "dns-authorizations",
-                        "create",
-                        &name,
-                        "--domain",
-                        &domain,
-                    ],
-                )
-                .await?;
-                self.named(id, &list, &authorization)
-                    .await?
-                    .with_context(|| format!("missing {authorization} after creation"))?
-            }
+        let auth = if let Some(auth) = self.named(id, &list, &authorization).await? {
+            auth
+        } else {
+            self.run(
+                id,
+                &[
+                    "certificate-manager",
+                    "dns-authorizations",
+                    "create",
+                    &name,
+                    "--domain",
+                    &domain,
+                ],
+            )
+            .await?;
+            self.named(id, &list, &authorization)
+                .await?
+                .with_context(|| format!("missing {authorization} after creation"))?
         };
-        check(&authorization, &auth["domain"], json!(domain))?;
+        check(&authorization, &auth["domain"], &json!(domain))?;
         let record = &auth["dnsResourceRecord"];
-        check(&authorization, &record["type"], json!("CNAME"))?;
+        check(&authorization, &record["type"], &json!("CNAME"))?;
         self.record(
             id,
             zone,
@@ -218,10 +217,10 @@ impl Gcloud {
             .await?
         {
             if let Some(scope) = found.get("scope") {
-                check(&certificate, scope, json!("DEFAULT"))?;
+                check(&certificate, scope, &json!("DEFAULT"))?;
             }
             let managed = &found["managed"];
-            check(&certificate, &managed["domains"], json!([wildcard]))?;
+            check(&certificate, &managed["domains"], &json!([wildcard]))?;
             project.check_reference(&certificate, &managed["dnsAuthorizations"], &authorization)?;
         } else {
             self.run(
@@ -256,7 +255,7 @@ impl Gcloud {
             )
             .await?
         {
-            check(&entry, &found["hostname"], json!(wildcard))?;
+            check(&entry, &found["hostname"], &json!(wildcard))?;
             project.check_reference(&entry, &found["certificates"], &certificate)?;
         } else {
             self.run(
@@ -310,9 +309,9 @@ impl Gcloud {
             if record_type == "A" && record["type"] != "A" && record["type"] != "CNAME" {
                 continue;
             }
-            check(name, &record["type"], json!(record_type))?;
-            check(name, &record["ttl"], json!(300))?;
-            check(name, &record["rrdatas"], json!([data]))?;
+            check(name, &record["type"], &json!(record_type))?;
+            check(name, &record["ttl"], &json!(300))?;
+            check(name, &record["rrdatas"], &json!([data]))?;
             exists = true;
         }
         if !exists {
@@ -784,6 +783,65 @@ mod tests {
                 "address":"edge","certificateMap":"web","dnsZone":"zone"}).to_string()})
     }
 
+    #[cfg(feature = "google-cloud")]
+    #[tokio::test]
+    #[ignore = "requires: bin:gcloud, env:WAMN_GOOGLE_ORG, env:WAMN_GOOGLE_ENV"]
+    async fn google_cloud_org_and_registry() -> anyhow::Result<()> {
+        use std::{env, os::unix::fs::PermissionsExt, path::Path};
+        use wamn_test_infrastructure::containers::PLATFORM_CHART;
+
+        let org = env::var("WAMN_GOOGLE_ORG")?.parse()?;
+        let env = env::var("WAMN_GOOGLE_ENV")?.parse()?;
+        let mut inputs: Value = serde_saphyr::from_slice(&fs::read(
+            Path::new(PLATFORM_CHART).join("values-gcp.yaml"),
+        )?)?;
+        let mut gcp = inputs["gcp"].take();
+        let gateway = inputs["edge"]["gateway"].take();
+        if let Value::Object(settings) = gateway {
+            gcp.as_object_mut().context("missing gcp")?.extend(settings);
+        }
+        let (region, _) = field(&gcp, "zone")?
+            .rsplit_once('-')
+            .context("invalid gcp.zone")?;
+        gcp["region"] = region.into();
+        inputs["base"] = inputs["platformDomain"].take();
+        inputs["gcp"] = gcp.to_string().into();
+        let project = Project::new(&gcp, field(&gcp, "region")?)?;
+
+        let directory = tempfile::tempdir()?;
+        let program = directory.path().join("operator");
+        let log = directory.path().join("writes");
+        fs::write(&log, "")?;
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+case "$3 $4" in
+    create\ *|entries\ create|add-iam-policy-binding\ *) echo "gcloud $*" >> "${0%/*}/writes";;
+esac
+exec gcloud "$@"
+"#,
+        )?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        let cli = Gcloud { program };
+        let apply = async || {
+            cli.org(&inputs, &org).await?;
+            cli.registry(
+                &project,
+                field(&inputs, "registry")?,
+                &name::env_key(&org, &env),
+            )
+            .await
+        };
+        let result = apply().await;
+        print!("{}", fs::read_to_string(&log)?);
+        result?;
+        fs::write(&log, "")?;
+        apply().await?;
+        let repeated = fs::read_to_string(log)?;
+        assert!(repeated.is_empty(), "{repeated}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn registry_read_access_for_each_namespace() -> anyhow::Result<()> {
         let op = Operator::new()?;
@@ -863,7 +921,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("run the same command again"));
-        assert_eq!(start.elapsed(), Duration::from_secs(3600));
+        assert_eq!(start.elapsed(), Duration::from_hours(1));
     }
 
     #[tokio::test]

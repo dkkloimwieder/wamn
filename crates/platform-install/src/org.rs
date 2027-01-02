@@ -107,6 +107,7 @@ pub async fn create(
     install(org, &installation, &inputs).await?;
     let data = &inputs.values["data"];
     let invitation = installation.invite_owner(org, control_image(data)?, owner);
+    tokio::pin!(invitation);
     crate::google::Gcloud::default()
         .invite_when_ready(data, org, invitation)
         .await

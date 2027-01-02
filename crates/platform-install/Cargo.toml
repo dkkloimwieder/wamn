@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Keep real Google Cloud writes out of routine ignored test runs.
+google-cloud = []
+
 [dependencies]
 hex.workspace = true
 postgres-protocol.workspace = true
