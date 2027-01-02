@@ -56,6 +56,11 @@ fn operators_and_control_prefer_separate_nodes() -> anyhow::Result<()> {
         values["appChart"] = format!("oci://registry.example/wamn/app@sha256:{digest}").into();
         values["systemSql"]["image"] = format!("registry.example/control@sha256:{digest}").into();
         values["registryEgress"] = json!([{"cidr":"192.0.2.1/32","port":443}]);
+        if values["provider"] == "kind" {
+            values["podRegistry"] = "registry.local:5000".into();
+        } else {
+            values["registry"] = "us-central1-docker.pkg.dev/images/platform".into();
+        }
         let platform = render_platform_with(values, &["templates/org-provisioning.yaml"])?;
         let inputs = &platform
             .iter()
@@ -71,6 +76,17 @@ fn operators_and_control_prefer_separate_nodes() -> anyhow::Result<()> {
             assert!(inputs.get("gcp").is_none());
         }
         let values = org_values(inputs, provider, &database, &triple.org, &[])?;
+        let (platform_registry, org_registry) = match provider {
+            Provider::Kind => ("registry.local:5000", "registry.local:5000/org-acme"),
+            Provider::Gcp => (
+                "us-central1-docker.pkg.dev/images/platform",
+                "us-central1-docker.pkg.dev/images/org-acme",
+            ),
+        };
+        let configuration = &values["control"]["configuration"];
+        assert_eq!(configuration["platform_registry"], platform_registry);
+        assert_eq!(configuration["registry"], org_registry);
+        assert_eq!(values["registry"], org_registry);
         let objects = template(
             &json!({
                 "chart":org, "version":version(&org)?, "name":"wamn-org",

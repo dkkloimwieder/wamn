@@ -177,9 +177,10 @@ pub fn org_values(
         network_policy["gcpEncryption"] = gcp_api_destinations();
     }
     let internal_registry = pod_registry_reference(registry, pod_registry.as_ref());
+    let org_registry = wamn_registry::org_registry_origin(&internal_registry, org);
     let tracing = trace_settings(inputs)?;
     let mut values = json!({
-        "org": org, "base": field(inputs, "base")?, "registry": internal_registry,
+        "org": org, "base": field(inputs, "base")?, "registry": org_registry,
         "provider": provider,
         "controlName": name::control_resource(org),
         "controlAccount": name::control_service_account(org),
@@ -204,7 +205,7 @@ pub fn org_values(
                 "identity_issuer": field(inputs, "identityIssuer")?,
                 "nats_url": field(inputs, "natsUrl")?,
                 "nats_members": nats_members,
-                "registry": internal_registry,
+                "registry": org_registry,
                 "platform_registry": internal_registry,
                 "worker_image": image,
                 "chart": app_chart,

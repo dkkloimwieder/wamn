@@ -415,15 +415,7 @@ impl Gcloud {
         registry: &str,
         namespace: &str,
     ) -> anyhow::Result<()> {
-        let mut parts = registry.split('/');
-        let location = parts
-            .next()
-            .and_then(|host| host.strip_suffix("-docker.pkg.dev"));
-        let (Some(location), Some(owner), Some(repository)) = (
-            location.filter(|s| !s.is_empty()),
-            parts.next().filter(|s| !s.is_empty()),
-            parts.next().filter(|s| !s.is_empty()),
-        ) else {
+        let Some(repo) = wamn_registry::artifact_registry(registry) else {
             eprintln!(
                 "Skipping registry read access for {registry}, which is outside Artifact Registry."
             );
@@ -434,9 +426,9 @@ impl Gcloud {
             project.number, project.id
         );
         self.access(
-            owner,
+            repo.project,
             ["artifacts", "repositories"],
-            &[repository, "--location", location],
+            &[repo.repository, "--location", repo.location],
             &[member],
             &["roles/artifactregistry.reader"],
         )
