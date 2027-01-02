@@ -47,6 +47,7 @@ The platform chart publishes both through `workloadNetwork` in `wamn-org-inputs`
 Only provider `gcp` adds the `gcp` JSON entry to `wamn-org-inputs`.
 Set `gcp.projectId` and `gcp.projectNumber` together. The number must be a string that matches `^[1-9][0-9]*$`.
 The entry contains `projectId`, `projectNumber` and `region`. The chart derives the region from `gcp.zone` with the same helper as the collector.
+The entry also includes `address`, `certificateMap` and `dnsZone` from `edge.gateway`. Set `dnsZone` to the Cloud DNS zone name in `gcp.projectId`.
 Use a [gcloud login with access to keys and buckets](../../../docs/operations/gcp.md#operator-permissions).
 
 Set `cloudnative-pg.replicaCount`, `plugin-barman-cloud.replicaCount` and `control.replicas` in the platform values file.
