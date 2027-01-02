@@ -802,7 +802,7 @@ Helm uses the helper to pull the pinned chart with the agent's credentials.
 
 Export `HELM_REGISTRY_CONFIG` with the absolute path to that file. Leave `WAMN_REGISTRY_AUTH_FILE` unset.
 Use a published bundle built from a revision that includes commit `86e763fa0`.
-Export `WAMN_RELEASE_CHART` with the published OCI digest reference before either deploy command.
+Export `WAMN_RELEASE_CHART` with the published OCI digest reference before the deploy command.
 
 ```bash
 export HELM_REGISTRY_CONFIG='/absolute/path/to/docker/config.json'
@@ -810,21 +810,53 @@ export WAMN_RELEASE_CHART='<published OCI digest reference>'
 ```
 
 Before deploy, select a `gcloud` login with the [permissions for keys and backup buckets](gcp.md#operator-permissions).
-Install infrastructure first so that it creates the `platform` namespace.
+
+<a id="prepare-the-platform-namespace"></a>
+
+Prepare the `platform` namespace, so that you can create its Secrets before the deploy. The infrastructure release adopts this namespace.
+If the namespace exists with other Helm ownership, the command fails. In this case, stop.
 
 ```bash
-wamn platform deploy platform-gcp.yaml --only infrastructure --system-database new
+(
+  set -e
+  existing=$(kubectl get namespace platform --ignore-not-found -o name)
+  if [ -n "$existing" ]; then
+    ownership=$(kubectl get namespace platform \
+      -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{" "}{.metadata.annotations.meta\.helm\.sh/release-namespace}{" "}{.metadata.labels.app\.kubernetes\.io/managed-by}')
+    if [ "$ownership" != "wamn-infrastructure platform Helm" ]; then
+      printf 'Namespace platform has unexpected Helm ownership. Expected platform/wamn-infrastructure with app.kubernetes.io/managed-by=Helm.\n' >&2
+      exit 1
+    fi
+  else
+    kubectl create -f - <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: platform
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: wamn-infrastructure
+    meta.helm.sh/release-namespace: platform
+EOF
+  fi
+)
 ```
 
 Run the Resend setup on every deployment. [Resend setup](gcp.md#resend)
 To change an existing key, follow [Rotate the Resend key](gcp.md#rotate-the-resend-key).
 You can deploy with a published bundle that pins the platform UI digest.
 If you build the bundle, pass the GCP values file with `--cluster` to `cargo xtask build-platform` to include the UI. [Platform UI on GKE](gcp.md#platform-ui-on-gke)
-Deploy the platform with those values.
+Deploy infrastructure and the platform with one command. For a new cluster, select the system database:
 
 ```bash
-wamn platform deploy platform-gcp.yaml --only platform
+wamn platform deploy platform-gcp.yaml --system-database new
 ```
+
+To recover a lost cluster, use `--system-database restore` instead. [Cluster recovery](backup-and-recovery.md#restore-a-lost-kubernetes-cluster)
+On an upgrade, omit `--system-database`.
+The kind setup in `xtask/src/kind.rs` uses the same order: namespace, Secrets, then one full deploy. It uses local mail, so it creates no Resend Secret.
+This order works on kind, but we have not run it on GKE yet.
 
 After platform deployment, run the [identity, image pull, and trace tests](gcp.md#gke-platform-tests).
 On a first install, resume at step 4 only after steps 1 through 3 finish and the tests pass. [GKE org and environment procedure](gcp.md#fresh-install-procedure)

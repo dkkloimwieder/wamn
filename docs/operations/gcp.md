@@ -1214,7 +1214,9 @@ The owner runs step 1. Use the [operator login](#operator-permissions) for platf
    )
    ```
 
-3. Before you create the first org, [install the platform](deployment.md#gke-platform-values) with `--system-database new`.
+3. Before you create the first org, [install the platform](deployment.md#gke-platform-values).
+   Prepare the `platform` namespace, create the [Resend Secret](#resend), then run one full deploy with `--system-database new`.
+   This order works on kind, but we have not run it on GKE yet.
    Keep the exported `HELM_REGISTRY_CONFIG` for org and environment creation.
 4. Set `ENV` to the environment name. Create both namespaces and give Helm ownership.
    If a namespace already exists, require both matching Helm release annotations and `app.kubernetes.io/managed-by=Helm`.
@@ -1856,7 +1858,8 @@ See [Recover a lost CDC slot](backup-and-recovery.md#recover-a-lost-cdc-slot).
 On 2026-12-06, the agent streamed `latest` from Secret Manager into `platform/identity-resend` under `api-key`.
 
 Define `prepare_resend_key` in the agent shell. [Key preparation function](#prepare-resend-key)
-After infrastructure creates the `platform` namespace, run this command with the agent configuration.
+For a new cluster, prepare the `platform` namespace first. [Namespace command](deployment.md#prepare-the-platform-namespace)
+Before you run the full platform deploy, run this command with the agent configuration.
 If identity already uses Resend, the command reads the Secret name from the identity Deployment.
 The command applies the same key rules to an existing `api-key` and a new key from Secret Manager.
 This command keeps the key out of local files, logs, and shell history.
